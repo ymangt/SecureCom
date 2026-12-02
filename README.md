@@ -10,9 +10,18 @@ This version supports two test identities, John and Mark. WebRTC protects audio 
 
 ## Demo
 
+**v0.1 · Signed approval and simulator audio.** The room stays locked after one approval. After both approvals, the two simulators exchange WebRTC audio packets. Either participant can end the call.
+
+23-second simulator recording with no soundtrack.
+
+https://github.com/user-attachments/assets/2e6a5a5c-c0a2-4afa-919b-6852eff0ebd3
+
+<details>
+<summary>Demo screenshot</summary>
+
 ![John and Mark in two iPhone simulators with both approvals verified, microphone audio live, and incoming packet counts on both screens.](docs/demo/securecom-v0.1.png)
 
-**v0.1 · Signed approval and simulator audio.** The room stays locked after one approval. After both approvals, the two simulators exchange WebRTC audio packets. Either participant can end the call.
+</details>
 
 ## How it works
 
