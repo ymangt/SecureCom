@@ -1,0 +1,159 @@
+import SwiftUI
+
+struct ContentView: View {
+    @State private var model = CallModel()
+    #if DEBUG
+    @State private var showsFullTrace = false
+    #endif
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let enrollment = model.enrollment {
+                    callSections(enrollment)
+                } else {
+                    setupSection
+                }
+
+                if let message = model.message ?? model.connectionIssue {
+                    Section {
+                        Label(message, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("call-error")
+                    }
+                }
+            }
+            .listSectionSpacing(12)
+            .navigationTitle("SecureCom")
+            .navigationBarTitleDisplayMode(.inline)
+            #if DEBUG
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.enrollment != nil {
+                    RecentCallActivity(trace: model.trace) { showsFullTrace = true }
+                }
+            }
+            .sheet(isPresented: $showsFullTrace) {
+                FullCallTrace(trace: model.trace)
+            }
+            #endif
+            .task(id: model.audioAttempt) {
+                if let attempt = model.audioAttempt { await model.runAudio(attempt) }
+            }
+            .task(id: model.enrollment?.person) {
+                if model.enrollment != nil { await model.poll() }
+            }
+        }
+    }
+
+    private var setupSection: some View {
+        @Bindable var model = model
+        return Section("Set up this installation") {
+            Picker("Test user", selection: $model.person) {
+                ForEach(Person.allCases) { person in
+                    Text(person.rawValue).tag(person)
+                }
+            }
+            .pickerStyle(.segmented)
+            TextField("Approval server", text: $model.serverAddress)
+                .keyboardType(.URL)
+                .textContentType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField("One-time setup code", text: $model.code)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("setup-code")
+            Label(DeviceIdentity.label, systemImage: "key.horizontal")
+                .foregroundStyle(.secondary)
+            Button("Register installation") { Task { await model.register() } }
+                .disabled(model.code.isEmpty || model.busy)
+            #if DEBUG
+            Button("Full Trace") { showsFullTrace = true }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func callSections(_ enrollment: Enrollment) -> some View {
+        Section {
+            HStack(alignment: .firstTextBaseline) {
+                Text(enrollment.person.rawValue)
+                    .font(.headline)
+                Spacer()
+                Text(DeviceIdentity.label)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        Section(model.callHeading) {
+            ForEach(Person.allCases) { person in
+                LabeledContent(person.rawValue, value: model.state.results[person.rawValue] ?? "No call")
+                    .accessibilityIdentifier("approval-\(person.rawValue)")
+            }
+            LabeledContent("Room access", value: model.state.roomAccess ? "Granted" : "Locked")
+            LabeledContent("Audio", value: model.audioStatus)
+            #if DEBUG && targetEnvironment(simulator)
+            LabeledContent(
+                "Audio packets received",
+                value: model.audioAttempt == nil ? "—" : model.audio.receivedPackets.formatted()
+            )
+            #endif
+        }
+        Section {
+            callActions(enrollment)
+                .listRowBackground(Color.clear)
+        }
+    }
+
+    @ViewBuilder
+    private func callActions(_ enrollment: Enrollment) -> some View {
+        if model.active {
+            HStack(spacing: 12) {
+                if !model.localApprovalVerified {
+                    Button {
+                        Task { await model.approve() }
+                    } label: {
+                        actionLabel("Approve")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if model.audioAttempt != nil && model.audio.canRetry {
+                    Button(action: model.retryAudio) {
+                        actionLabel("Retry Audio")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if model.state.roomAccess && !model.callConnected {
+                    Text("Connecting…")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    Label(model.callConnected ? "Connected" : "Approved", systemImage: "checkmark")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                Button(role: .destructive) {
+                    Task { await model.endCall() }
+                } label: {
+                    actionLabel(model.endAction.actionTitle)
+                }
+                .buttonStyle(.bordered)
+            }
+            .disabled(model.busy)
+        } else {
+            Button {
+                Task { await model.start() }
+            } label: {
+                actionLabel("Start call with \(enrollment.person.peer.rawValue)")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.busy)
+        }
+    }
+
+    private func actionLabel(_ title: String) -> some View {
+        Text(title)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, minHeight: 34)
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "securecom-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node start.mjs",
+    "test": "node --test test.mjs",
+    "phones": "node start.mjs phones",
+    "demo:status": "node demo-status.mjs"
+  },
+  "dependencies": {
+    "livekit-server-sdk": "2.20.1"
+  }
+}

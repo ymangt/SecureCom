@@ -1,0 +1,15 @@
+Backend/private/
+node_modules/
+.env
+.env.*
+!.env.example
+
+DerivedData/
+build/
+.build/
+*.xcresult/
+*.ipa
+*.dSYM/
+.DS_Store
+xcuserdata/
+*.xcuserstate

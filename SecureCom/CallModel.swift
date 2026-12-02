@@ -1,0 +1,423 @@
+import Foundation
+import Observation
+
+nonisolated enum Person: String, Codable, CaseIterable, Identifiable {
+    case john = "John"
+    case mark = "Mark"
+
+    var id: Self { self }
+    var peer: Person { self == .john ? .mark : .john }
+}
+
+nonisolated enum CallEndReason: String, Decodable {
+    case canceled, declined, withdrew, hungUp
+
+    var actionTitle: String {
+        switch self {
+        case .canceled: "Cancel"
+        case .declined: "Decline"
+        case .withdrew: "Withdraw"
+        case .hungUp: "Hang Up"
+        }
+    }
+
+    var outcome: String {
+        switch self {
+        case .canceled: "canceled the call"
+        case .declined: "declined the call"
+        case .withdrew: "withdrew approval"
+        case .hungUp: "hung up"
+        }
+    }
+}
+
+nonisolated struct CallTermination: Decodable {
+    let by: Person
+    let reason: CallEndReason
+}
+
+struct Enrollment: Codable {
+    let person: Person
+    let server: URL
+    let session: String
+}
+
+nonisolated struct CallState: Decodable {
+    var callID: String?
+    var initiator: Person?
+    var ended = false
+    var termination: CallTermination?
+    var results: [String: String] = [:]
+    var roomAccess = false
+}
+
+private nonisolated struct Challenge: Decodable {
+    let challengeID: String
+    let payload: String
+    let expires: Int64
+}
+private nonisolated struct Registration: Decodable { let session: String }
+private nonisolated struct ServiceError: Decodable, LocalizedError {
+    let error: String
+    var errorDescription: String? { error }
+}
+
+private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+struct AudioAttempt: Equatable {
+    let callID: String
+    let retry: Int
+}
+
+@Observable
+final class CallModel {
+    #if targetEnvironment(simulator)
+    var serverAddress = "http://127.0.0.1:8787"
+    #else
+    var serverAddress = ""
+    #endif
+    var person = Person.john
+    var code = ""
+    private(set) var enrollment: Enrollment?
+    private(set) var state = CallState()
+    private(set) var busy = false
+    private(set) var message: String?
+    private(set) var connectionIssue: String?
+    private let identity = DeviceIdentity()
+    let audio = CallAudio()
+    #if DEBUG
+    let trace = CallTrace()
+    #endif
+    private let network = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+    private var stateGeneration = 0
+    private var audioRetry = 0
+    private var endingCall: String?
+
+    init() {
+        do { enrollment = try identity.enrollment() }
+        catch { message = "Secure installation storage is unavailable." }
+        #if DEBUG
+        if enrollment != nil { trace.fingerprint = identity.signingFingerprint() }
+        audio.trace = { [weak self] detail, step in self?.trace.record(.audio, detail, step: step) }
+        #endif
+    }
+
+    var active: Bool { state.callID != nil && !state.ended }
+
+    var localApprovalVerified: Bool {
+        guard let person = enrollment?.person else { return false }
+        return state.results[person.rawValue] == "Verified"
+    }
+
+    var callConnected: Bool {
+        guard active, state.roomAccess, let callID = state.callID else { return false }
+        return audio.connectedCallID == callID
+    }
+
+    var callHeading: String {
+        if state.ended { return endDescription(for: state) }
+        guard active, let person = enrollment?.person else { return "Call status" }
+        if state.roomAccess || state.initiator == nil { return "Call with \(person.peer.rawValue)" }
+        return state.initiator == person
+            ? "Calling \(person.peer.rawValue)"
+            : "Incoming call from \(person.peer.rawValue)"
+    }
+
+    var endAction: CallEndReason {
+        if callConnected { return .hungUp }
+        guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
+            return .canceled
+        }
+        return localApprovalVerified ? .withdrew : .declined
+    }
+
+    var audioAttempt: AudioAttempt? {
+        guard state.roomAccess, let callID = state.callID, callID != endingCall else { return nil }
+        return AudioAttempt(callID: callID, retry: audioRetry)
+    }
+
+    var audioStatus: String {
+        if endingCall == state.callID && endingCall != nil { return "Ending call…" }
+        if state.ended { return "Ended" }
+        return audioAttempt == nil ? "Waiting for approvals" : audio.status
+    }
+
+    func runAudio(_ attempt: AudioAttempt) async {
+        await audio.join(callID: attempt.callID) {
+            self.recordTrace(.device, "Requesting audio access")
+            do {
+                let credentials: AudioAccess = try await self.request("token", body: ["callID": attempt.callID])
+                self.recordTrace(.backend, "Issued microphone-only room access")
+                return credentials
+            } catch {
+                #if DEBUG
+                if !Task.isCancelled {
+                    self.recordFailure(error, action: "Audio access request", step: .incomingAudio)
+                }
+                #endif
+                throw AudioFailure(message: self.userMessage(error))
+            }
+        }
+    }
+
+    func retryAudio() {
+        recordTrace(.device, "Retry Audio tapped")
+        audioRetry += 1
+    }
+
+    func register() async {
+        await perform("Register Installation") {
+            let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: address), Self.allowedServer(url) else {
+                throw ServiceError(error: "Enter a valid approval server address.")
+            }
+            let publicKey = try identity.publicKey()
+            recordTrace(.device, "Prepared this installation’s P-256 public key")
+            let response: Registration = try await request(
+                "register", server: url,
+                body: ["user": person.rawValue,
+                       "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                       "publicKey": publicKey.base64EncodedString(),
+                       "session": try identity.registrationSession()]
+            )
+            recordTrace(.backend, "Registered this installation’s public key")
+            let registered = Enrollment(person: person, server: url, session: response.session)
+            try identity.save(registered)
+            #if DEBUG
+            trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
+            #endif
+            enrollment = registered
+            code = ""
+        }
+    }
+
+    func start() async {
+        await perform("Start Call") {
+            updateState(try await request("call"), startedHere: true)
+        }
+    }
+
+    func approve() async {
+        guard let callID = state.callID else { return }
+        await perform("Approve", step: .approval) {
+            let challenge: Challenge = try await request("challenge", body: ["callID": callID])
+            #if DEBUG
+            let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
+            trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
+            #endif
+            recordTrace(.device, "Requesting approval · \(DeviceIdentity.label)")
+            let signature = try await identity.sign(challenge.payload)
+            recordTrace(.device, "Signed the challenge with this installation’s key")
+            do {
+                updateState(try await request("approve", body: [
+                    "callID": callID, "challengeID": challenge.challengeID,
+                    "signature": signature.base64EncodedString()
+                ]))
+            } catch {
+                await refresh()
+                throw error
+            }
+        }
+    }
+
+    func endCall() async {
+        guard active, let callID = state.callID else { return }
+        let action = endAction
+        await perform(action.actionTitle) {
+            endingCall = callID
+            defer { endingCall = nil }
+            do {
+                updateState(try await request("hangup", body: [
+                    "callID": callID,
+                    "action": action == .hungUp ? "hangup" : "cancel"
+                ]))
+            } catch {
+                await refresh()
+                throw error
+            }
+        }
+    }
+
+    func poll() async {
+        while !Task.isCancelled {
+            if !busy { await refresh() }
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { break }
+        }
+    }
+
+    private func refresh() async {
+        let generation = stateGeneration
+        do {
+            let updated: CallState = try await request("state")
+            guard !Task.isCancelled, generation == stateGeneration else { return }
+            updateState(updated)
+            if connectionIssue != nil { recordTrace(.device, "Approval service connection restored") }
+            connectionIssue = nil
+        } catch {
+            guard !Task.isCancelled, generation == stateGeneration else { return }
+            let issue = userMessage(error)
+            if connectionIssue != issue { recordTrace(.device, "Couldn’t refresh call status") }
+            connectionIssue = issue
+        }
+    }
+
+    private func perform(
+        _ action: String, step: CallActivityStep? = nil, _ operation: () async throws -> Void
+    ) async {
+        guard !busy else { return }
+        busy = true
+        stateGeneration += 1
+        message = nil
+        defer { busy = false }
+        recordTrace(.device, "\(action) tapped", step: step)
+        do { try await operation() }
+        catch {
+            #if DEBUG
+            if !Task.isCancelled {
+                recordFailure(error, action: action, step: step == .approval ? .verification : nil)
+            }
+            #endif
+            message = userMessage(error)
+        }
+    }
+
+    private func recordTrace(
+        _ source: TraceSource, _ detail: @autoclosure () -> String, step: CallActivityStep? = nil
+    ) {
+        #if DEBUG
+        trace.record(source, detail(), step: step)
+        #endif
+    }
+
+    private func updateState(_ updated: CallState, startedHere: Bool = false) {
+        #if DEBUG
+        recordCallChanges(updated, startedHere: startedHere)
+        #endif
+        state = updated
+    }
+
+    private func endDescription(for state: CallState) -> String {
+        guard let ending = state.termination else { return "Call ended" }
+        let subject = ending.by == enrollment?.person ? "You" : ending.by.rawValue
+        return "\(subject) \(ending.reason.outcome)"
+    }
+
+    #if DEBUG
+    private func recordCallChanges(_ updated: CallState, startedHere: Bool) {
+        let sameCall = updated.callID == state.callID
+        if !sameCall { trace.beginCall() }
+        if !sameCall, updated.callID != nil, !updated.ended {
+            trace.record(.backend, startedHere ? "Created call · waiting for approvals"
+                : "Active call detected · checking approvals", step: .room)
+        }
+        let waitingForLocalApproval = enrollment.map { updated.results[$0.person.rawValue] == "Pending" } ?? false
+        for participant in Person.allCases {
+            let result = updated.results[participant.rawValue]
+            let previous = sameCall ? state.results[participant.rawValue] : nil
+            guard result != previous else { continue }
+            let isLocal = participant == enrollment?.person
+            let subject = isLocal ? "Your" : "\(participant.rawValue)’s"
+            let outcome: String
+            switch result {
+            case "Verified": outcome = "signature verified"
+            case "Expired": outcome = "challenge expired"
+            case "Wrong key / invalid signature": outcome = "signature rejected · invalid signature or wrong key"
+            case "Pending" where previous != nil: outcome = "approval pending"
+            default: continue
+            }
+            let showInActivity = isLocal || (result == "Verified" && waitingForLocalApproval)
+            trace.record(.backend, "\(subject) \(outcome)", step: showInActivity ? .verification : nil)
+        }
+        if updated.roomAccess && (!sameCall || !state.roomAccess) {
+            trace.record(.backend, "Both verified · room granted", step: .room)
+        } else if state.roomAccess && !updated.roomAccess {
+            trace.record(.backend, "Room access locked")
+        }
+        if updated.ended && (!sameCall || !state.ended) {
+            trace.record(.backend, endDescription(for: updated), step: .room)
+        } else if updated.callID == nil && state.callID != nil {
+            trace.record(.backend, "No active call reported")
+        }
+    }
+
+    private func recordFailure(_ error: Error, action: String, step: CallActivityStep? = nil) {
+        if let identityError = error as? IdentityError {
+            trace.record(.device, identityError.errorDescription ?? "Signing failed", step: step)
+        } else if let serviceError = error as? ServiceError {
+            // Only known values are displayed here. Never copy arbitrary response text into the trace.
+            let detail: String
+            switch serviceError.error {
+            case "Replay rejected": detail = "Rejected a replayed challenge"
+            case "Unknown challenge": detail = "Rejected an unknown challenge"
+            case "Challenge expired": detail = "Rejected an expired challenge"
+            case "Signature rejected": detail = "Rejected the submitted signature"
+            case "Setup code invalid or already used": detail = "Enrollment declined · invalid or used setup code"
+            case "Both approvals required": detail = "Audio access denied · waiting for both approvals"
+            case "Can’t reach the audio service. Try again.": detail = "Couldn’t reach the audio service"
+            case "Call is no longer active": detail = "Call is no longer active"
+            case "Call ended. Audio server did not confirm room closure.":
+                detail = "Call ended · audio server did not confirm room closure"
+            case "A call is already active": detail = "A call is already active"
+            case "Enter a valid approval server address.":
+                trace.record(.device, "Invalid approval server address", step: step)
+                return
+            default:
+                trace.record(.device, "\(action) failed · unexpected approval service response", step: step)
+                return
+            }
+            trace.record(.backend, detail, step: step)
+        } else if error is URLError {
+            trace.record(.device, "\(action) failed · approval service unreachable", step: step)
+        } else {
+            trace.record(.device, "\(action) failed", step: step)
+        }
+    }
+    #endif
+
+    private func request<Value: Decodable>(
+        _ route: String, server: URL? = nil, body: [String: String] = [:]
+    ) async throws -> Value {
+        guard let server = server ?? enrollment?.server else {
+            throw ServiceError(error: "This installation is not registered.")
+        }
+        var request = URLRequest(url: server.appending(path: route), timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let session = enrollment?.session {
+            request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONEncoder().encode(body)
+        let (data, response) = try await network.data(for: request)
+        guard let response = response as? HTTPURLResponse,
+              (200..<300).contains(response.statusCode) else {
+            throw (try? JSONDecoder().decode(ServiceError.self, from: data))
+                ?? ServiceError(error: "The approval service did not accept the request.")
+        }
+        return try JSONDecoder().decode(Value.self, from: data)
+    }
+
+    private static func allowedServer(_ url: URL) -> Bool {
+        guard let host = url.host, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else { return false }
+        #if targetEnvironment(simulator)
+        if url.scheme == "http", ["127.0.0.1", "localhost"].contains(host) { return true }
+        #endif
+        return url.scheme == "https"
+    }
+
+    private func userMessage(_ error: Error) -> String {
+        if let error = error as? ServiceError { return error.error }
+        if let error = error as? IdentityError { return error.errorDescription ?? "Signing failed." }
+        if error is URLError { return "Can’t reach the approval server. Check the address and connection." }
+        return "SecureCom couldn’t complete the request."
+    }
+}
