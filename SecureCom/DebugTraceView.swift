@@ -72,7 +72,7 @@ struct FullCallTrace: View {
                 Section {
                     if let fingerprint = trace.fingerprint {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("P-256 fingerprint").font(.caption)
+                            Text("ML-DSA-65 fingerprint").font(.caption)
                             Text(fingerprint).font(.footnote.monospaced())
                         }
                         .textSelection(.enabled)

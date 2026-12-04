@@ -40,6 +40,28 @@ struct Enrollment: Codable {
     let person: Person
     let server: URL
     let session: String
+    let ecdsaEnrolled: Bool
+}
+
+nonisolated enum SignatureResult: String, Decodable {
+    case pending, verified, invalid, missing, expired, unavailable, notChecked
+
+    var title: String {
+        switch self {
+        case .pending: "Pending"
+        case .verified: "Verified"
+        case .invalid: "Invalid signature"
+        case .missing: "Signature missing"
+        case .expired: "Expired"
+        case .unavailable: "Unavailable"
+        case .notChecked: "Not checked"
+        }
+    }
+}
+
+nonisolated struct ApprovalResult: Decodable, Equatable {
+    let mlDsa: SignatureResult
+    let ecdsa: SignatureResult
 }
 
 nonisolated struct CallState: Decodable {
@@ -47,7 +69,7 @@ nonisolated struct CallState: Decodable {
     var initiator: Person?
     var ended = false
     var termination: CallTermination?
-    var results: [String: String] = [:]
+    var results: [String: ApprovalResult] = [:]
     var roomAccess = false
 }
 
@@ -56,7 +78,10 @@ private nonisolated struct Challenge: Decodable {
     let payload: String
     let expires: Int64
 }
-private nonisolated struct Registration: Decodable { let session: String }
+private nonisolated struct Registration: Decodable {
+    let session: String
+    let ecdsaEnrolled: Bool
+}
 private nonisolated struct ServiceError: Decodable, LocalizedError {
     let error: String
     var errorDescription: String? { error }
@@ -114,7 +139,7 @@ final class CallModel {
 
     var localApprovalVerified: Bool {
         guard let person = enrollment?.person else { return false }
-        return state.results[person.rawValue] == "Verified"
+        return state.results[person.rawValue]?.mlDsa == .verified
     }
 
     var callConnected: Bool {
@@ -179,17 +204,22 @@ final class CallModel {
             guard let url = URL(string: address), Self.allowedServer(url) else {
                 throw ServiceError(error: "Enter a valid approval server address.")
             }
-            let publicKey = try identity.publicKey()
-            recordTrace(.device, "Prepared this installation’s P-256 public key")
-            let response: Registration = try await request(
-                "register", server: url,
-                body: ["user": person.rawValue,
-                       "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-                       "publicKey": publicKey.base64EncodedString(),
-                       "session": try identity.registrationSession()]
+            let publicKey = try identity.mlDsaPublicKey()
+            var body = [
+                "user": person.rawValue,
+                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                "mlDsaPublicKey": publicKey.base64EncodedString(),
+                "session": try identity.registrationSession()
+            ]
+            if let ecdsa = try? identity.ecdsaPublicKey() {
+                body["ecdsaPublicKey"] = ecdsa.base64EncodedString()
+            }
+            let response: Registration = try await request("register", server: url, body: body)
+            recordTrace(.backend, response.ecdsaEnrolled ? "Registered ML-DSA-65 and ECDSA public keys"
+                        : "Registered ML-DSA-65 public key · ECDSA unavailable")
+            let registered = Enrollment(
+                person: person, server: url, session: response.session, ecdsaEnrolled: response.ecdsaEnrolled
             )
-            recordTrace(.backend, "Registered this installation’s public key")
-            let registered = Enrollment(person: person, server: url, session: response.session)
             try identity.save(registered)
             #if DEBUG
             trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
@@ -206,21 +236,34 @@ final class CallModel {
     }
 
     func approve() async {
-        guard let callID = state.callID else { return }
+        guard let callID = state.callID, let enrollment else { return }
         await perform("Approve", step: .approval) {
+            #if DEBUG
+            let started = ContinuousClock.now
+            defer { recordSigningTime("Approve flow", started.duration(to: .now)) }
+            #endif
             let challenge: Challenge = try await request("challenge", body: ["callID": callID])
             #if DEBUG
             let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
             trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
             #endif
             recordTrace(.device, "Requesting approval · \(DeviceIdentity.label)")
-            let signature = try await identity.sign(challenge.payload)
-            recordTrace(.device, "Signed the challenge with this installation’s key")
+            let signatures = try await identity.sign(challenge.payload, includeECDSA: enrollment.ecdsaEnrolled) {
+                #if DEBUG
+                self.recordSigningTime($0, $1)
+                #endif
+            }
+            recordTrace(.device, "ML-DSA-65 signature · \(signatures.mlDsa.count) bytes")
+            var body = [
+                "callID": callID, "challengeID": challenge.challengeID,
+                "mlDsaSignature": signatures.mlDsa.base64EncodedString()
+            ]
+            if let ecdsa = signatures.ecdsa {
+                recordTrace(.device, "ECDSA signature · \(ecdsa.count) bytes")
+                body["ecdsaSignature"] = ecdsa.base64EncodedString()
+            }
             do {
-                updateState(try await request("approve", body: [
-                    "callID": callID, "challengeID": challenge.challengeID,
-                    "signature": signature.base64EncodedString()
-                ]))
+                updateState(try await request("approve", body: body))
             } catch {
                 await refresh()
                 throw error
@@ -312,6 +355,27 @@ final class CallModel {
     }
 
     #if DEBUG
+    private func recordSigningTime(_ label: String, _ duration: Duration) {
+        trace.record(.device, "\(label) · \(duration.traceMilliseconds) ms")
+    }
+
+    private func recordApprovalRequest(_ route: String, _ requestBytes: Int, response: HTTPURLResponse?,
+                                       _ responseBytes: Int, _ duration: Duration) {
+        trace.record(.device, "\(route.capitalized) HTTP · \(duration.traceMilliseconds) ms · \(requestBytes) B sent · \(responseBytes) B received")
+        guard let metrics = response?.value(forHTTPHeaderField: "Server-Timing") else { return }
+        for metric in metrics.split(separator: ",") {
+            let fields = metric.trimmingCharacters(in: .whitespaces).components(separatedBy: ";dur=")
+            guard fields.count == 2, let milliseconds = Double(fields[1]), milliseconds.isFinite, milliseconds >= 0 else { continue }
+            let label: String
+            switch fields[0] {
+            case "mldsa65": label = "ML-DSA-65"
+            case "ecdsa": label = "ECDSA"
+            default: continue
+            }
+            trace.record(.backend, "\(label) verify · \(String(format: "%.3f", milliseconds)) ms")
+        }
+    }
+
     private func recordCallChanges(_ updated: CallState, startedHere: Bool) {
         let sameCall = updated.callID == state.callID
         if !sameCall { trace.beginCall() }
@@ -319,32 +383,36 @@ final class CallModel {
             trace.record(.backend, startedHere ? "Created call · waiting for approvals"
                 : "Active call detected · checking approvals", step: .room)
         }
-        let waitingForLocalApproval = enrollment.map { updated.results[$0.person.rawValue] == "Pending" } ?? false
+        let waitingForLocalApproval = enrollment.map { updated.results[$0.person.rawValue]?.mlDsa == .pending } ?? false
         for participant in Person.allCases {
             let result = updated.results[participant.rawValue]
             let previous = sameCall ? state.results[participant.rawValue] : nil
-            guard result != previous else { continue }
+            guard let result, result != previous else { continue }
             let isLocal = participant == enrollment?.person
             let subject = isLocal ? "Your" : "\(participant.rawValue)’s"
             let outcome: String
-            switch result {
-            case "Verified": outcome = "signature verified"
-            case "Expired": outcome = "challenge expired"
-            case "Wrong key / invalid signature": outcome = "signature rejected · invalid signature or wrong key"
-            case "Pending" where previous != nil: outcome = "approval pending"
+            switch result.mlDsa {
+            case .verified: outcome = "signature verified"
+            case .expired: outcome = "challenge expired"
+            case .invalid: outcome = "signature rejected"
+            case .missing: outcome = "signature missing"
+            case .pending where previous != nil: outcome = "approval pending"
             default: continue
             }
-            let showInActivity = isLocal || (result == "Verified" && waitingForLocalApproval)
-            trace.record(.backend, "\(subject) \(outcome)", step: showInActivity ? .verification : nil)
+            let showInActivity = isLocal || (result.mlDsa == .verified && waitingForLocalApproval)
+            trace.record(.backend, "\(subject) ML-DSA-65 \(outcome)", step: showInActivity ? .verification : nil)
+            if result.ecdsa != .pending && result.ecdsa != .notChecked {
+                trace.record(.backend, "\(subject) ECDSA · \(result.ecdsa.title)")
+            }
         }
-        if updated.roomAccess && (!sameCall || !state.roomAccess) {
+        if updated.ended && (!sameCall || !state.ended) {
+            trace.revokeApprovals(outcome: endDescription(for: updated))
+        } else if updated.roomAccess && (!sameCall || !state.roomAccess) {
             trace.record(.backend, "Both verified · room granted", step: .room)
         } else if state.roomAccess && !updated.roomAccess {
             trace.record(.backend, "Room access locked")
         }
-        if updated.ended && (!sameCall || !state.ended) {
-            trace.record(.backend, endDescription(for: updated), step: .room)
-        } else if updated.callID == nil && state.callID != nil {
+        if updated.callID == nil && state.callID != nil {
             trace.record(.backend, "No active call reported")
         }
     }
@@ -359,7 +427,7 @@ final class CallModel {
             case "Replay rejected": detail = "Rejected a replayed challenge"
             case "Unknown challenge": detail = "Rejected an unknown challenge"
             case "Challenge expired": detail = "Rejected an expired challenge"
-            case "Signature rejected": detail = "Rejected the submitted signature"
+            case "ML-DSA-65 signature rejected": detail = "Rejected the required ML-DSA-65 signature"
             case "Setup code invalid or already used": detail = "Enrollment declined · invalid or used setup code"
             case "Both approvals required": detail = "Audio access denied · waiting for both approvals"
             case "Can’t reach the audio service. Try again.": detail = "Couldn’t reach the audio service"
@@ -395,8 +463,18 @@ final class CallModel {
         if let session = enrollment?.session {
             request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = try JSONEncoder().encode(body)
+        let encodedBody = try JSONEncoder().encode(body)
+        request.httpBody = encodedBody
+        #if DEBUG
+        let started = ContinuousClock.now
+        #endif
         let (data, response) = try await network.data(for: request)
+        #if DEBUG
+        if route == "challenge" || route == "approve" {
+            recordApprovalRequest(route, encodedBody.count, response: response as? HTTPURLResponse,
+                                  data.count, started.duration(to: .now))
+        }
+        #endif
         guard let response = response as? HTTPURLResponse,
               (200..<300).contains(response.statusCode) else {
             throw (try? JSONDecoder().decode(ServiceError.self, from: data))

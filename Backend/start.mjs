@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMedia } from './media.mjs';
@@ -19,6 +20,8 @@ function stop(code) {
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => stop(0));
 
 async function start() {
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    if (major < 24 || (major === 24 && minor < 6)) throw new Error('ML-DSA-65 requires Node.js 24.6 or later.');
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     let settings, tls;
     if (phones) {
@@ -67,7 +70,7 @@ async function start() {
     }
 
     const media = createMedia({ ...settings, cloud: phones });
-    ({ server } = createService({ directory, media, tls }));
+    ({ server } = createService({ directory: join(directory, 'approval-v2'), media, tls }));
     server.listen(phones ? 8788 : 8787, phones ? '0.0.0.0' : '127.0.0.1');
     try { await once(server, 'listening'); }
     catch { throw new Error(`Could not open the approval service port ${phones ? 8788 : 8787}.`); }
@@ -79,7 +82,7 @@ async function start() {
 try { await start(); }
 catch (error) {
     // Error details from applications, TLS, and SDK calls may contain configuration.
-    const known = ['Provide private/', 'Local LiveKit did not start.', 'Could not open'];
+    const known = ['ML-DSA-65 requires', 'Provide private/', 'Local LiveKit did not start.', 'Could not open'];
     console.error(known.some(prefix => error.message.startsWith(prefix)) ? error.message : 'SecureCom could not start.');
     stop(1);
 }

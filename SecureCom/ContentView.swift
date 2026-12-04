@@ -88,9 +88,13 @@ struct ContentView: View {
             .accessibilityElement(children: .combine)
         }
         Section(model.callHeading) {
-            ForEach(Person.allCases) { person in
-                LabeledContent(person.rawValue, value: model.state.results[person.rawValue] ?? "No call")
-                    .accessibilityIdentifier("approval-\(person.rawValue)")
+            if model.state.ended {
+                Label("Call approvals revoked", systemImage: "lock.fill")
+                    .accessibilityIdentifier("call-approvals-revoked")
+            } else {
+                ForEach(Person.allCases) { person in
+                    approvalRow(person)
+                }
             }
             LabeledContent("Room access", value: model.state.roomAccess ? "Granted" : "Locked")
             LabeledContent("Audio", value: model.audioStatus)
@@ -105,6 +109,23 @@ struct ContentView: View {
             callActions(enrollment)
                 .listRowBackground(Color.clear)
         }
+    }
+
+    private func approvalRow(_ person: Person) -> some View {
+        LabeledContent(person.rawValue) {
+            if let result = model.state.results[person.rawValue] {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("ML-DSA-65 · \(result.mlDsa.title)")
+                    Text("ECDSA (optional) · \(result.ecdsa.title)")
+                        .font(.caption)
+                }
+                .multilineTextAlignment(.trailing)
+            } else {
+                Text("No call")
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("approval-\(person.rawValue)")
     }
 
     @ViewBuilder

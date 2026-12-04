@@ -29,6 +29,7 @@ final class CallAudio {
     #endif
 
     func join(callID: String, access: () async throws -> AudioAccess) async {
+        let started = ContinuousClock.now
         let previousRoom = room
         let current = Room(roomOptions: RoomOptions(reportRemoteTrackStatistics: true))
         room = current
@@ -82,7 +83,7 @@ final class CallAudio {
                 #endif
                 throw AudioFailure(message: "Microphone couldn’t start. Try audio again.")
             }
-            try await monitor(current, callID: callID)
+            try await monitor(current, callID: callID, started: started)
         } catch {
             if !Task.isCancelled && room === current {
                 status = (error as? AudioFailure)?.message ?? "Audio connection failed. Try again."
@@ -102,7 +103,7 @@ final class CallAudio {
         if room === current { room = nil }
     }
 
-    private func monitor(_ current: Room, callID: String) async throws {
+    private func monitor(_ current: Room, callID: String, started: ContinuousClock.Instant) async throws {
         #if DEBUG
         var reconnecting = false
         var sawPeerAudio = false
@@ -126,6 +127,7 @@ final class CallAudio {
                 #if DEBUG
                 if !sawPeerAudio && receivedPackets > 0 {
                     record("Received peer audio packets", step: .incomingAudio)
+                    record("Audio startup to first observed peer packets · \(started.duration(to: .now).traceMilliseconds) ms")
                     sawPeerAudio = true
                 }
                 #endif

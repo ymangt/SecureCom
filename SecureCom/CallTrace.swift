@@ -12,6 +12,14 @@ enum CallActivityStep: Equatable {
 }
 
 #if DEBUG
+extension Duration {
+    var traceMilliseconds: String {
+        let parts = components
+        let milliseconds = Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
+        return String(format: "%.3f", milliseconds)
+    }
+}
+
 @Observable
 final class CallTrace {
     struct Entry: Identifiable {
@@ -38,6 +46,12 @@ final class CallTrace {
 
     func beginCall() {
         recentEntries.removeAll()
+    }
+
+    func revokeApprovals(outcome: String) {
+        recentEntries.removeAll { $0.step == .verification }
+        record(.backend, outcome)
+        record(.backend, "Call approvals revoked · room locked", step: .room)
     }
 
     func clear() {
