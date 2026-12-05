@@ -13,8 +13,21 @@ struct AudioFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+@MainActor
+protocol CallAudioClient: AnyObject {
+    var status: String { get }
+    var canRetry: Bool { get }
+    var receivedPackets: UInt64 { get }
+    var connectedCallID: String? { get }
+    #if DEBUG
+    var trace: ((String, CallActivityStep?) -> Void)? { get set }
+    #endif
+
+    func join(callID: String, access: @MainActor () async throws -> AudioAccess) async
+}
+
 @Observable
-final class CallAudio {
+final class CallAudio: CallAudioClient {
     private(set) var status = "Starting audio…"
     private(set) var canRetry = false
     private(set) var receivedPackets: UInt64 = 0
@@ -28,7 +41,7 @@ final class CallAudio {
     }
     #endif
 
-    func join(callID: String, access: () async throws -> AudioAccess) async {
+    func join(callID: String, access: @MainActor () async throws -> AudioAccess) async {
         let started = ContinuousClock.now
         let previousRoom = room
         let current = Room(roomOptions: RoomOptions(reportRemoteTrackStatistics: true))

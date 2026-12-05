@@ -9,8 +9,8 @@ nonisolated enum Person: String, Codable, CaseIterable, Identifiable {
     var peer: Person { self == .john ? .mark : .john }
 }
 
-nonisolated enum CallEndReason: String, Decodable {
-    case canceled, declined, withdrew, hungUp
+nonisolated enum CallEndReason: String, Codable {
+    case canceled, declined, withdrew, hungUp, approvalExpired
 
     var actionTitle: String {
         switch self {
@@ -18,6 +18,7 @@ nonisolated enum CallEndReason: String, Decodable {
         case .declined: "Decline"
         case .withdrew: "Withdraw"
         case .hungUp: "Hang Up"
+        case .approvalExpired: "End Call"
         }
     }
 
@@ -27,12 +28,13 @@ nonisolated enum CallEndReason: String, Decodable {
         case .declined: "declined the call"
         case .withdrew: "withdrew approval"
         case .hungUp: "hung up"
+        case .approvalExpired: "approval window expired"
         }
     }
 }
 
 nonisolated struct CallTermination: Decodable {
-    let by: Person
+    let by: Person?
     let reason: CallEndReason
 }
 
@@ -102,6 +104,11 @@ struct AudioAttempt: Equatable {
     let retry: Int
 }
 
+private struct LocalCallEnd: Codable {
+    let callID: String
+    let action: CallEndReason
+}
+
 @Observable
 final class CallModel {
     #if targetEnvironment(simulator)
@@ -116,26 +123,44 @@ final class CallModel {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var connectionIssue: String?
-    private let identity = DeviceIdentity()
-    let audio = CallAudio()
+    @ObservationIgnored private lazy var identity = DeviceIdentity()
+    let audio: any CallAudioClient
     #if DEBUG
     let trace = CallTrace()
     #endif
-    private let network = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+    private let requestData: (URLRequest) async throws -> (Data, URLResponse)
+    private let defaults: UserDefaults
+    private static let localEndKey = "SecureCom.lastLocalCallEnd"
     private var stateGeneration = 0
     private var audioRetry = 0
-    private var endingCall: String?
+    private var localEnd: LocalCallEnd?
+    private var submittingEnd = false
 
-    init() {
-        do { enrollment = try identity.enrollment() }
+    init(enrollment: Enrollment? = nil, audio: (any CallAudioClient)? = nil,
+         defaults: UserDefaults = .standard,
+         requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.audio = audio ?? CallAudio()
+        self.defaults = defaults
+        if let requestData {
+            self.requestData = requestData
+        } else {
+            let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+            self.requestData = { try await session.data(for: $0) }
+        }
+        if let data = defaults.data(forKey: Self.localEndKey) {
+            localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
+        }
+        do { self.enrollment = try enrollment ?? identity.enrollment() }
         catch { message = "Secure installation storage is unavailable." }
         #if DEBUG
-        if enrollment != nil { trace.fingerprint = identity.signingFingerprint() }
-        audio.trace = { [weak self] detail, step in self?.trace.record(.audio, detail, step: step) }
+        if enrollment == nil, self.enrollment != nil { trace.fingerprint = identity.signingFingerprint() }
+        self.audio.trace = { [weak self] detail, step in self?.trace.record(.audio, detail, step: step) }
         #endif
     }
 
     var active: Bool { state.callID != nil && !state.ended }
+
+    var awaitingEndConfirmation: Bool { active && localEnd?.callID == state.callID }
 
     var localApprovalVerified: Bool {
         guard let person = enrollment?.person else { return false }
@@ -143,7 +168,7 @@ final class CallModel {
     }
 
     var callConnected: Bool {
-        guard active, state.roomAccess, let callID = state.callID else { return false }
+        guard active, state.roomAccess, !awaitingEndConfirmation, let callID = state.callID else { return false }
         return audio.connectedCallID == callID
     }
 
@@ -157,6 +182,7 @@ final class CallModel {
     }
 
     var endAction: CallEndReason {
+        if awaitingEndConfirmation, let localEnd { return localEnd.action }
         if callConnected { return .hungUp }
         guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
             return .canceled
@@ -165,17 +191,20 @@ final class CallModel {
     }
 
     var audioAttempt: AudioAttempt? {
-        guard state.roomAccess, let callID = state.callID, callID != endingCall else { return nil }
+        guard active, state.roomAccess, !awaitingEndConfirmation, let callID = state.callID else { return nil }
         return AudioAttempt(callID: callID, retry: audioRetry)
     }
 
     var audioStatus: String {
-        if endingCall == state.callID && endingCall != nil { return "Ending call…" }
         if state.ended { return "Ended" }
+        if awaitingEndConfirmation {
+            return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
+        }
         return audioAttempt == nil ? "Waiting for approvals" : audio.status
     }
 
     func runAudio(_ attempt: AudioAttempt) async {
+        guard attempt == audioAttempt else { return }
         await audio.join(callID: attempt.callID) {
             self.recordTrace(.device, "Requesting audio access")
             do {
@@ -194,6 +223,7 @@ final class CallModel {
     }
 
     func retryAudio() {
+        guard audioAttempt != nil else { return }
         recordTrace(.device, "Retry Audio tapped")
         audioRetry += 1
     }
@@ -236,7 +266,7 @@ final class CallModel {
     }
 
     func approve() async {
-        guard let callID = state.callID, let enrollment else { return }
+        guard active, !awaitingEndConfirmation, let callID = state.callID, let enrollment else { return }
         await perform("Approve", step: .approval) {
             #if DEBUG
             let started = ContinuousClock.now
@@ -275,8 +305,11 @@ final class CallModel {
         guard active, let callID = state.callID else { return }
         let action = endAction
         await perform(action.actionTitle) {
-            endingCall = callID
-            defer { endingCall = nil }
+            let end = LocalCallEnd(callID: callID, action: action)
+            localEnd = end
+            defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
+            submittingEnd = true
+            defer { submittingEnd = false }
             do {
                 updateState(try await request("hangup", body: [
                     "callID": callID,
@@ -297,7 +330,7 @@ final class CallModel {
         }
     }
 
-    private func refresh() async {
+    func refresh() async {
         let generation = stateGeneration
         do {
             let updated: CallState = try await request("state")
@@ -350,7 +383,9 @@ final class CallModel {
 
     private func endDescription(for state: CallState) -> String {
         guard let ending = state.termination else { return "Call ended" }
-        let subject = ending.by == enrollment?.person ? "You" : ending.by.rawValue
+        if ending.reason == .approvalExpired { return "Approval window expired" }
+        guard let by = ending.by else { return "Call ended" }
+        let subject = by == enrollment?.person ? "You" : by.rawValue
         return "\(subject) \(ending.reason.outcome)"
     }
 
@@ -468,7 +503,7 @@ final class CallModel {
         #if DEBUG
         let started = ContinuousClock.now
         #endif
-        let (data, response) = try await network.data(for: request)
+        let (data, response) = try await requestData(request)
         #if DEBUG
         if route == "challenge" || route == "approve" {
             recordApprovalRequest(route, encodedBody.count, response: response as? HTTPURLResponse,

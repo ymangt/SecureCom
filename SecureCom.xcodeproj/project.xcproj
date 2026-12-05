@@ -21,11 +21,15 @@
   ],
   "files": [
     { "kind": "folder", "path": "SecureCom", "target-membership": [ "SecureCom" ] },
+    { "kind": "folder", "path": "SecureComTests", "target-membership": [ "SecureComTests" ] },
+    { "kind": "folder", "path": "SecureComSmokeTests", "target-membership": [ "SecureComSmokeTests" ] },
     {
       "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/SecureCom.app", "id": "E6EEFE4A403003459D307C88", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SecureComTests.xctest", "id": "246797FA37734AE940A6A891", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/SecureComSmokeTests.xctest", "id": "35D4D3C1AF3243309C8D2B3F", "type": "wrapper.cfbundle", "index": false },
       ],
     },
   ],
@@ -77,6 +81,51 @@
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2",
+      },
+    }, {
+      "name": "SecureComTests",
+      "id": "E0C1318BE91E4B79921530B7",
+      "product": "Products/SecureComTests.xctest",
+      "product-type": "bundle.unit-test",
+      "test-host-target": "SecureCom",
+      "dependencies": [
+        "SecureCom",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "BUNDLE_LOADER": "$(TEST_HOST)",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.ymangt.SecureCom.Tests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+        "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/SecureCom.app/SecureCom",
+      },
+    }, {
+      "name": "SecureComSmokeTests",
+      "id": "E890D6BAF562412E8409EE9B",
+      "product": "Products/SecureComSmokeTests.xctest",
+      "product-type": "bundle.ui-testing",
+      "test-host-target": "SecureCom",
+      "dependencies": [
+        "SecureCom",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.ymangt.SecureCom.SmokeTests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+        "TEST_TARGET_NAME": "SecureCom",
       },
     },
   ],

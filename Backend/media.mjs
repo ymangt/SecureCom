@@ -23,7 +23,8 @@ export function createMedia({ url, apiKey, apiSecret, cloud = false }) {
                 const cutoff = BigInt(Math.floor(Date.now() / 1000) + 1);
                 await Promise.allSettled(identities.map(identity => rooms.removeParticipant(room, identity, { revokeTokenTs: cutoff })));
             }
-            await rooms.deleteRoom(room);
+            try { await rooms.deleteRoom(room); }
+            catch (error) { if (error.code !== 'not_found') throw error; }
         },
     };
 }

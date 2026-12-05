@@ -231,3 +231,71 @@ test('canceling during room creation closes the room and withholds the token', a
     assert.deepEqual(ended.termination, { by: 'Mark', reason: 'canceled' });
     assert.equal(closed, true);
 });
+
+test('an unmatched approval expires and the next call requires fresh approvals', async t => {
+    let clock = 1_000;
+    const { invoke, approval } = await fixture(t, { now: () => clock, approvalWindow: 100 });
+    const original = await invoke('John', '/call');
+    const first = { callID: original.callID };
+    const john = await invoke('John', '/challenge', first);
+    await invoke('John', '/approve', { ...first, ...approval('John', john) });
+
+    clock += 100;
+    await assert.rejects(invoke('Mark', '/token', first), /no longer active/);
+    const expired = await invoke('Mark', '/state');
+    assert.equal(expired.ended, true);
+    assert.equal(expired.roomAccess, false);
+    assert.deepEqual(expired.termination, { reason: 'approvalExpired' });
+
+    const next = await invoke('Mark', '/call');
+    assert.notEqual(next.callID, original.callID);
+    assert.equal(next.roomAccess, false);
+    assert.equal(next.results.John.mlDsa, 'pending');
+    assert.equal(next.results.Mark.mlDsa, 'pending');
+    const body = { callID: next.callID };
+    for (const user of ['John', 'Mark']) {
+        const challenge = await invoke(user, '/challenge', body);
+        await invoke(user, '/approve', { ...body, ...approval(user, challenge) });
+    }
+    clock += 100;
+    assert.equal((await invoke('John', '/state')).roomAccess, true);
+});
+
+test('room cleanup can finish after a new call starts', { timeout: 3_000 }, async t => {
+    const nextCallStarted = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const cleanupCalls = [];
+    const { invoke, approval } = await fixture(t, {
+        cleanupRetryDelay: 15,
+        media: {
+            open: async () => {},
+            issue: async () => ({ token: 'test-room-credential' }),
+            end: async callID => {
+                cleanupCalls.push(callID);
+                if (cleanupCalls.length === 1) throw new Error('Simulated temporary audio-service failure');
+                await nextCallStarted.promise;
+                closed.resolve(callID);
+            },
+        },
+    });
+    const { callID } = await invoke('John', '/call');
+    const body = { callID };
+    for (const user of ['John', 'Mark']) {
+        const challenge = await invoke(user, '/challenge', body);
+        await invoke(user, '/approve', { ...body, ...approval(user, challenge) });
+    }
+    await invoke('John', '/token', body);
+    await assert.rejects(invoke('John', '/hangup', body), /did not confirm room closure/);
+    const ended = await invoke('Mark', '/state');
+    assert.equal(ended.ended, true);
+    assert.equal(ended.roomAccess, false);
+    await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
+
+    const next = await invoke('Mark', '/call');
+    nextCallStarted.resolve();
+    assert.notEqual(next.callID, callID);
+    assert.equal(next.roomAccess, false);
+    assert.equal(await closed.promise, callID);
+    assert.deepEqual(cleanupCalls, [callID, callID]);
+    await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
+});

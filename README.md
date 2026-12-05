@@ -12,27 +12,30 @@ The physical-iPhone implementation asks for Face ID for each new approval, even 
 
 This version supports two test identities, John and Mark. WebRTC protects audio in transit between each device and LiveKit. Larger groups and end-to-end media encryption are future milestones.
 
+## Simulator demo
+
+**v0.2 · ML-DSA-65 call approval.** John approves first and the room stays locked. After Mark approves, both simulators receive audio packets. Hang-up revokes both approvals and closes the room. The footer shows room and microphone counts measured by LiveKit during the recording.
+
+[![John and Mark in Simulator with both ML-DSA-65 approvals verified, room access granted, and incoming audio packet counts on both screens.](docs/demo/securecom-v0.2.png)](docs/demo/securecom-v0.2.mp4)
+
+[Open the 32-second simulator recording](docs/demo/securecom-v0.2.mp4) (MP4, no soundtrack)
+
 ## How it works
 
 ```mermaid
-flowchart LR
-    John["John’s SwiftUI app"]
-    Mark["Mark’s SwiftUI app"]
-    API["Node.js approval service"]
-    LK["LiveKit audio room"]
-
-    John -->|"Signed challenge"| API
-    Mark -->|"Signed challenge"| API
-    API -->|"Token after both approvals"| John
-    API -->|"Token after both approvals"| Mark
-    John <-->|"WebRTC audio"| LK
-    Mark <-->|"WebRTC audio"| LK
+flowchart TD
+    John["John signs his challenge"] --> API["Node.js verifies each approval"]
+    Mark["Mark signs his challenge"] --> API
+    API --> Gate{"Both ML-DSA-65 proofs valid?"}
+    Gate -->|No| Locked["Room stays locked"]
+    Gate -->|Yes| Tokens["Issue microphone-only room tokens"]
+    Tokens --> Audio["John and Mark join LiveKit audio"]
 ```
 
 1. John and Mark enroll with separate one-time codes. Each app sends its ML-DSA-65 public key and its P-256 ECDSA public key when available. The private keys stay on the device.
 2. Either participant starts the call. When each taps **Approve**, the backend issues a separate random challenge tied to that participant and call. Each challenge expires after 60 seconds.
-3. The backend verifies the signatures against each participant’s enrolled keys and consumes the challenge on submission. Both participants must pass ML-DSA-65. Each screen shows the backend’s required and optional verification results for both participants.
-4. The clients join LiveKit with room-scoped tokens and publish their microphones. Ending the call revokes its approvals and blocks further room-token requests. Both screens show **Call approvals revoked** and **Room access · Locked**. Full Trace retains the earlier signature results for debugging.
+3. The backend verifies the signatures against each participant’s enrolled keys and consumes the challenge on submission. Once the first ML-DSA-65 approval succeeds, the other participant has 60 seconds to approve. An expired call requires a new call and fresh approvals. Each screen shows both participants’ required and optional verification results.
+4. The clients join LiveKit with room-scoped tokens and publish their microphones. Tapping **Hang Up** keeps the local microphone off for that call, even if the server cannot confirm the request. When the backend ends the call, it revokes both approvals and blocks further room tokens. Both screens show **Call approvals revoked** and **Room access · Locked**.
 
 ## Security design
 
@@ -88,24 +91,19 @@ npm --prefix Backend test
 npm --prefix Backend run demo:status
 ```
 
-The HTTP integration tests cover token rejection before both required signatures pass, missing and invalid ML-DSA-65 signatures, acceptance with missing or invalid optional ECDSA, expiry, replay, microphone-only token claims, and hang-up. Run the status command in a second Terminal tab with the local services running. It reports LiveKit’s room, participant, and active microphone track counts. During a call, the incoming counters on the two Debug screens report received WebRTC packets.
+The HTTP integration tests cover enrollment, signature verification, replay, challenge and approval expiry, microphone-only token claims, hang-up, and retrying room cleanup after a new call starts. Run the status command in a second Terminal tab with the local services running. It reports LiveKit’s room, participant, and active microphone track counts. During a call, the incoming counters on the two Debug screens report received WebRTC packets.
+
+With both simulators booted, run the Swift hang-up regression and the paired simulator smoke test. For the smoke test, leave the local services running, enroll John on the first simulator and Mark on the second, grant microphone access, and start with no active call. Use the IDs from `xcrun simctl list devices booted`.
+
+```sh
+JOHN_SIMULATOR_ID='john-simulator-id'
+MARK_SIMULATOR_ID='mark-simulator-id'
+xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN_SIMULATOR_ID" \
+  -parallel-testing-enabled NO -only-testing:SecureComTests test
+bash scripts/simulator-smoke.sh "$JOHN_SIMULATOR_ID" "$MARK_SIMULATOR_ID"
+```
 
 **Full Trace** in Debug records Face ID wait on hardware, elapsed signing calls, backend verification, approval HTTP body sizes and round trips, and audio startup to the first observed incoming packets. Signature sizes are raw bytes. HTTP body sizes include JSON and Base64 and exclude headers and TLS framing. Signing times are measured by the app and include key access. The trace records counts and timings and excludes signature bytes, private keys, setup codes, and tokens.
-
-The v0.1 demo was verified on two iPhone simulators. Two signed approvals unlock the room, both simulators receive audio packets, and hang-up closes the room.
-
-<details>
-<summary>Earlier demo · v0.1</summary>
-
-This 23-second simulator recording shows the earlier ECDSA-only approval flow, with no soundtrack.
-
-https://github.com/user-attachments/assets/2e6a5a5c-c0a2-4afa-919b-6852eff0ebd3
-
-[Download the MP4](docs/demo/securecom-v0.1.mp4)
-
-![John and Mark in two iPhone simulators with both approvals verified, microphone audio live, and incoming packet counts on both screens.](docs/demo/securecom-v0.1.png)
-
-</details>
 
 ## Roadmap
 

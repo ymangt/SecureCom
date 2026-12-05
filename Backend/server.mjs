@@ -55,7 +55,8 @@ function writePrivate(path, value) {
     renameSync(temporary, path);
 }
 
-export function createService({ directory, now = Date.now, ttl = 60_000, media, tls }) {
+export function createService({ directory, now = Date.now, ttl = 60_000, approvalWindow = 60_000,
+                                cleanupRetryDelay = 1_000, media, tls }) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, 'state.json');
     let state;
@@ -69,6 +70,19 @@ export function createService({ directory, now = Date.now, ttl = 60_000, media, 
     }
 
     let call;
+
+    function approvedByBoth(current) {
+        return participants.every(user => current.results[user].mlDsa === 'verified');
+    }
+
+    function expirePendingCall(current) {
+        if (current && !current.ended && current.approvalDeadline !== undefined
+            && now() >= current.approvalDeadline && !approvedByBoth(current)) {
+            current.ended = true;
+            current.termination = { reason: 'approvalExpired' };
+        }
+    }
+
     function view(current = call) {
         if (!current) return { results: {}, roomAccess: false, ended: false };
         const results = { ...current.results };
@@ -84,8 +98,27 @@ export function createService({ directory, now = Date.now, ttl = 60_000, media, 
             ended: current.ended,
             termination: current.termination,
             results,
-            roomAccess: !current.ended && participants.every(user => results[user].mlDsa === 'verified'),
+            roomAccess: !current.ended && approvedByBoth(current),
         };
+    }
+
+    function closeRoom(current) {
+        if (current.closing) return current.closing;
+        clearTimeout(current.cleanupRetry);
+        current.cleanupRetry = undefined;
+        current.closing = (async () => {
+            await current.room?.catch(() => {});
+            await media.end(current.id, Object.values(current.identities));
+        })().catch(error => {
+            current.closing = undefined;
+            // The retry retains this call even after a later call becomes active.
+            current.cleanupRetry = setTimeout(() => {
+                void closeRoom(current).catch(() => {});
+            }, cleanupRetryDelay);
+            current.cleanupRetry.unref();
+            throw error;
+        });
+        return current.closing;
     }
 
     async function endCall(current, user, action) {
@@ -104,15 +137,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, media, 
             current.ended = true;
         }
         if (media && current.mediaRequested) {
-            const closing = current.closing ??= (async () => {
-                await current.room?.catch(() => {});
-                await media.end(current.id, Object.values(current.identities));
-            })();
-            try { await closing; }
-            catch {
-                if (current.closing === closing) current.closing = undefined;
-                fail(502, 'Call ended. Audio server did not confirm room closure.');
-            }
+            try { await closeRoom(current); }
+            catch { fail(502, 'Call ended. Audio server did not confirm room closure.'); }
         }
         return view(current);
     }
@@ -152,6 +178,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, media, 
             return enrolled.mlDsaPublicKey && enrolled.sessionHash === hash(token);
         });
         if (!user) fail(401, 'Installation not registered');
+        expirePendingCall(call);
         if (route === '/state') return view();
         if (route === '/call') {
             if (call && !call.ended) fail(409, 'A call is already active');
@@ -192,10 +219,11 @@ export function createService({ directory, now = Date.now, ttl = 60_000, media, 
                 body.ecdsaSignature, timings, 'ecdsa', 'unavailable');
             current.results[user] = { mlDsa, ecdsa };
             if (mlDsa !== 'verified') fail(403, 'ML-DSA-65 signature rejected');
+            current.approvalDeadline ??= now() + approvalWindow;
             return view();
         }
         if (route === '/token') {
-            if (!view().roomAccess) fail(403, 'Both approvals required');
+            if (!view(current).roomAccess) fail(403, 'Both approvals required');
             if (!media) fail(503, 'Audio service not configured');
             let access;
             try {

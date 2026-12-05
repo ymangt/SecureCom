@@ -86,6 +86,7 @@ struct ContentView: View {
                     .multilineTextAlignment(.trailing)
             }
             .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("enrolled-installation")
         }
         Section(model.callHeading) {
             if model.state.ended {
@@ -97,7 +98,11 @@ struct ContentView: View {
                 }
             }
             LabeledContent("Room access", value: model.state.roomAccess ? "Granted" : "Locked")
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("room-access")
             LabeledContent("Audio", value: model.audioStatus)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("call-audio-status")
             #if DEBUG && targetEnvironment(simulator)
             LabeledContent(
                 "Audio packets received",
@@ -132,7 +137,11 @@ struct ContentView: View {
     private func callActions(_ enrollment: Enrollment) -> some View {
         if model.active {
             HStack(spacing: 12) {
-                if !model.localApprovalVerified {
+                if model.awaitingEndConfirmation {
+                    Text("Microphone off")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else if !model.localApprovalVerified {
                     Button {
                         Task { await model.approve() }
                     } label: {
@@ -156,7 +165,7 @@ struct ContentView: View {
                 Button(role: .destructive) {
                     Task { await model.endCall() }
                 } label: {
-                    actionLabel(model.endAction.actionTitle)
+                    actionLabel(model.awaitingEndConfirmation ? "Retry \(model.endAction.actionTitle)" : model.endAction.actionTitle)
                 }
                 .buttonStyle(.bordered)
             }
