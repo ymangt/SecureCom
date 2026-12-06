@@ -67,6 +67,8 @@ npm --prefix Backend start
 3. Register John on one simulator and Mark on the other. Leave the approval server at `http://127.0.0.1:8787` and enter the corresponding code from `Backend/private/approval-v2/setup-codes.json`. The service generates this private file on first start and consumes each code on enrollment. Installations enrolled under v0.1 need to register once using these new codes. The earlier enrollment files are kept separately.
 4. Start a call, approve on both simulators, and allow microphone access. **Recent Activity** on each screen shows signing, verification, and audio events. Open **Full Trace** for more detail and use **Clear Trace** to reset that simulator’s trace between runs.
 
+For manual testing, open **SecureCom** on each Home Screen. If you see **SecureComSmokeTests-Runner**, Xcode installed a helper for the [automated smoke test](#two-simulator-smoke-test). Start that test from Terminal.
+
 <details>
 <summary>Install on the second simulator without replacing the first run</summary>
 
@@ -101,17 +103,24 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN
   -parallel-testing-enabled NO -only-testing:SecureComTests test
 ```
 
-**Two-simulator smoke test.** The script runs John and Mark together and checks that one approval leaves the room locked, both approvals open audio, and hang-up revokes approvals on both screens. Leave the local services running, boot both simulators, enroll them as John and Mark, grant microphone access, and start with no active call.
+**Full Trace** in Debug records Face ID wait on hardware, elapsed signing calls, backend verification, approval HTTP body sizes and round trips, and audio startup to the first observed incoming packets. Signature sizes are raw bytes. HTTP body sizes include JSON and Base64 and exclude headers and TLS framing. Signing times are measured by the app and include key access. The trace records counts and timings and excludes signature bytes, private keys, setup codes, and tokens.
+
+### Two-simulator smoke test
+
+The test opens SecureCom on both simulators and drives the call as John and Mark. It checks that one approval leaves the room locked, both approvals open audio, and hang-up revokes approvals on both screens.
+
+Follow [Run locally](#run-locally) once to start the services, enroll both simulators, and grant microphone access. Leave the services running. End any active call, then open a second Terminal tab at the repository root. List the booted simulators and replace the two placeholders with their IDs, John first and Mark second.
 
 ```sh
+xcrun simctl list devices booted
 JOHN_SIMULATOR_ID='john-simulator-id'
 MARK_SIMULATOR_ID='mark-simulator-id'
 bash scripts/simulator-smoke.sh "$JOHN_SIMULATOR_ID" "$MARK_SIMULATOR_ID"
 ```
 
-Run the script from the repository root. Xcode launches `SecureComSmokeTests-Runner.app` inside each Simulator as part of the test. To use the app yourself, run the **SecureCom** scheme in Xcode with an iPhone simulator selected.
+Run the same command each time you want to rerun the test. A successful run prints `Both simulator roles passed` and the path to the results folder. Open `John.xcresult` or `Mark.xcresult` from that folder in Xcode. If a test fails, look in the same folder for `John.log` and `Mark.log`.
 
-**Full Trace** in Debug records Face ID wait on hardware, elapsed signing calls, backend verification, approval HTTP body sizes and round trips, and audio startup to the first observed incoming packets. Signature sizes are raw bytes. HTTP body sizes include JSON and Base64 and exclude headers and TLS framing. Signing times are measured by the app and include key access. The trace records counts and timings and excludes signature bytes, private keys, setup codes, and tokens.
+**What the runner icon does.** `SecureComSmokeTests-Runner` lets XCTest control the regular SecureCom app. Xcode installs and launches the helper each run. Tapping its Home Screen icon directly can show a launch error because it needs an active XCTest session. The script removes the helper when it finishes and keeps the SecureCom app and both enrollments in place.
 
 ## Roadmap
 

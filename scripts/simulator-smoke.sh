@@ -27,11 +27,24 @@ run_role() {
         -resultBundlePath "$results/$role.xcresult" test-without-building >"$results/$role.log" 2>&1
 }
 
+remove_test_runners() {
+    local runner_bundle_id=com.ymangt.SecureCom.SmokeTests.xctrunner
+    local simulator
+    for simulator in "$@"; do
+        if xcrun simctl get_app_container "$simulator" "$runner_bundle_id" app >/dev/null 2>&1; then
+            if ! xcrun simctl uninstall "$simulator" "$runner_bundle_id"; then
+                echo "Could not remove the smoke-test runner from simulator $simulator" >&2
+            fi
+        fi
+    done
+}
+
+trap 'remove_test_runners "$@"' EXIT
 run_role Mark "$2" testMarkSeesLockedRoomAndApproves &
 mark_pid=$!
 run_role John "$1" testJohnStartsAndEndsCall &
 john_pid=$!
-trap 'kill "$mark_pid" "$john_pid" 2>/dev/null || true; exit 130' INT TERM
+trap 'kill "$mark_pid" "$john_pid" 2>/dev/null || true; wait "$mark_pid" "$john_pid" 2>/dev/null || true; exit 130' INT TERM
 
 status=0
 wait "$john_pid" || status=1
