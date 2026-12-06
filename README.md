@@ -16,9 +16,9 @@ This version supports two test identities, John and Mark. WebRTC protects audio 
 
 **v0.2 · ML-DSA-65 call approval.** John approves first and the room stays locked. After Mark approves, both simulators receive audio packets. Hang-up revokes both approvals and closes the room. The footer shows room and microphone counts measured by LiveKit during the recording.
 
-[![John and Mark in Simulator with both ML-DSA-65 approvals verified, room access granted, and incoming audio packet counts on both screens.](docs/demo/securecom-v0.2.png)](docs/demo/securecom-v0.2.mp4)
+https://github.com/user-attachments/assets/e4cc67f3-bf54-4c50-a8ac-9db5cdbedbc2
 
-[Open the 32-second simulator recording](docs/demo/securecom-v0.2.mp4) (MP4, no soundtrack)
+[Download the 32-second MP4](docs/demo/securecom-v0.2.mp4) · [View screenshot](docs/demo/securecom-v0.2.png)
 
 ## How it works
 
@@ -93,15 +93,23 @@ npm --prefix Backend run demo:status
 
 The HTTP integration tests cover enrollment, signature verification, replay, challenge and approval expiry, microphone-only token claims, hang-up, and retrying room cleanup after a new call starts. Run the status command in a second Terminal tab with the local services running. It reports LiveKit’s room, participant, and active microphone track counts. During a call, the incoming counters on the two Debug screens report received WebRTC packets.
 
-With both simulators booted, run the Swift hang-up regression and the paired simulator smoke test. For the smoke test, leave the local services running, enroll John on the first simulator and Mark on the second, grant microphone access, and start with no active call. Use the IDs from `xcrun simctl list devices booted`.
+Run the Swift hang-up regression on one booted simulator. Get its ID from `xcrun simctl list devices booted`.
+
+```sh
+JOHN_SIMULATOR_ID='john-simulator-id'
+xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN_SIMULATOR_ID" \
+  -parallel-testing-enabled NO -only-testing:SecureComTests test
+```
+
+**Two-simulator smoke test.** The script runs John and Mark together and checks that one approval leaves the room locked, both approvals open audio, and hang-up revokes approvals on both screens. Leave the local services running, boot both simulators, enroll them as John and Mark, grant microphone access, and start with no active call.
 
 ```sh
 JOHN_SIMULATOR_ID='john-simulator-id'
 MARK_SIMULATOR_ID='mark-simulator-id'
-xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN_SIMULATOR_ID" \
-  -parallel-testing-enabled NO -only-testing:SecureComTests test
 bash scripts/simulator-smoke.sh "$JOHN_SIMULATOR_ID" "$MARK_SIMULATOR_ID"
 ```
+
+Run the script from the repository root. Xcode launches `SecureComSmokeTests-Runner.app` inside each Simulator as part of the test. To use the app yourself, run the **SecureCom** scheme in Xcode with an iPhone simulator selected.
 
 **Full Trace** in Debug records Face ID wait on hardware, elapsed signing calls, backend verification, approval HTTP body sizes and round trips, and audio startup to the first observed incoming packets. Signature sizes are raw bytes. HTTP body sizes include JSON and Base64 and exclude headers and TLS framing. Signing times are measured by the app and include key access. The trace records counts and timings and excludes signature bytes, private keys, setup codes, and tokens.
 
