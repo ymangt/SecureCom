@@ -6,7 +6,7 @@ SecureCom is a SwiftUI prototype for two-party call approval. Each participant s
 
 SecureCom starts with **authentication before room access**. Voice cloning can make an impersonator sound familiar, and a SIM swap can transfer control of a phone number. SecureCom requires proof that both enrolled installations approved this specific call. A convincing voice or control of a phone number cannot provide that proof on its own.
 
-The physical-iPhone implementation asks for Face ID for each new approval, even if the phone is already unlocked. The proof establishes which enrolled key approved the call at that moment. The backend relies on the one-time setup code to associate that key with a person.
+The physical-iPhone implementation asks for Face ID for each new approval, even if the phone is already unlocked. The proof shows that the enrolled key signed the challenge for that call. The backend relies on the one-time setup code to associate that key with a person.
 
 **Test status.** Verified in Simulator. Face ID approval and two-way audio on physical iPhones are pending verification.
 
@@ -33,8 +33,8 @@ flowchart TD
 ```
 
 1. John and Mark enroll with separate one-time codes. Each app sends its ML-DSA-65 public key and its P-256 ECDSA public key when available. The private keys stay on the device.
-2. Either participant starts the call. When each taps **Approve**, the backend issues a separate random challenge tied to that participant and call. Each challenge expires after 60 seconds.
-3. The backend verifies the signatures against each participant’s enrolled keys and consumes the challenge on submission. Once the first ML-DSA-65 approval succeeds, the other participant has 60 seconds to approve. An expired call requires a new call and fresh approvals. Each screen shows both participants’ required and optional verification results.
+2. Either participant starts the call. When each taps **Approve**, the backend issues a separate random challenge tied to that participant and call. Each challenge expires 60 seconds after the backend issues it.
+3. The backend verifies the signatures against each participant’s enrolled keys and consumes the challenge on submission. The first verified ML-DSA-65 approval starts a separate 60-second window for the other participant, who must meet both deadlines. If the approval window expires, start a new call and approve again on both devices. Each screen shows both participants’ required and optional verification results.
 4. The clients join LiveKit with room-scoped tokens and publish their microphones. Tapping **Hang Up** keeps the local microphone off for that call, even if the server cannot confirm the request. When the backend ends the call, it revokes both approvals and blocks further room tokens. Both screens show **Call approvals revoked** and **Room access · Locked**.
 
 ## Security design
@@ -49,7 +49,7 @@ flowchart TD
 
 The backend trusts the pairing established by a one-time setup code. This demo verifies control of an enrolled signing key. LiveKit is a trusted media server in this version.
 
-- **Why both signatures.** NIST’s October 27, 2026 transition guidance and the November 30 to December 2 research and migration updates informed the move to required ML-DSA-65. The independent review found that Anthropic’s theoretical result falls far short of breaking the standardized parameters. SecureCom reports optional ECDSA for comparison during the transition. Only ML-DSA-65 can satisfy the signature requirement. [NIST guidance](https://csrc.nist.gov/pubs/ir/8547/final) · [November 30 assessment](https://cirg.org/statements/1/) · [December 2 statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography)
+- **Why I use both signatures.** I made ML-DSA-65 mandatory to test post-quantum call approval. I kept P-256 ECDSA as an optional check so I could compare results and verification times. NIST’s transition guidance and the November 30 to December 2, 2026 research discussion informed that choice. [NIST guidance](https://csrc.nist.gov/pubs/ir/8547/final) · [November 30 assessment](https://cirg.org/statements/1/) · [December 2 statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography)
 
 ## Run locally
 
