@@ -133,11 +133,11 @@ struct ContentView: View {
             #if DEBUG && targetEnvironment(simulator)
             LabeledContent(
                 "Audio packets received",
-                value: model.audioAttempt == nil ? "—" : model.audio.receivedPackets.formatted()
+                value: model.audioAttempt == nil ? "—" : (model.currentAudio?.receivedPackets ?? 0).formatted()
             )
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Audio packets received")
-            .accessibilityValue(model.audioAttempt == nil ? "—" : String(model.audio.receivedPackets))
+            .accessibilityValue(model.audioAttempt == nil ? "—" : String(model.currentAudio?.receivedPackets ?? 0))
             .accessibilityIdentifier("incoming-packets")
             #endif
         } header: {
@@ -186,17 +186,17 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.hasCurrentState)
-                } else if model.audioAttempt != nil && model.audio.canRetry {
+                } else if model.currentAudio?.canRetry == true {
                     Button(action: model.retryAudio) {
                         actionLabel("Retry Audio")
                     }
                     .buttonStyle(.borderedProminent)
-                } else if model.state.roomAccess && !model.callConnected {
-                    Text("Connecting…")
+                } else if model.state.roomAccess {
+                    Text(model.audioActionStatus)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else {
-                    Label(model.callConnected ? "Connected" : "Approved", systemImage: "checkmark")
+                    Label("Approved", systemImage: "checkmark")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }

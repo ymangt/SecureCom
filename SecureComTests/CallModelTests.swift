@@ -4,6 +4,70 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testLiveRequiresRecentProgressOnTheSameTrackAndLocalPublication() {
+        let track = ObjectIdentifier(self)
+        let replacement = ObjectIdentifier(AudioClientSpy.self)
+        let now = ContinuousClock.now
+        var activity = AudioActivity(attempt: AudioAttempt(callID: "one", retry: 0))
+        activity.sample(microphone: true, track: track, packets: 30, now: now)
+        XCTAssertFalse(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: 31, now: now)
+        XCTAssertTrue(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: 31, now: now + .seconds(2))
+        XCTAssertTrue(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: 31, now: now + .seconds(4))
+        XCTAssertFalse(activity.isLive)
+        XCTAssertTrue(activity.microphonePublished)
+        XCTAssertFalse(activity.canRetry)
+        activity.sample(microphone: true, track: track, packets: 32, now: now + .seconds(5))
+        XCTAssertTrue(activity.isLive)
+        activity.sample(microphone: true, track: replacement, packets: 120)
+        XCTAssertFalse(activity.isLive)
+        activity.sample(microphone: true, track: replacement, packets: 121)
+        XCTAssertTrue(activity.isLive)
+        activity.reconnect()
+        XCTAssertFalse(activity.isLive)
+        XCTAssertEqual(activity.receivedPackets, 0)
+        XCTAssertFalse(activity.microphonePublished)
+        activity.sample(microphone: true, track: replacement, packets: 121)
+        XCTAssertFalse(activity.isLive)
+        activity.sample(microphone: true, track: replacement, packets: 122)
+        XCTAssertTrue(activity.isLive)
+        activity.sample(microphone: false, track: replacement, packets: 123)
+        XCTAssertFalse(activity.isLive)
+        XCTAssertFalse(activity.microphonePublished)
+        activity.sample(microphone: true, track: replacement, packets: 1)
+        XCTAssertFalse(activity.isLive)
+    }
+
+    @MainActor
+    func testPeerDepartureAndRetryClearCurrentEvidenceButPreserveHangUp() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let first = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(first)
+        XCTAssertEqual(model.audioActionStatus, "Connected")
+        fixture.audio.activity?.sample(microphone: true, track: nil, packets: 0)
+        XCTAssertFalse(model.callConnected)
+        XCTAssertEqual(model.audioActionStatus, "Mic on")
+        XCTAssertEqual(model.audioStatus, "Mic on · waiting for peer audio")
+        XCTAssertEqual(model.currentAudio?.receivedPackets, 0)
+        XCTAssertEqual(model.endAction, .hungUp)
+        model.retryAudio()
+        XCTAssertNil(model.currentAudio)
+        XCTAssertFalse(model.callConnected)
+        XCTAssertEqual(model.endAction, .hungUp)
+        await model.runAudio(try XCTUnwrap(model.audioAttempt))
+        XCTAssertTrue(model.callConnected)
+        fixture.backend.callID = "second"
+        await model.refresh()
+        XCTAssertNil(model.currentAudio)
+        XCTAssertEqual(model.endAction, .canceled)
+    }
+
+    @MainActor
     func testRegistrationKeepsSubmittedIdentityAfterEditsAndRelaunch() async throws {
         let fixture = try CallFixture(enrolled: false)
         defer { fixture.clear() }
@@ -123,7 +187,7 @@ final class CallModelTests: XCTestCase {
         let denied = try XCTUnwrap(model.audioAttempt)
         fixture.audio.denyPermission = true
         await model.runAudio(denied)
-        XCTAssertTrue(model.audio.canRetry)
+        XCTAssertTrue(model.currentAudio?.canRetry == true)
         XCTAssertEqual(fixture.backend.tokenRequests, 0)
 
         fixture.audio.denyPermission = false
@@ -501,21 +565,22 @@ private final class ApprovalServiceStub {
 
 @MainActor
 private final class AudioClientSpy: CallAudioClient {
-    let status = "Test audio"
+    var activity: AudioActivity?
     var denyPermission = false
-    private(set) var canRetry = false
-    let receivedPackets: UInt64 = 0
     var trace: ((String, CallActivityStep?) -> Void)?
-    private(set) var connectedCallID: String?
+    private(set) var establishedCallID: String?
     private(set) var joinedCalls: [String] = []
 
-    func join(callID: String, access: @MainActor () async throws -> AudioAccess) async {
-        canRetry = denyPermission
+    func join(attempt: AudioAttempt, access: @MainActor () async throws -> AudioAccess) async {
+        let callID = attempt.callID
+        activity = AudioActivity(attempt: attempt, canRetry: denyPermission)
         guard !denyPermission else { return }
         joinedCalls.append(callID)
         do {
             _ = try await access()
-            connectedCallID = callID
+            activity?.sample(microphone: true, track: ObjectIdentifier(self), packets: 0)
+            activity?.sample(microphone: true, track: ObjectIdentifier(self), packets: 12)
+            establishedCallID = callID
         } catch {
             XCTFail("Unexpected audio access failure: \(error)")
         }

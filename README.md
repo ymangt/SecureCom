@@ -39,6 +39,8 @@ flowchart TD
 
 When the approval service is unavailable, SecureCom marks previous results as out of date and retries automatically. Before the first successful check, call status is unknown. You can still end a call during an outage. Revoking approval blocks new room credentials immediately. If the media service has not confirmed room closure, SecureCom reports that separately.
 
+**Live** means the local microphone is published and incoming packets have advanced on the current peer track within four seconds. A quiet or stalled stream can show a waiting state without ending the call. The app cannot confirm what the other person hears.
+
 ## Security design
 
 | Area | Implementation |

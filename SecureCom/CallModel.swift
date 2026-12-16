@@ -195,9 +195,19 @@ final class CallModel {
         return state.results[person.rawValue]?.mlDsa == .verified
     }
 
-    var callConnected: Bool {
-        guard active, state.roomAccess, !awaitingEndConfirmation, let callID = state.callID else { return false }
-        return audio.connectedCallID == callID
+    var currentAudio: AudioActivity? {
+        guard let attempt = audioAttempt, audio.activity?.attempt == attempt else { return nil }
+        return audio.activity
+    }
+
+    var callConnected: Bool { currentAudio?.isLive == true }
+
+    var audioActionStatus: String {
+        if callConnected { return "Connected" }
+        if let currentAudio, currentAudio.monitoring {
+            return currentAudio.microphonePublished ? "Mic on" : "Mic unavailable"
+        }
+        return "Connecting…"
     }
 
     var callHeading: String {
@@ -211,7 +221,7 @@ final class CallModel {
 
     var endAction: CallEndReason {
         if awaitingEndConfirmation, let localEnd { return localEnd.action }
-        if callConnected { return .hungUp }
+        if let callID = state.callID, audio.establishedCallID == callID { return .hungUp }
         guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
             return .canceled
         }
@@ -228,12 +238,12 @@ final class CallModel {
         if awaitingEndConfirmation {
             return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
         }
-        return audioAttempt == nil ? "Waiting for approvals" : audio.status
+        return audioAttempt == nil ? "Waiting for approvals" : currentAudio?.status ?? "Starting audio…"
     }
 
     func runAudio(_ attempt: AudioAttempt) async {
         guard attempt == audioAttempt else { return }
-        await audio.join(callID: attempt.callID) {
+        await audio.join(attempt: attempt) {
             self.recordTrace(.device, "Requesting audio access")
             do {
                 let credentials: AudioAccess = try await self.request("token", body: ["callID": attempt.callID])
