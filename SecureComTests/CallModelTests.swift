@@ -4,6 +4,79 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testRegistrationKeepsSubmittedIdentityAfterEditsAndRelaunch() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        model.person = .john
+        model.serverAddress = "https://example.test"
+        model.code = " first "
+        backend.beforeRegistrationResponse = {
+            XCTAssertTrue(model.busy)
+            model.person = .mark
+            model.serverAddress = "https://other.test"
+            model.code = "second"
+            await model.register()
+        }
+        await model.register()
+        await model.register() // A queued tap may run just after the first request succeeds.
+        XCTAssertEqual(backend.registrations.count, 1)
+        XCTAssertEqual(backend.registrations.first?["user"], "John")
+        XCTAssertEqual(backend.registrations.first?["code"], "first")
+        XCTAssertEqual(model.enrollment?.person, .john)
+        XCTAssertEqual(model.code, "")
+        let restored = CallModel(defaults: fixture.defaults, identity: fixture.identity,
+                                 requestData: backend.response)
+        XCTAssertEqual(restored.enrollment?.server.absoluteString, "https://example.test")
+        XCTAssertEqual(restored.enrollment?.person, .john)
+        XCTAssertEqual(restored.enrollment?.person.peer, .mark)
+        XCTAssertEqual(restored.enrollment?.session, backend.registrations.first?["session"])
+    }
+
+    @MainActor
+    func testFailedSetupCanBeCorrectedBeforeRegistration() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let model = fixture.model
+        model.serverAddress = "bad address"
+        model.code = "first"
+        await model.register()
+        XCTAssertNotNil(model.message)
+        XCTAssertTrue(fixture.backend.registrations.isEmpty)
+        XCTAssertFalse(model.busy)
+        model.person = .mark
+        model.serverAddress = "https://example.test"
+        model.code = "corrected"
+        await model.register()
+        XCTAssertEqual(fixture.backend.registrations.first?["code"], "corrected")
+        XCTAssertEqual(model.enrollment?.person, .mark)
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testRegistrationCanRetryLostResponseWithSameBinding() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let model = fixture.model
+        model.serverAddress = "https://example.test"
+        model.code = "first"
+        fixture.backend.loseRegistrationResponse = true
+        await model.register()
+        XCTAssertFalse(model.busy)
+        XCTAssertNil(model.enrollment)
+        XCTAssertNil(fixture.identity.saved)
+        XCTAssertNotNil(model.message)
+        fixture.backend.loseRegistrationResponse = false
+        await model.register()
+        let requests = fixture.backend.registrations
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first, requests.last)
+        XCTAssertEqual(model.enrollment?.person, .john)
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
     func testOlderPollCannotReopenEndedCall() async throws {
         let fixture = try CallFixture()
         defer { fixture.clear() }
@@ -105,7 +178,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(backend.tokenRequests, 1)
 
         let relaunchedAudio = AudioClientSpy()
-        let relaunched = CallModel(enrollment: model.enrollment, audio: relaunchedAudio, defaults: fixture.defaults,
+        let relaunched = CallModel(audio: relaunchedAudio, defaults: fixture.defaults, identity: fixture.identity,
                                    requestData: backend.response)
         await relaunched.refresh()
         XCTAssertNil(relaunched.audioAttempt)
@@ -130,15 +203,18 @@ private final class CallFixture {
     let defaults: UserDefaults
     let backend = ApprovalServiceStub()
     let audio = AudioClientSpy()
+    let identity = IdentityStub()
     let model: CallModel
 
-    init() throws {
+    init(enrolled: Bool = true) throws {
         let suite = "SecureComTests.\(UUID().uuidString)"
         self.suite = suite
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let enrollment = Enrollment(person: .john, server: URL(string: "https://example.test")!,
-                                    session: "test-enrollment", ecdsaEnrolled: false)
-        model = CallModel(enrollment: enrollment, audio: audio, defaults: defaults,
+        if enrolled {
+            identity.saved = Enrollment(person: .john, server: URL(string: "https://example.test")!,
+                                        session: "test-enrollment", ecdsaEnrolled: false)
+        }
+        model = CallModel(audio: audio, defaults: defaults, identity: identity,
                           requestData: backend.response)
     }
 
@@ -146,7 +222,25 @@ private final class CallFixture {
 }
 
 @MainActor
+private final class IdentityStub: CallIdentity {
+    var saved: Enrollment?
+    func enrollment() -> Enrollment? { saved }
+    func save(_ enrollment: Enrollment) { saved = enrollment }
+    func registrationSession() -> String { "test-session" }
+    func mlDsaPublicKey() -> Data { Data([1]) }
+    func ecdsaPublicKey() -> Data { Data([2]) }
+    func signingFingerprint() -> String? { nil }
+    func sign(_ payload: String, includeECDSA: Bool,
+              record: (String, Duration) -> Void) async throws -> ApprovalSignatures {
+        ApprovalSignatures(mlDsa: Data([3]), ecdsa: nil)
+    }
+}
+
+@MainActor
 private final class ApprovalServiceStub {
+    var beforeRegistrationResponse: (() async -> Void)?
+    var loseRegistrationResponse = false
+    private(set) var registrations: [[String: String]] = []
     var callID = "approved-call"
     var ended = false
     var confirmHangUp = false
@@ -160,6 +254,14 @@ private final class ApprovalServiceStub {
         let url = try XCTUnwrap(request.url)
         let body: [String: Any]
         switch url.lastPathComponent {
+        case "register":
+            let registration = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
+            registrations.append(registration)
+            let pending = beforeRegistrationResponse
+            beforeRegistrationResponse = nil
+            await pending?()
+            if loseRegistrationResponse { throw URLError(.timedOut) }
+            body = ["session": try XCTUnwrap(registration["session"]), "ecdsaEnrolled": true]
         case "hangup":
             endRequests += 1
             let pending = beforeHangUpResponse

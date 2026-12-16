@@ -123,7 +123,7 @@ final class CallModel {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var connectionIssue: String?
-    @ObservationIgnored private lazy var identity = DeviceIdentity()
+    private let identity: any CallIdentity
     let audio: any CallAudioClient
     #if DEBUG
     let trace = CallTrace()
@@ -138,7 +138,9 @@ final class CallModel {
 
     init(enrollment: Enrollment? = nil, audio: (any CallAudioClient)? = nil,
          defaults: UserDefaults = .standard,
+         identity injectedIdentity: (any CallIdentity)? = nil,
          requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.identity = injectedIdentity ?? DeviceIdentity()
         self.audio = audio ?? CallAudio()
         self.defaults = defaults
         if let requestData {
@@ -229,14 +231,16 @@ final class CallModel {
     }
 
     func register() async {
+        guard enrollment == nil else { return }
         await perform("Register Installation") {
+            let submittedPerson = person
             let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: address), Self.allowedServer(url) else {
                 throw ServiceError(error: "Enter a valid approval server address.")
             }
             let publicKey = try identity.mlDsaPublicKey()
             var body = [
-                "user": person.rawValue,
+                "user": submittedPerson.rawValue,
                 "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
                 "mlDsaPublicKey": publicKey.base64EncodedString(),
                 "session": try identity.registrationSession()
@@ -248,7 +252,7 @@ final class CallModel {
             recordTrace(.backend, response.ecdsaEnrolled ? "Registered ML-DSA-65 and ECDSA public keys"
                         : "Registered ML-DSA-65 public key · ECDSA unavailable")
             let registered = Enrollment(
-                person: person, server: url, session: response.session, ecdsaEnrolled: response.ecdsaEnrolled
+                person: submittedPerson, server: url, session: response.session, ecdsaEnrolled: response.ecdsaEnrolled
             )
             try identity.save(registered)
             #if DEBUG

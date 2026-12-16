@@ -54,12 +54,15 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(model.busy)
             TextField("Approval server", text: $model.serverAddress)
+                .disabled(model.busy)
                 .keyboardType(.URL)
                 .textContentType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             SecureField("One-time setup code", text: $model.code)
+                .disabled(model.busy)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("setup-code")

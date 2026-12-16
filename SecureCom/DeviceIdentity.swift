@@ -20,7 +20,21 @@ struct ApprovalSignatures {
     let ecdsa: Data?
 }
 
-struct DeviceIdentity {
+@MainActor
+protocol CallIdentity {
+    func enrollment() throws -> Enrollment?
+    func save(_ enrollment: Enrollment) throws
+    func registrationSession() throws -> String
+    func mlDsaPublicKey() throws -> Data
+    func ecdsaPublicKey() throws -> Data
+    func sign(_ payload: String, includeECDSA: Bool,
+              record: (String, Duration) -> Void) async throws -> ApprovalSignatures
+    #if DEBUG
+    func signingFingerprint() -> String?
+    #endif
+}
+
+struct DeviceIdentity: CallIdentity {
     #if targetEnvironment(simulator)
     static let label = "Simulator software keys"
     #else
