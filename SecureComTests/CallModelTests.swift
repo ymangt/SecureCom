@@ -394,6 +394,179 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testEndAtEverySuspensionKeepsLateResponsesFromPublishing() async throws {
+        for stage in [AudioRoomStub.Stage.permission, .token, .connect, .publish] {
+            let room = AudioRoomStub()
+            room.pauseAt = stage
+            let audio = CallAudio { room }
+            let fixture = try CallFixture(client: audio)
+            defer { fixture.clear() }
+            let model = fixture.model
+            fixture.backend.beforeTokenResponse = { await room.reach(.token) }
+            await model.refresh()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            let join = Task { await model.runAudio(attempt) }
+            try await waitUntil { room.paused }
+            fixture.backend.offline = true
+            await model.endCall()
+            try await waitUntil { room.inputBlocked }
+            XCTAssertNil(model.audioAttempt)
+            XCTAssertTrue(model.awaitingEndConfirmation)
+            XCTAssertEqual(model.audioStatus, "Stopping microphone…")
+            XCTAssertEqual(room.disconnects, 0)
+            // Relaunch while the old request is still outstanding.
+            let relaunched = CallModel(audio: AudioClientSpy(), defaults: fixture.defaults,
+                                       identity: fixture.identity, requestData: fixture.backend.response)
+            fixture.backend.offline = false
+            await relaunched.refresh()
+            XCTAssertNil(relaunched.audioAttempt)
+            model.retryAudio()
+            await model.runAudio(attempt)
+            room.resume()
+            await join.value
+            try await waitUntil { audio.stopState == nil }
+            XCTAssertEqual(model.audioStatus, "Microphone off · end unconfirmed")
+            XCTAssertNil(model.currentAudio)
+            XCTAssertEqual(fixture.backend.tokenRequests, stage == .permission ? 0 : 1)
+            XCTAssertEqual(room.publications, stage == .publish ? 1 : 0)
+            XCTAssertFalse(room.capturing)
+            XCTAssertEqual(room.disconnects, 1)
+            fixture.backend.confirmHangUp = true
+            await model.endCall()
+            XCTAssertEqual(model.audioStatus, "Ended")
+            XCTAssertEqual(room.disconnects, 1)
+        }
+    }
+
+    @MainActor
+    func testMicrophoneStopsBeforeHangUpResponse() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let join = Task { await model.runAudio(attempt) }
+        try await waitUntil { room.capturing }
+        fixture.backend.beforeHangUpResponse = {
+            XCTAssertNil(model.audioAttempt)
+            XCTAssertEqual(audio.stopState, .stopping)
+            await join.value
+            do { try await self.waitUntil { audio.stopState == nil } }
+            catch { XCTFail("Local cleanup waited for hang-up confirmation") }
+            XCTAssertFalse(room.capturing)
+            XCTAssertTrue(model.awaitingEndConfirmation)
+            XCTAssertEqual(room.disconnects, 1)
+        }
+        await model.endCall()
+        XCTAssertEqual(model.audioStatus, "Microphone off · end unconfirmed")
+    }
+
+    @MainActor
+    func testDelayedDisconnectCannotClearTheNextCall() async throws {
+        let first = AudioRoomStub()
+        first.pauseAt = .disconnect
+        let next = AudioRoomStub()
+        var rooms = [first, next]
+        let audio = CallAudio { rooms.removeFirst() }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let initial = try XCTUnwrap(model.audioAttempt)
+        let join = Task { await model.runAudio(initial) }
+        try await waitUntil { first.capturing }
+        fixture.backend.confirmHangUp = true
+        await model.endCall()
+        await join.value
+        try await waitUntil { first.paused }
+        XCTAssertTrue(model.state.ended)
+        XCTAssertEqual(model.audioStatus, "Stopping microphone…")
+        fixture.backend.callID = "next"
+        fixture.backend.ended = false
+        await model.refresh()
+        let second = try XCTUnwrap(model.audioAttempt)
+        let secondJoin = Task { await model.runAudio(second) }
+        await Task.yield()
+        XCTAssertEqual(next.publications, 0)
+        first.resume()
+        try await waitUntil { next.capturing }
+        XCTAssertEqual(model.currentAudio?.attempt, second)
+        XCTAssertEqual(first.disconnects, 1)
+        XCTAssertFalse(first.capturing)
+        XCTAssertNil(audio.stopState)
+        fixture.backend.ended = true
+        await model.refresh()
+        await secondJoin.value
+        try await waitUntil { audio.stopState == nil }
+        XCTAssertFalse(next.capturing)
+        XCTAssertEqual(next.disconnects, 1)
+    }
+
+    @MainActor
+    func testRetryingCleanupAfterPublicationFailureDoesNotRestartAudio() async throws {
+        let room = AudioRoomStub()
+        room.failPublish = true
+        room.confirmStop = false
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(attempt)
+        try await waitUntil { audio.stopState == .unconfirmed }
+        XCTAssertFalse(room.capturing)
+        room.confirmStop = true
+        model.retryMicrophoneStop()
+        try await waitUntil { audio.stopState == nil }
+        XCTAssertEqual(attempt, model.audioAttempt)
+        XCTAssertEqual(model.currentAudio?.canRetry, true)
+        XCTAssertEqual(room.publications, 1)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        XCTAssertEqual(fixture.backend.endRequests, 0)
+    }
+
+    @MainActor
+    func testUnconfirmedLocalStopCanRetryWithoutAnotherHangUp() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let join = Task { await model.runAudio(attempt) }
+        try await waitUntil { room.capturing }
+        room.confirmStop = false
+        fixture.backend.confirmHangUp = true
+        await model.endCall()
+        await join.value
+        try await waitUntil { audio.stopState == .unconfirmed }
+        XCTAssertEqual(model.audioStatus, "Microphone stop unconfirmed")
+        room.confirmStop = true
+        model.retryMicrophoneStop()
+        try await waitUntil { audio.stopState == nil }
+        XCTAssertEqual(model.audioStatus, "Ended")
+        XCTAssertEqual(fixture.backend.endRequests, 1)
+        XCTAssertEqual(room.disconnects, 2)
+        XCTAssertEqual(room.publications, 1)
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for audio transition", file: file, line: line)
+                throw CancellationError()
+            }
+            await Task.yield()
+        }
+    }
+
+    @MainActor
     func testMicrophoneStaysOffWhenHangUpIsUnconfirmed() async throws {
         let fixture = try CallFixture()
         defer { fixture.clear() }
@@ -440,7 +613,7 @@ private final class CallFixture {
     let identity = IdentityStub()
     let model: CallModel
 
-    init(enrolled: Bool = true) throws {
+    init(enrolled: Bool = true, client: (any CallAudioClient)? = nil) throws {
         let suite = "SecureComTests.\(UUID().uuidString)"
         self.suite = suite
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -448,7 +621,7 @@ private final class CallFixture {
             identity.saved = Enrollment(person: .john, server: URL(string: "https://example.test")!,
                                         session: "test-enrollment", ecdsaEnrolled: false)
         }
-        model = CallModel(audio: audio, defaults: defaults, identity: identity,
+        model = CallModel(audio: client ?? audio, defaults: defaults, identity: identity,
                           requestData: backend.response)
     }
 
@@ -485,6 +658,7 @@ private final class ApprovalServiceStub {
     var ended = false
     var confirmHangUp = false
     // One-shot hooks allow an intervening action while the captured response is pending.
+    var beforeTokenResponse: (() async -> Void)?
     var beforeStateResponse: (() async -> Void)?
     var beforeHangUpResponse: (() async -> Void)?
     private(set) var endRequests = 0
@@ -541,6 +715,7 @@ private final class ApprovalServiceStub {
             await pending?()
         case "token":
             tokenRequests += 1
+            await beforeTokenResponse?()
             body = ["url": "wss://example.test", "token": "test-room-access"]
         default:
             XCTFail("Unexpected approval service request")
@@ -565,13 +740,15 @@ private final class ApprovalServiceStub {
 
 @MainActor
 private final class AudioClientSpy: CallAudioClient {
+    var stopState: MicrophoneStop?
+    func stop() { activity = nil }
     var activity: AudioActivity?
     var denyPermission = false
     var trace: ((String, CallActivityStep?) -> Void)?
     private(set) var establishedCallID: String?
     private(set) var joinedCalls: [String] = []
 
-    func join(attempt: AudioAttempt, access: @MainActor () async throws -> AudioAccess) async {
+    func join(attempt: AudioAttempt, access: @escaping @MainActor () async throws -> AudioAccess) async {
         let callID = attempt.callID
         activity = AudioActivity(attempt: attempt, canRetry: denyPermission)
         guard !denyPermission else { return }
@@ -584,5 +761,60 @@ private final class AudioClientSpy: CallAudioClient {
         } catch {
             XCTFail("Unexpected audio access failure: \(error)")
         }
+    }
+}
+
+@MainActor
+private final class AudioRoomStub: AudioRoom {
+    enum Stage { case permission, token, connect, publish, disconnect }
+    var pauseAt: Stage?
+    var confirmStop = true
+    var failPublish = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    var paused: Bool { continuation != nil }
+    private(set) var publications = 0
+    private(set) var disconnects = 0
+    private(set) var inputBlocked = false
+    private(set) var capturing = false
+
+    func reach(_ stage: Stage) async {
+        guard stage == pauseAt else { return }
+        pauseAt = nil
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func resume() {
+        let pending = continuation
+        continuation = nil
+        pending?.resume()
+    }
+
+    func permission() async -> Bool {
+        await reach(.permission)
+        return true
+    }
+
+    func connect(_ credentials: AudioAccess) async throws { await reach(.connect) }
+
+    func publish() async throws {
+        publications += 1
+        capturing = true
+        await reach(.publish)
+        if failPublish { throw AudioFailure(message: "Publication failed") }
+    }
+
+    var sample: AudioRoomSample {
+        .connected(microphone: capturing, track: ObjectIdentifier(self), packets: 10)
+    }
+
+    func suspendCapture() async {
+        inputBlocked = true
+        capturing = false
+    }
+
+    func disconnect() async -> Bool {
+        disconnects += 1
+        await reach(.disconnect)
+        return confirmStop
     }
 }

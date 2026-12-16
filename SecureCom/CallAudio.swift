@@ -59,46 +59,206 @@ struct AudioActivity {
     }
 }
 
+enum AudioRoomSample {
+    case connected(microphone: Bool, track: ObjectIdentifier?, packets: UInt64)
+    case reconnecting, disconnected
+}
+
+@MainActor
+protocol AudioRoom: AnyObject {
+    func permission() async -> Bool
+    func connect(_ credentials: AudioAccess) async throws
+    func publish() async throws
+    var sample: AudioRoomSample { get }
+    func suspendCapture() async
+    func disconnect() async -> Bool
+}
+
+// The SDK's audio device is shared. Serialize its synchronous switches off the
+// main actor, including a stop that arrives while input is being enabled.
+private actor CallAudioEngine {
+    static let shared = CallAudioEngine()
+
+    func enable() throws {
+        try Task.checkCancellation()
+        try AudioManager.shared.setEngineAvailability(.default)
+    }
+
+    func suspend() {
+        // Disconnect and verify again after any in-flight publication settles.
+        try? AudioManager.shared.setEngineAvailability(.none)
+    }
+
+    func confirmStopped() -> Bool {
+        let manager = AudioManager.shared
+        do {
+            try manager.setEngineAvailability(.none)
+            try manager.stopLocalRecording()
+            return !manager.engineAvailability.isInputAvailable && !manager.isEngineRunning
+        } catch {
+            return false
+        }
+    }
+}
+
+private final class LiveKitAudioRoom: AudioRoom {
+    private let room = Room(roomOptions: RoomOptions(reportRemoteTrackStatistics: true))
+    private var requestedInput = false
+
+    func permission() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+
+    func connect(_ credentials: AudioAccess) async throws {
+        try await room.connect(url: credentials.url, token: credentials.token,
+                               connectOptions: ConnectOptions(reconnectAttempts: 2))
+    }
+
+    func publish() async throws {
+        requestedInput = true
+        try await CallAudioEngine.shared.enable()
+        try Task.checkCancellation()
+        try await room.localParticipant.setMicrophone(enabled: true)
+    }
+
+    var sample: AudioRoomSample {
+        switch room.connectionState {
+        case .connected:
+            let track = room.remoteParticipants.values.flatMap(\.audioTracks)
+                .first { $0.source == .microphone && !$0.isMuted && $0.track != nil }?.track
+            let inbound = track?.statistics?.inboundRtpStream ?? []
+            return .connected(microphone: room.localParticipant.isMicrophoneEnabled(),
+                              track: track.map(ObjectIdentifier.init),
+                              packets: inbound.compactMap(\.packetsReceived).reduce(0, +))
+        case .reconnecting, .connecting: return .reconnecting
+        case .disconnected, .disconnecting: return .disconnected
+        @unknown default: return .disconnected
+        }
+    }
+
+    func suspendCapture() async {
+        if requestedInput { await CallAudioEngine.shared.suspend() }
+    }
+
+    func disconnect() async -> Bool {
+        await room.disconnect()
+        guard requestedInput else { return true }
+        let stopped = await CallAudioEngine.shared.confirmStopped()
+        return stopped && !room.localParticipant.isMicrophoneEnabled()
+    }
+}
+
+enum MicrophoneStop: String {
+    case stopping = "Stopping microphone…"
+    case unconfirmed = "Microphone stop unconfirmed"
+}
+
 @MainActor
 protocol CallAudioClient: AnyObject {
+    var stopState: MicrophoneStop? { get }
+    func stop()
     var activity: AudioActivity? { get }
     var establishedCallID: String? { get }
     #if DEBUG
     var trace: ((String, CallActivityStep?) -> Void)? { get set }
     #endif
 
-    func join(attempt: AudioAttempt, access: @MainActor () async throws -> AudioAccess) async
+    func join(attempt: AudioAttempt, access: @escaping @MainActor () async throws -> AudioAccess) async
 }
 
 @Observable
 final class CallAudio: CallAudioClient {
     private(set) var activity: AudioActivity?
     private(set) var establishedCallID: String?
-    private var room: Room?
+    private(set) var stopState: MicrophoneStop?
+    private let makeRoom: @MainActor () -> any AudioRoom
+    private var room: (any AudioRoom)?
+    private var worker: Task<Void, Never>?
+    private var cleanup: Task<Void, Never>?
+    private var owner = 0
+
+    init(makeRoom: @escaping @MainActor () -> any AudioRoom = { LiveKitAudioRoom() }) {
+        self.makeRoom = makeRoom
+    }
+
     #if DEBUG
     var trace: ((String, CallActivityStep?) -> Void)?
+    private var didConnect = false
 
     private func record(_ detail: String, step: CallActivityStep? = nil) {
         trace?(detail, step)
     }
     #endif
 
-    func join(attempt: AudioAttempt, access: @MainActor () async throws -> AudioAccess) async {
-        let started = ContinuousClock.now
-        let previousRoom = room
-        let current = Room(roomOptions: RoomOptions(reportRemoteTrackStatistics: true))
+    func join(attempt: AudioAttempt, access: @escaping @MainActor () async throws -> AudioAccess) async {
+        guard !Task.isCancelled else { return }
+        stop()
+        let generation = owner
+        // Do not re-enable the shared engine while an old publication can finish.
+        await cleanup?.value
+        guard generation == owner, !Task.isCancelled else { return }
+        guard stopState == nil else {
+            activity = AudioActivity(attempt: attempt, status: "Audio paused. Try again.", canRetry: true)
+            return
+        }
+
+        let current = makeRoom()
         room = current
         activity = AudioActivity(attempt: attempt)
-        await previousRoom?.disconnect()
-        #if DEBUG
-        var connected = false
-        #endif
+        let task = Task { await run(current, attempt: attempt, access: access) }
+        worker = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+            Task { @MainActor in
+                if self.owner == generation { self.stop() }
+            }
+        }
+        if generation == owner { tearDown() }
+    }
+
+    func stop() {
+        owner += 1
+        // A failed stop can be retried independently. Keep an interrupted
+        // attempt retryable without starting its microphone as a side effect.
+        if activity?.canRetry != true { activity = nil }
+        tearDown()
+    }
+
+    private func tearDown() {
+        guard cleanup == nil, let current = room else { return }
+        let finishing = worker
+        worker = nil
+        finishing?.cancel()
+        stopState = .stopping
+        // This task owns the room even if SwiftUI cancels the join or the
+        // approval service never responds. Block input before waiting on publish.
+        cleanup = Task {
+            await current.suspendCapture()
+            await finishing?.value
+            let stopped = await current.disconnect()
+            if stopped {
+                room = nil
+                #if DEBUG
+                if didConnect { record("Audio disconnected") }
+                didConnect = false
+                #endif
+            }
+            stopState = stopped ? nil : .unconfirmed
+            cleanup = nil
+        }
+    }
+
+    private func run(_ current: any AudioRoom, attempt: AudioAttempt,
+                     access: @MainActor () async throws -> AudioAccess) async {
+        let started = ContinuousClock.now
         do {
             try Task.checkCancellation()
             #if DEBUG
             record("Checking microphone permission")
             #endif
-            let microphoneAllowed = await AVAudioApplication.requestRecordPermission()
+            let microphoneAllowed = await current.permission()
             try Task.checkCancellation()
             guard microphoneAllowed else {
                 #if DEBUG
@@ -106,7 +266,6 @@ final class CallAudio: CallAudioClient {
                 #endif
                 throw AudioFailure(message: "Microphone denied. Allow it in Settings.")
             }
-            guard room === current else { throw CancellationError() }
             #if DEBUG
             record("Microphone permission granted")
             #endif
@@ -116,71 +275,52 @@ final class CallAudio: CallAudioClient {
             #if DEBUG
             record("Connecting to LiveKit")
             #endif
-            try await current.connect(
-                url: credentials.url, token: credentials.token,
-                connectOptions: ConnectOptions(reconnectAttempts: 2)
-            )
-            #if DEBUG
-            connected = true
-            if !Task.isCancelled { record("LiveKit connected") }
-            #endif
+            try await current.connect(credentials)
             try Task.checkCancellation()
+            #if DEBUG
+            didConnect = true
+            record("LiveKit connected")
+            #endif
             do {
-                try await current.localParticipant.setMicrophone(enabled: true)
+                try await current.publish()
+                try Task.checkCancellation()
                 #if DEBUG
-                if !Task.isCancelled { record("Microphone published", step: .microphone) }
+                record("Microphone published", step: .microphone)
                 #endif
             } catch {
+                try Task.checkCancellation()
                 #if DEBUG
-                if !Task.isCancelled { record("Microphone could not start", step: .microphone) }
+                record("Microphone could not start", step: .microphone)
                 #endif
                 throw AudioFailure(message: "Microphone couldn’t start. Try audio again.")
             }
             try await monitor(current, attempt: attempt, started: started)
         } catch {
-            if !Task.isCancelled && room === current {
-                activity = AudioActivity(attempt: attempt,
-                                         status: (error as? AudioFailure)?.message ?? "Audio connection failed. Try again.",
-                                         canRetry: true)
-                #if DEBUG
-                if !(error is AudioFailure) { record("LiveKit connection failed", step: .incomingAudio) }
-                #endif
-            }
+            guard !Task.isCancelled else { return }
+            let message = (error as? AudioFailure)?.message ?? "Audio connection failed. Try again."
+            activity = AudioActivity(attempt: attempt, status: message, canRetry: true)
+            #if DEBUG
+            if !(error is AudioFailure) { record("LiveKit connection failed", step: .incomingAudio) }
+            #endif
         }
-
-        if room === current && Task.isCancelled { activity = nil }
-        // SwiftUI cancels the task when the call ends. Disconnect in a fresh task
-        // so LiveKit can finish cleanup even when the call task is already canceled.
-        await Task { await current.disconnect() }.value
-        #if DEBUG
-        if connected { record("Audio disconnected") }
-        #endif
-        if room === current { room = nil }
     }
 
-    private func monitor(_ current: Room, attempt: AudioAttempt, started: ContinuousClock.Instant) async throws {
+    private func monitor(_ current: any AudioRoom, attempt: AudioAttempt, started: ContinuousClock.Instant) async throws {
         #if DEBUG
         var reconnecting = false
         var sawPeerAudio = false
         #endif
         while room === current {
             try Task.checkCancellation()
-            switch current.connectionState {
-            case .connected:
+            switch current.sample {
+            case .connected(let microphone, let track, let packets):
                 #if DEBUG
                 if reconnecting {
                     record("LiveKit reconnected", step: .incomingAudio)
                     reconnecting = false
                 }
                 #endif
-                let peerAudio = current.remoteParticipants.values
-                    .flatMap(\.audioTracks)
-                    .first { $0.source == .microphone && !$0.isMuted && $0.track != nil }
-                let track = peerAudio?.track
-                let inbound = track?.statistics?.inboundRtpStream ?? []
-                let packets = inbound.compactMap(\.packetsReceived).reduce(0, +)
-                activity?.sample(microphone: current.localParticipant.isMicrophoneEnabled(),
-                                 track: track.map(ObjectIdentifier.init), packets: packets)
+                activity?.sample(microphone: microphone, track: track, packets: packets)
                 if packets > 0 && establishedCallID != attempt.callID { establishedCallID = attempt.callID }
                 #if DEBUG
                 if !sawPeerAudio && packets > 0 {
@@ -189,7 +329,7 @@ final class CallAudio: CallAudioClient {
                     sawPeerAudio = true
                 }
                 #endif
-            case .reconnecting, .connecting:
+            case .reconnecting:
                 #if DEBUG
                 if !reconnecting {
                     record("LiveKit reconnecting", step: .incomingAudio)
@@ -197,16 +337,11 @@ final class CallAudio: CallAudioClient {
                 }
                 #endif
                 activity?.reconnect()
-            case .disconnected, .disconnecting:
+            case .disconnected:
                 #if DEBUG
                 record("LiveKit connection lost", step: .incomingAudio)
                 #endif
                 throw AudioFailure(message: "Audio disconnected. Try again.")
-            @unknown default:
-                #if DEBUG
-                record("LiveKit reported an unknown connection state", step: .incomingAudio)
-                #endif
-                throw AudioFailure(message: "Audio connection failed. Try again.")
             }
             try await Task.sleep(for: .milliseconds(450))
         }

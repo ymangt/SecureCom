@@ -203,6 +203,7 @@ final class CallModel {
     var callConnected: Bool { currentAudio?.isLive == true }
 
     var audioActionStatus: String {
+        if let stop = audio.stopState { return stop == .stopping ? "Stopping…" : "Check mic" }
         if callConnected { return "Connected" }
         if let currentAudio, currentAudio.monitoring {
             return currentAudio.microphonePublished ? "Mic on" : "Mic unavailable"
@@ -234,6 +235,7 @@ final class CallModel {
     }
 
     var audioStatus: String {
+        if let stop = audio.stopState { return stop.rawValue }
         if state.ended { return "Ended" }
         if awaitingEndConfirmation {
             return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
@@ -242,16 +244,19 @@ final class CallModel {
     }
 
     func runAudio(_ attempt: AudioAttempt) async {
-        guard attempt == audioAttempt else { return }
+        guard !Task.isCancelled, attempt == audioAttempt else { return }
         await audio.join(attempt: attempt) {
+            guard self.audioAttempt == attempt else { throw CancellationError() }
             self.recordTrace(.device, "Requesting audio access")
             do {
                 let credentials: AudioAccess = try await self.request("token", body: ["callID": attempt.callID])
+                try Task.checkCancellation()
+                guard self.audioAttempt == attempt else { throw CancellationError() }
                 self.recordTrace(.backend, "Issued microphone-only room access")
                 return credentials
             } catch {
                 #if DEBUG
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.audioAttempt == attempt {
                     self.recordFailure(error, action: "Audio access request", step: .incomingAudio)
                 }
                 #endif
@@ -263,7 +268,13 @@ final class CallModel {
     func retryAudio() {
         guard audioAttempt != nil else { return }
         recordTrace(.device, "Retry Audio tapped")
+        audio.stop()
         audioRetry += 1
+    }
+
+    func retryMicrophoneStop() {
+        guard audio.stopState == .unconfirmed else { return }
+        audio.stop()
     }
 
     func register() async {
@@ -345,6 +356,7 @@ final class CallModel {
             let end = LocalCallEnd(callID: callID, action: action)
             localEnd = end
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
+            audio.stop()
             submittingEnd = true
             defer { submittingEnd = false }
             updateState(try await request("hangup", body: [
@@ -425,7 +437,9 @@ final class CallModel {
         recordCallChanges(updated, startedHere: startedHere)
         #endif
         let changedCall = updated.callID != state.callID
+        let previousAttempt = audioAttempt
         state = updated
+        if let previousAttempt, previousAttempt != audioAttempt { audio.stop() }
         hasReceivedState = true
         if connectionIssue != nil {
             recordTrace(.device, "Approval service connection restored")

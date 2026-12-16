@@ -130,6 +130,9 @@ struct ContentView: View {
             LabeledContent("Audio", value: model.audioStatus)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("call-audio-status")
+            if model.audio.stopState == .unconfirmed {
+                Button("Retry microphone stop", action: model.retryMicrophoneStop)
+            }
             #if DEBUG && targetEnvironment(simulator)
             LabeledContent(
                 "Audio packets received",
@@ -175,7 +178,7 @@ struct ContentView: View {
         if model.active {
             HStack(spacing: 12) {
                 if model.awaitingEndConfirmation {
-                    Text("Microphone off")
+                    Text(model.audio.stopState == nil ? "Microphone off" : "Ending…")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if !model.localApprovalVerified {
@@ -186,7 +189,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.hasCurrentState)
-                } else if model.currentAudio?.canRetry == true {
+                } else if model.audio.stopState == nil && model.currentAudio?.canRetry == true {
                     Button(action: model.retryAudio) {
                         actionLabel("Retry Audio")
                     }
