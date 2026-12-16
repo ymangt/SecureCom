@@ -37,6 +37,8 @@ flowchart TD
 3. The backend verifies the signatures against each participant’s enrolled keys and consumes the challenge on submission. The first verified ML-DSA-65 approval starts a separate 60-second window for the other participant, who must meet both deadlines. If the approval window expires, start a new call and approve again on both devices. Each screen shows both participants’ required and optional verification results.
 4. The clients join LiveKit with room-scoped tokens and publish their microphones. Tapping **Hang Up** keeps the local microphone off for that call, even if the server cannot confirm the request. When the backend ends the call, it revokes both approvals and blocks further room tokens. Both screens show **Call approvals revoked** and **Room access · Locked**.
 
+When the approval service is unavailable, SecureCom marks previous results as out of date and retries automatically. Before the first successful check, call status is unknown. You can still end a call during an outage. Revoking approval blocks new room credentials immediately. If the media service has not confirmed room closure, SecureCom reports that separately.
+
 ## Security design
 
 | Area | Implementation |

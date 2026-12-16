@@ -15,7 +15,7 @@ struct ContentView: View {
                     setupSection
                 }
 
-                if let message = model.message ?? model.connectionIssue {
+                if let message = model.message {
                     Section {
                         Label(message, systemImage: "exclamationmark.circle")
                             .foregroundStyle(.red)
@@ -91,7 +91,27 @@ struct ContentView: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("enrolled-installation")
         }
-        Section(model.callHeading) {
+        if !model.hasReceivedState {
+            Section("Call status") {
+                if let issue = model.connectionIssue {
+                    Label(issue, systemImage: "exclamationmark.triangle")
+                        .accessibilityIdentifier("connection-issue")
+                    Text("Call status unknown. Retrying…")
+                } else {
+                    ProgressView("Checking call status…")
+                }
+            }
+        } else {
+            callStatus
+            Section {
+                callActions(enrollment)
+                    .listRowBackground(Color.clear)
+            }
+        }
+    }
+
+    private var callStatus: some View {
+        Section {
             if model.state.ended {
                 Label("Call approvals revoked", systemImage: "lock.fill")
                     .accessibilityIdentifier("call-approvals-revoked")
@@ -100,9 +120,13 @@ struct ContentView: View {
                     approvalRow(person)
                 }
             }
-            LabeledContent("Room access", value: model.state.roomAccess ? "Granted" : "Locked")
+            LabeledContent("Room access", value: model.roomAccessStatus)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("room-access")
+            if model.closureUnconfirmed {
+                Label("Audio room closure unconfirmed", systemImage: "exclamationmark.triangle")
+                    .accessibilityIdentifier("room-closure-warning")
+            }
             LabeledContent("Audio", value: model.audioStatus)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("call-audio-status")
@@ -116,10 +140,16 @@ struct ContentView: View {
             .accessibilityValue(model.audioAttempt == nil ? "—" : String(model.audio.receivedPackets))
             .accessibilityIdentifier("incoming-packets")
             #endif
-        }
-        Section {
-            callActions(enrollment)
-                .listRowBackground(Color.clear)
+        } header: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.callHeading)
+                if let issue = model.connectionIssue {
+                    Label("Approval status out of date", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Color.primary)
+                        .accessibilityHint("\(issue) Retrying automatically.")
+                        .accessibilityIdentifier("connection-issue")
+                }
+            }
         }
     }
 
@@ -155,6 +185,7 @@ struct ContentView: View {
                         actionLabel("Approve")
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(!model.hasCurrentState)
                 } else if model.audioAttempt != nil && model.audio.canRetry {
                     Button(action: model.retryAudio) {
                         actionLabel("Retry Audio")
@@ -184,7 +215,7 @@ struct ContentView: View {
                 actionLabel("Start call with \(enrollment.person.peer.rawValue)")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(model.busy)
+            .disabled(model.busy || !model.hasCurrentState)
         }
     }
 

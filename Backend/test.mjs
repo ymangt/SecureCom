@@ -224,11 +224,14 @@ test('canceling during room creation closes the room and withholds the token', a
             ended = (await invoke('John', '/state')).ended;
         }
         assert.equal(ended, true);
+        assert.equal((await invoke('John', '/state')).roomClosurePending, true);
     } finally {
         finishOpen();
     }
     const [, ended] = await Promise.all([token, cancel]);
     assert.deepEqual(ended.termination, { by: 'Mark', reason: 'canceled' });
+    assert.equal(ended.roomClosurePending, false);
+    assert.equal((await invoke('John', '/state')).roomClosurePending, false);
     assert.equal(closed, true);
 });
 
@@ -289,6 +292,7 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
     const ended = await invoke('Mark', '/state');
     assert.equal(ended.ended, true);
     assert.equal(ended.roomAccess, false);
+    assert.equal(ended.roomClosurePending, true);
     await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
 
     const next = await invoke('Mark', '/call');
@@ -297,5 +301,6 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
     assert.equal(next.roomAccess, false);
     assert.equal(await closed.promise, callID);
     assert.deepEqual(cleanupCalls, [callID, callID]);
+    assert.equal((await invoke('Mark', '/state')).roomClosurePending, undefined);
     await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
 });

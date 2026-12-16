@@ -73,6 +73,7 @@ nonisolated struct CallState: Decodable {
     var termination: CallTermination?
     var results: [String: ApprovalResult] = [:]
     var roomAccess = false
+    var roomClosurePending: Bool?
 }
 
 private nonisolated struct Challenge: Decodable {
@@ -85,6 +86,7 @@ private nonisolated struct Registration: Decodable {
     let ecdsaEnrolled: Bool
 }
 private nonisolated struct ServiceError: Decodable, LocalizedError {
+    static let closureUnconfirmed = "Call ended. Audio server did not confirm room closure."
     let error: String
     var errorDescription: String? { error }
 }
@@ -109,6 +111,19 @@ private struct LocalCallEnd: Codable {
     let action: CallEndReason
 }
 
+private enum CallAction {
+    case register, start, approve, end(CallEndReason)
+
+    var title: String {
+        switch self {
+        case .register: "Register Installation"
+        case .start: "Start Call"
+        case .approve: "Approve"
+        case .end(let reason): reason.actionTitle
+        }
+    }
+}
+
 @Observable
 final class CallModel {
     #if targetEnvironment(simulator)
@@ -123,6 +138,9 @@ final class CallModel {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var connectionIssue: String?
+    private(set) var hasReceivedState = false
+    private(set) var closureUnconfirmed = false
+    private var failedAction: CallAction?
     private let identity: any CallIdentity
     let audio: any CallAudioClient
     #if DEBUG
@@ -161,6 +179,14 @@ final class CallModel {
     }
 
     var active: Bool { state.callID != nil && !state.ended }
+
+    var hasCurrentState: Bool { hasReceivedState && connectionIssue == nil }
+
+    var roomAccessStatus: String {
+        guard hasReceivedState else { return "Unknown" }
+        let access = state.roomAccess ? "Granted" : "Locked"
+        return hasCurrentState ? access : "\(access) (last known)"
+    }
 
     var awaitingEndConfirmation: Bool { active && localEnd?.callID == state.callID }
 
@@ -232,7 +258,7 @@ final class CallModel {
 
     func register() async {
         guard enrollment == nil else { return }
-        await perform("Register Installation") {
+        await perform(.register) {
             let submittedPerson = person
             let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: address), Self.allowedServer(url) else {
@@ -264,14 +290,16 @@ final class CallModel {
     }
 
     func start() async {
-        await perform("Start Call") {
+        guard hasCurrentState, !active else { return }
+        await perform(.start) {
             updateState(try await request("call"), startedHere: true)
         }
     }
 
     func approve() async {
-        guard active, !awaitingEndConfirmation, let callID = state.callID, let enrollment else { return }
-        await perform("Approve", step: .approval) {
+        guard hasCurrentState, active, !localApprovalVerified, !awaitingEndConfirmation,
+              let callID = state.callID, let enrollment else { return }
+        await perform(.approve, step: .approval) {
             #if DEBUG
             let started = ContinuousClock.now
             defer { recordSigningTime("Approve flow", started.duration(to: .now)) }
@@ -296,33 +324,23 @@ final class CallModel {
                 recordTrace(.device, "ECDSA signature · \(ecdsa.count) bytes")
                 body["ecdsaSignature"] = ecdsa.base64EncodedString()
             }
-            do {
-                updateState(try await request("approve", body: body))
-            } catch {
-                await refresh()
-                throw error
-            }
+            updateState(try await request("approve", body: body))
         }
     }
 
     func endCall() async {
         guard active, let callID = state.callID else { return }
         let action = endAction
-        await perform(action.actionTitle) {
+        await perform(.end(action)) {
             let end = LocalCallEnd(callID: callID, action: action)
             localEnd = end
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
             submittingEnd = true
             defer { submittingEnd = false }
-            do {
-                updateState(try await request("hangup", body: [
-                    "callID": callID,
-                    "action": action == .hungUp ? "hangup" : "cancel"
-                ]))
-            } catch {
-                await refresh()
-                throw error
-            }
+            updateState(try await request("hangup", body: [
+                "callID": callID,
+                "action": action == .hungUp ? "hangup" : "cancel"
+            ]))
         }
     }
 
@@ -335,13 +353,12 @@ final class CallModel {
     }
 
     func refresh() async {
+        stateGeneration += 1
         let generation = stateGeneration
         do {
             let updated: CallState = try await request("state")
             guard !Task.isCancelled, generation == stateGeneration else { return }
             updateState(updated)
-            if connectionIssue != nil { recordTrace(.device, "Approval service connection restored") }
-            connectionIssue = nil
         } catch {
             guard !Task.isCancelled, generation == stateGeneration else { return }
             let issue = userMessage(error)
@@ -351,22 +368,37 @@ final class CallModel {
     }
 
     private func perform(
-        _ action: String, step: CallActivityStep? = nil, _ operation: () async throws -> Void
+        _ action: CallAction, step: CallActivityStep? = nil, _ operation: () async throws -> Void
     ) async {
         guard !busy else { return }
         busy = true
         stateGeneration += 1
         message = nil
+        failedAction = nil
         defer { busy = false }
-        recordTrace(.device, "\(action) tapped", step: step)
+        recordTrace(.device, "\(action.title) tapped", step: step)
         do { try await operation() }
         catch {
+            guard !Task.isCancelled else { return }
             #if DEBUG
-            if !Task.isCancelled {
-                recordFailure(error, action: action, step: step == .approval ? .verification : nil)
-            }
+            recordFailure(error, action: action.title, step: step == .approval ? .verification : nil)
             #endif
-            message = userMessage(error)
+            if case .end = action, (error as? ServiceError)?.error == ServiceError.closureUnconfirmed {
+                closureUnconfirmed = true
+            } else {
+                failedAction = action
+                message = userMessage(error)
+                if error is URLError {
+                    switch action {
+                    case .register: break
+                    case .start: message = "Couldn’t confirm call start. Try again."
+                    case .approve: message = "Couldn’t confirm approval. Try again."
+                    case .end: message = "Call end unconfirmed. Retry to end the call."
+                    }
+                }
+            }
+            // Record the failure first so a successful recovery cannot be overwritten.
+            if enrollment != nil, !(error is IdentityError) { await refresh() }
         }
     }
 
@@ -382,7 +414,28 @@ final class CallModel {
         #if DEBUG
         recordCallChanges(updated, startedHere: startedHere)
         #endif
+        let changedCall = updated.callID != state.callID
         state = updated
+        hasReceivedState = true
+        if connectionIssue != nil {
+            recordTrace(.device, "Approval service connection restored")
+            connectionIssue = nil
+        }
+        // Older servers omit this field. An ended call alone doesn't confirm media cleanup.
+        if changedCall { closureUnconfirmed = false }
+        if let pending = updated.roomClosurePending { closureUnconfirmed = pending }
+        guard let failedAction else { return }
+        let resolved: Bool
+        switch failedAction {
+        case .register: resolved = enrollment != nil
+        case .start: resolved = active
+        case .approve: resolved = !active || localApprovalVerified
+        case .end: resolved = !active
+        }
+        if changedCall || resolved {
+            self.failedAction = nil
+            message = nil
+        }
     }
 
     private func endDescription(for state: CallState) -> String {
@@ -471,7 +524,7 @@ final class CallModel {
             case "Both approvals required": detail = "Audio access denied · waiting for both approvals"
             case "Can’t reach the audio service. Try again.": detail = "Couldn’t reach the audio service"
             case "Call is no longer active": detail = "Call is no longer active"
-            case "Call ended. Audio server did not confirm room closure.":
+            case ServiceError.closureUnconfirmed:
                 detail = "Call ended · audio server did not confirm room closure"
             case "A call is already active": detail = "A call is already active"
             case "Enter a valid approval server address.":

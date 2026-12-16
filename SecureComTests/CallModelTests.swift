@@ -155,8 +155,178 @@ final class CallModelTests: XCTestCase {
         await model.refresh()
         XCTAssertTrue(model.state.ended)
         XCTAssertFalse(model.awaitingEndConfirmation)
-        // Characterize the stale operation error before changing recovery behavior.
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testOfflineLaunchHasNoInventedCallOrRoomState() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        XCTAssertFalse(model.hasReceivedState)
+        XCTAssertNil(model.connectionIssue)
+        fixture.backend.offline = true
+        await model.refresh()
+        XCTAssertFalse(model.hasReceivedState)
+        XCTAssertNotNil(model.connectionIssue)
+        XCTAssertEqual(model.roomAccessStatus, "Unknown")
+        await model.start()
+        XCTAssertEqual(fixture.backend.startRequests, 0)
+        fixture.backend.offline = false
+        await model.refresh()
+        XCTAssertTrue(model.hasCurrentState)
+        XCTAssertEqual(model.roomAccessStatus, "Granted")
+    }
+
+    @MainActor
+    func testOfflineCallRetainsAudioAndCanStillEndLocally() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(attempt)
+        fixture.backend.offline = true
+        await model.refresh()
+        XCTAssertFalse(model.hasCurrentState)
+        XCTAssertEqual(model.roomAccessStatus, "Granted (last known)")
+        XCTAssertEqual(model.audioAttempt, attempt)
+        XCTAssertTrue(model.callConnected)
+        await model.endCall()
+        XCTAssertTrue(model.awaitingEndConfirmation)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertNotNil(model.connectionIssue)
         XCTAssertNotNil(model.message)
+        fixture.backend.ended = true
+        fixture.backend.offline = false
+        await model.refresh()
+        XCTAssertTrue(model.hasCurrentState)
+        XCTAssertEqual(model.roomAccessStatus, "Locked")
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testPeerEndsDuringOutageAndNextCallStartsWithFreshState() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        await model.refresh()
+        let first = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(first)
+        backend.offline = true
+        backend.ended = true
+        await model.refresh()
+        XCTAssertEqual(model.audioAttempt, first)
+        XCTAssertFalse(model.hasCurrentState)
+        backend.offline = false
+        await model.refresh()
+        XCTAssertTrue(model.hasCurrentState)
+        XCTAssertTrue(model.state.ended)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertFalse(model.callConnected)
+        backend.callID = "next"
+        backend.ended = false
+        backend.localApproved = false
+        await model.refresh()
+        XCTAssertTrue(model.active)
+        XCTAssertEqual(model.roomAccessStatus, "Locked")
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testOlderRefreshCannotReplaceNewerRemoteEnd() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        await model.refresh()
+        backend.beforeStateResponse = {
+            backend.ended = true
+            await model.refresh()
+        }
+        await model.refresh()
+        XCTAssertTrue(model.state.ended)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testImmediateConfirmationClearsLostStartApprovalAndEndResponses() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        backend.ended = true
+        await model.refresh()
+        await model.start()
+        XCTAssertEqual(backend.startRequests, 1)
+        XCTAssertTrue(model.active)
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.audioAttempt)
+        await model.approve()
+        XCTAssertTrue(model.localApprovalVerified)
+        XCTAssertNil(model.message)
+        XCTAssertNotNil(model.audioAttempt)
+        backend.beforeHangUpResponse = { backend.ended = true }
+        await model.endCall()
+        XCTAssertTrue(model.state.ended)
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testUnresolvedApprovalFailureSurvivesPollAndOutageButNotAnotherCall() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        backend.localApproved = false
+        backend.rejectApproval = true
+        await model.refresh()
+        await model.approve()
+        let failure = try XCTUnwrap(model.message)
+        backend.offline = true
+        await model.refresh()
+        XCTAssertEqual(model.message, failure)
+        XCTAssertNotNil(model.connectionIssue)
+        backend.offline = false
+        await model.refresh()
+        XCTAssertNil(model.connectionIssue)
+        XCTAssertEqual(model.message, failure)
+        backend.callID = "different-call"
+        await model.refresh()
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testRevocationAloneDoesNotDismissRoomClosureWarning() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        await model.refresh()
+        backend.failClosure = true
+        await model.endCall()
+        XCTAssertTrue(model.state.ended)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertTrue(model.closureUnconfirmed)
+        XCTAssertNil(model.message)
+        await model.refresh() // A legacy server gives no information about cleanup.
+        XCTAssertTrue(model.closureUnconfirmed)
+        backend.closurePending = false
+        await model.refresh()
+        XCTAssertFalse(model.closureUnconfirmed)
+        backend.callID = "peer-ended"
+        backend.closurePending = true
+        await model.refresh()
+        XCTAssertTrue(model.closureUnconfirmed)
+        backend.callID = "new-call"
+        backend.ended = false
+        backend.closurePending = nil
+        await model.refresh()
+        XCTAssertFalse(model.closureUnconfirmed)
     }
 
     @MainActor
@@ -242,6 +412,12 @@ private final class ApprovalServiceStub {
     var loseRegistrationResponse = false
     private(set) var registrations: [[String: String]] = []
     var callID = "approved-call"
+    var offline = false
+    var localApproved = true
+    var rejectApproval = false
+    var failClosure = false
+    var closurePending: Bool?
+    private(set) var startRequests = 0
     var ended = false
     var confirmHangUp = false
     // One-shot hooks allow an intervening action while the captured response is pending.
@@ -253,7 +429,24 @@ private final class ApprovalServiceStub {
     func response(_ request: URLRequest) async throws -> (Data, URLResponse) {
         let url = try XCTUnwrap(request.url)
         let body: [String: Any]
+        var status = 200
         switch url.lastPathComponent {
+        case "call":
+            startRequests += 1
+            callID = "started-call"
+            ended = false
+            localApproved = false
+            throw URLError(.timedOut)
+        case "challenge":
+            body = ["challengeID": "challenge", "payload": "test", "expires": 1_000]
+        case "approve":
+            if rejectApproval {
+                status = 403
+                body = ["error": "ML-DSA-65 signature rejected"]
+            } else {
+                localApproved = true
+                throw URLError(.timedOut)
+            }
         case "register":
             let registration = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
             registrations.append(registration)
@@ -267,10 +460,17 @@ private final class ApprovalServiceStub {
             let pending = beforeHangUpResponse
             beforeHangUpResponse = nil
             await pending?()
+            if failClosure {
+                ended = true
+                status = 502
+                body = ["error": "Call ended. Audio server did not confirm room closure."]
+                break
+            }
             guard confirmHangUp else { throw URLError(.notConnectedToInternet) }
             ended = true
             body = state
         case "state":
+            if offline { throw URLError(.notConnectedToInternet) }
             body = state
             let pending = beforeStateResponse
             beforeStateResponse = nil
@@ -282,14 +482,20 @@ private final class ApprovalServiceStub {
             XCTFail("Unexpected approval service request")
             throw URLError(.unsupportedURL)
         }
-        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
         return (try JSONSerialization.data(withJSONObject: body), response)
     }
 
     private var state: [String: Any] {
         let verified = ["mlDsa": "verified", "ecdsa": "unavailable"]
-        return ["callID": callID, "initiator": "John", "ended": ended,
-                "roomAccess": !ended, "results": ["John": verified, "Mark": verified]]
+        let pending = ["mlDsa": "pending", "ecdsa": "pending"]
+        var snapshot: [String: Any] = [
+            "callID": callID, "initiator": "John", "ended": ended,
+            "roomAccess": !ended && localApproved,
+            "results": ["John": localApproved ? verified : pending, "Mark": verified]
+        ]
+        snapshot["roomClosurePending"] = closurePending
+        return snapshot
     }
 }
 

@@ -99,6 +99,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             termination: current.termination,
             results,
             roomAccess: !current.ended && approvedByBoth(current),
+            // Revocation is immediate. The media service may still be closing this room.
+            roomClosurePending: current.ended && current.mediaRequested ? !current.roomClosed : undefined,
         };
     }
 
@@ -109,6 +111,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         current.closing = (async () => {
             await current.room?.catch(() => {});
             await media.end(current.id, Object.values(current.identities));
+            current.roomClosed = true;
         })().catch(error => {
             current.closing = undefined;
             // The retry retains this call even after a later call becomes active.
