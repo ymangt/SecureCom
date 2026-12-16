@@ -4,14 +4,13 @@ import LocalAuthentication
 import Security
 
 enum IdentityError: LocalizedError {
-    case faceIDRequired, canceled, keyUnavailable, storage, osUnsupported
+    case faceIDRequired, canceled, keyUnavailable, storage
     var errorDescription: String? {
         switch self {
         case .faceIDRequired: "Set up Face ID in Settings to approve calls."
         case .canceled: "Face ID approval canceled."
         case .keyUnavailable: "This installation’s signing key is unavailable."
         case .storage: "Secure installation storage is unavailable."
-        case .osUnsupported: "ML-DSA-65 approvals require iOS 26 or later."
         }
     }
 }
@@ -66,7 +65,6 @@ struct DeviceIdentity {
     }
 
     func mlDsaPublicKey() throws -> Data {
-        guard #available(iOS 26, *) else { throw IdentityError.osUnsupported }
         let existing = try read(mlDsaAccount)
         #if targetEnvironment(simulator)
         if let existing {
@@ -105,7 +103,7 @@ struct DeviceIdentity {
 
     #if DEBUG
     func signingFingerprint() -> String? {
-        guard #available(iOS 26, *), let data = try? read(mlDsaAccount) else { return nil }
+        guard let data = try? read(mlDsaAccount) else { return nil }
         #if targetEnvironment(simulator)
         guard let key = try? MLDSA65.PrivateKey(seedRepresentation: data, publicKey: nil) else { return nil }
         #else
@@ -127,7 +125,6 @@ struct DeviceIdentity {
     func sign(
         _ payload: String, includeECDSA: Bool, record: (String, Duration) -> Void
     ) async throws -> ApprovalSignatures {
-        guard #available(iOS 26, *) else { throw IdentityError.osUnsupported }
         guard let mlDsaData = try read(mlDsaAccount) else { throw IdentityError.keyUnavailable }
         let data = Data(payload.utf8)
         #if targetEnvironment(simulator)

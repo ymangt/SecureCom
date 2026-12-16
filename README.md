@@ -53,7 +53,7 @@ The backend trusts the pairing established by a one-time setup code. This demo v
 
 ## Run locally
 
-Use a Mac with Xcode 27.2, two iPhone simulators running iOS 26 or later, Node.js 24.6 or later, and the `livekit-server` executable on your path. Install the server with `brew install livekit` on a fresh Mac. Check `node --version` in the Terminal tab you use to start the backend.
+Use a Mac with Xcode 27.2, two iPhone simulators running iOS 27.0 or later, Node.js 24.6 or later, and the `livekit-server` executable on your path. Install the server with `brew install livekit` on a fresh Mac. Check `node --version` in the Terminal tab you use to start the backend.
 
 Start both services from the repository root in a dedicated Terminal tab. Leave that tab open during the call.
 
