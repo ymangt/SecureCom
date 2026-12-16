@@ -2,29 +2,64 @@ import XCTest
 
 final class TwoSimulatorCallTests: XCTestCase {
     @MainActor
-    func testJohnStartsAndEndsCall() {
+    func testJohnStartsAndEndsCall() throws {
         let app = startApp(as: "John")
+        let marker = try markReadyFile()
         let start = app.buttons["Start call with Mark"]
         XCTAssertTrue(start.waitForExistence(timeout: 12), "Start with no active call")
         start.tap()
         tap("Approve", in: app)
 
         expect("Granted", in: "room-access", app: app, timeout: 45)
-        expect("Live", in: "call-audio-status", app: app, timeout: 20)
+        expectIncomingPackets(in: app, role: "John")
+        // Mark may subscribe later. Keep both clients live until he sees progress too.
+        let received = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: marker.path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [received], timeout: 35), .completed,
+                       "Mark did not confirm incoming packet progress")
         tap("Hang Up", in: app)
         assertRevoked(in: app)
     }
 
     @MainActor
-    func testMarkSeesLockedRoomAndApproves() {
+    func testMarkSeesLockedRoomAndApproves() throws {
         let app = startApp(as: "Mark")
+        let marker = try markReadyFile()
         expect("ML-DSA-65 · Verified", in: "approval-John", app: app, timeout: 45)
         expect("ML-DSA-65 · Pending", in: "approval-Mark", app: app)
         expect("Locked", in: "room-access", app: app)
 
         tap("Approve", in: app)
         expect("Granted", in: "room-access", app: app)
-        assertRevoked(in: app, timeout: 30)
+        expectIncomingPackets(in: app, role: "Mark")
+        try Data().write(to: marker, options: .atomic)
+        assertRevoked(in: app, timeout: 45)
+    }
+
+    private func markReadyFile() throws -> URL {
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["SECURECOM_SMOKE_DIR"],
+                                 "Run both roles using scripts/simulator-smoke.sh")
+        return URL(fileURLWithPath: path).appendingPathComponent("mark-receiving")
+    }
+
+    @MainActor
+    private func expectIncomingPackets(in app: XCUIApplication, role: String) {
+        expect("Live", in: "call-audio-status", app: app, timeout: 20)
+        let counter = app.descendants(matching: .any)["incoming-packets"].firstMatch
+        XCTAssertTrue(counter.waitForExistence(timeout: 5), "Missing \(role) packet counter")
+        let baseline = packetCount(counter)
+        XCTAssertGreaterThan(baseline, 0, "\(role) reported Live without incoming packets")
+        let increased = XCTNSPredicateExpectation(predicate: NSPredicate { element, _ in
+            guard let element = element as? XCUIElement, element.exists else { return false }
+            return self.packetCount(element) > baseline
+        }, object: counter)
+        XCTAssertEqual(XCTWaiter.wait(for: [increased], timeout: 12), .completed,
+                       "\(role) incoming packets did not advance beyond \(baseline)")
+    }
+
+    private func packetCount(_ element: XCUIElement) -> Int {
+        Int(element.value as? String ?? "") ?? 0
     }
 
     @MainActor

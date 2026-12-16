@@ -95,7 +95,7 @@ npm --prefix Backend run demo:status
 
 The HTTP integration tests cover enrollment, signature verification, replay, challenge and approval expiry, microphone-only token claims, hang-up, and retrying room cleanup after a new call starts. Run the status command in a second Terminal tab with the local services running. It reports LiveKit’s room, participant, and active microphone track counts. During a call, the incoming counters on the two Debug screens report received WebRTC packets.
 
-Run the Swift hang-up regression on one booted simulator. Get its ID from `xcrun simctl list devices booted`.
+Run the Swift call lifecycle tests on one booted simulator. Get its ID from `xcrun simctl list devices booted`.
 
 ```sh
 JOHN_SIMULATOR_ID='john-simulator-id'
@@ -107,7 +107,7 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN
 
 ### Two-simulator smoke test
 
-The test opens SecureCom on both simulators and drives the call as John and Mark. It checks that one approval leaves the room locked, both approvals open audio, and hang-up revokes approvals on both screens.
+The test opens SecureCom on both simulators and drives the call as John and Mark. It checks that one approval leaves the room locked and that incoming packet counts advance on both simulators before John hangs up. Both screens must show revocation, and the local LiveKit service must report zero rooms, participants and active microphones afterward.
 
 Follow [Run locally](#run-locally) once to start the services, enroll both simulators, and grant microphone access. Leave the services running. End any active call, then open a second Terminal tab at the repository root. List the booted simulators and replace the two placeholders with their IDs, John first and Mark second.
 

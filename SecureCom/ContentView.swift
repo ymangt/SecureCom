@@ -108,6 +108,10 @@ struct ContentView: View {
                 "Audio packets received",
                 value: model.audioAttempt == nil ? "—" : model.audio.receivedPackets.formatted()
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Audio packets received")
+            .accessibilityValue(model.audioAttempt == nil ? "—" : String(model.audio.receivedPackets))
+            .accessibilityIdentifier("incoming-packets")
             #endif
         }
         Section {

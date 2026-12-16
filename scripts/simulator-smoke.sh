@@ -9,6 +9,7 @@ fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 results=$(mktemp -d "${TMPDIR:-/tmp}/securecom-smoke.XXXXXX")
 derived_data=${SECURECOM_TEST_DERIVED_DATA:-"$results/DerivedData"}
+export TEST_RUNNER_SECURECOM_SMOKE_DIR="$results"
 
 echo "Building the smoke test. Results will be in $results"
 xcodebuild -quiet -project "$root/SecureCom.xcodeproj" -scheme SecureComChecks \
@@ -29,14 +30,16 @@ run_role() {
 
 remove_test_runners() {
     local runner_bundle_id=com.ymangt.SecureCom.SmokeTests.xctrunner
-    local simulator
+    local simulator failed=0
     for simulator in "$@"; do
         if xcrun simctl get_app_container "$simulator" "$runner_bundle_id" app >/dev/null 2>&1; then
             if ! xcrun simctl uninstall "$simulator" "$runner_bundle_id"; then
                 echo "Could not remove the smoke-test runner from simulator $simulator" >&2
+                failed=1
             fi
         fi
     done
+    return "$failed"
 }
 
 trap 'remove_test_runners "$@"' EXIT
@@ -49,8 +52,19 @@ trap 'kill "$mark_pid" "$john_pid" 2>/dev/null || true; wait "$mark_pid" "$john_
 status=0
 wait "$john_pid" || status=1
 wait "$mark_pid" || status=1
+trap - EXIT
+remove_test_runners "$@" || status=1
 if [[ $status -ne 0 ]]; then
     echo "Simulator smoke test failed. See the test logs and results in $results" >&2
     exit "$status"
 fi
+deadline=$((SECONDS + 15))
+until counts=$(node "$root/Backend/demo-status.mjs") && [[ "$counts" == "Rooms: 0 | Participants: 0 | Active microphones: 0" ]]; do
+    if (( SECONDS >= deadline )); then
+        echo "Media cleanup not confirmed after hang-up. $counts" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+echo "$counts"
 echo "Both simulator roles passed. Results are in $results"
