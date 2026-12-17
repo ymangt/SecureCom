@@ -189,6 +189,12 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.hasCurrentState)
+                } else if model.needsAudioJoin {
+                    Button(action: model.joinAudio) {
+                        actionLabel("Join Audio")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.hasCurrentState || model.audio.stopState != nil)
                 } else if model.audio.stopState == nil && model.currentAudio?.canRetry == true {
                     Button(action: model.retryAudio) {
                         actionLabel("Retry Audio")

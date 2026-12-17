@@ -150,6 +150,8 @@ final class CallModel {
     private let defaults: UserDefaults
     private static let localEndKey = "SecureCom.lastLocalCallEnd"
     private var stateGeneration = 0
+    // A saved enrollment or a restored server grant never restores mic intent.
+    private var audioIntentCallID: String?
     private var audioRetry = 0
     private var localEnd: LocalCallEnd?
     private var submittingEnd = false
@@ -229,8 +231,20 @@ final class CallModel {
         return localApprovalVerified ? .withdrew : .declined
     }
 
+    private var audioAuthorized: Bool {
+        active && state.roomAccess && localApprovalVerified && !awaitingEndConfirmation
+    }
+
+    var needsAudioJoin: Bool { audioAuthorized && audioIntentCallID != state.callID }
+
+    func joinAudio() {
+        guard hasCurrentState, !busy, needsAudioJoin, audio.stopState == nil else { return }
+        recordTrace(.device, "Join Audio tapped")
+        audioIntentCallID = state.callID
+    }
+
     var audioAttempt: AudioAttempt? {
-        guard active, state.roomAccess, !awaitingEndConfirmation, let callID = state.callID else { return nil }
+        guard audioAuthorized, let callID = state.callID, audioIntentCallID == callID else { return nil }
         return AudioAttempt(callID: callID, retry: audioRetry)
     }
 
@@ -240,6 +254,7 @@ final class CallModel {
         if awaitingEndConfirmation {
             return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
         }
+        if needsAudioJoin { return "Microphone off · tap Join Audio" }
         return audioAttempt == nil ? "Waiting for approvals" : currentAudio?.status ?? "Starting audio…"
     }
 
@@ -345,6 +360,8 @@ final class CallModel {
                 recordTrace(.device, "ECDSA signature · \(ecdsa.count) bytes")
                 body["ecdsaSignature"] = ecdsa.base64EncodedString()
             }
+            // A lost response may be confirmed later by polling this same call.
+            audioIntentCallID = callID
             updateState(try await request("approve", body: body))
         }
     }
@@ -356,6 +373,7 @@ final class CallModel {
             let end = LocalCallEnd(callID: callID, action: action)
             localEnd = end
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
+            audioIntentCallID = nil
             audio.stop()
             submittingEnd = true
             defer { submittingEnd = false }
@@ -439,6 +457,9 @@ final class CallModel {
         let changedCall = updated.callID != state.callID
         let previousAttempt = audioAttempt
         state = updated
+        if changedCall || updated.ended || (previousAttempt != nil && !audioAuthorized) {
+            audioIntentCallID = nil
+        }
         if let previousAttempt, previousAttempt != audioAttempt { audio.stop() }
         hasReceivedState = true
         if connectionIssue != nil {

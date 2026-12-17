@@ -4,6 +4,75 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testRelaunchKeepsApprovalButRequiresDeliberateAudioReturn() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let old = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(old)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+
+        let audio = AudioClientSpy()
+        let restored = CallModel(audio: audio, defaults: fixture.defaults, identity: fixture.identity,
+                                 requestData: fixture.backend.response)
+        await restored.refresh()
+        await restored.refresh()
+        XCTAssertTrue(restored.needsAudioJoin)
+        XCTAssertEqual(restored.roomAccessStatus, "Granted")
+        XCTAssertNil(restored.audioAttempt)
+        restored.retryAudio()
+        await restored.runAudio(old)
+        XCTAssertTrue(audio.joinedCalls.isEmpty)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        fixture.backend.offline = true
+        await restored.refresh()
+        restored.joinAudio()
+        XCTAssertNil(restored.audioAttempt)
+        fixture.backend.offline = false
+        await restored.refresh()
+        restored.joinAudio()
+        let joined = try XCTUnwrap(restored.audioAttempt)
+        await restored.runAudio(joined)
+        await restored.refresh()
+        XCTAssertEqual(restored.audioAttempt, joined)
+        XCTAssertEqual(fixture.backend.tokenRequests, 2)
+        await restored.endCall()
+        restored.joinAudio()
+        XCTAssertNil(restored.audioAttempt)
+    }
+
+    @MainActor
+    func testDelayedPeerApprovalHonorsOnlyThisSessionsApproval() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let backend = fixture.backend
+        backend.localApproved = false
+        backend.peerApproved = false
+        await fixture.model.refresh()
+        await fixture.model.approve()
+        XCTAssertTrue(fixture.model.localApprovalVerified)
+        XCTAssertNil(fixture.model.audioAttempt)
+        let restored = CallModel(audio: AudioClientSpy(), defaults: fixture.defaults,
+                                 identity: fixture.identity, requestData: backend.response)
+        await restored.refresh()
+        restored.joinAudio()
+        backend.peerApproved = true
+        await restored.refresh()
+        await fixture.model.refresh()
+        XCTAssertNil(restored.audioAttempt)
+        XCTAssertTrue(restored.needsAudioJoin)
+        XCTAssertNotNil(fixture.model.audioAttempt)
+        backend.ended = true
+        await restored.refresh()
+        restored.joinAudio()
+        XCTAssertFalse(restored.needsAudioJoin)
+        XCTAssertNil(restored.audioAttempt)
+        XCTAssertEqual(backend.tokenRequests, 0)
+    }
+
+    @MainActor
     func testLiveRequiresRecentProgressOnTheSameTrackAndLocalPublication() {
         let track = ObjectIdentifier(self)
         let replacement = ObjectIdentifier(AudioClientSpy.self)
@@ -46,6 +115,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let first = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(first)
         XCTAssertEqual(model.audioActionStatus, "Connected")
@@ -162,6 +232,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let original = try XCTUnwrap(model.audioAttempt)
         fixture.backend.beforeHangUpResponse = {
             XCTAssertTrue(model.busy)
@@ -184,6 +255,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let denied = try XCTUnwrap(model.audioAttempt)
         fixture.audio.denyPermission = true
         await model.runAudio(denied)
@@ -204,6 +276,8 @@ final class CallModelTests: XCTestCase {
         await model.runAudio(retry)
         XCTAssertFalse(model.callConnected)
         XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        XCTAssertNil(model.audioAttempt)
+        model.joinAudio()
         XCTAssertEqual(model.audioAttempt?.callID, "next-call")
     }
 
@@ -248,6 +322,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let attempt = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(attempt)
         fixture.backend.offline = true
@@ -277,6 +352,7 @@ final class CallModelTests: XCTestCase {
         let model = fixture.model
         let backend = fixture.backend
         await model.refresh()
+        model.joinAudio()
         let first = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(first)
         backend.offline = true
@@ -404,6 +480,7 @@ final class CallModelTests: XCTestCase {
             let model = fixture.model
             fixture.backend.beforeTokenResponse = { await room.reach(.token) }
             await model.refresh()
+            model.joinAudio()
             let attempt = try XCTUnwrap(model.audioAttempt)
             let join = Task { await model.runAudio(attempt) }
             try await waitUntil { room.paused }
@@ -446,6 +523,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let attempt = try XCTUnwrap(model.audioAttempt)
         let join = Task { await model.runAudio(attempt) }
         try await waitUntil { room.capturing }
@@ -474,6 +552,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let initial = try XCTUnwrap(model.audioAttempt)
         let join = Task { await model.runAudio(initial) }
         try await waitUntil { first.capturing }
@@ -485,7 +564,9 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(model.audioStatus, "Stopping microphone…")
         fixture.backend.callID = "next"
         fixture.backend.ended = false
+        fixture.backend.localApproved = false
         await model.refresh()
+        await model.approve()
         let second = try XCTUnwrap(model.audioAttempt)
         let secondJoin = Task { await model.runAudio(second) }
         await Task.yield()
@@ -514,6 +595,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let attempt = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(attempt)
         try await waitUntil { audio.stopState == .unconfirmed }
@@ -536,6 +618,7 @@ final class CallModelTests: XCTestCase {
         defer { fixture.clear() }
         let model = fixture.model
         await model.refresh()
+        model.joinAudio()
         let attempt = try XCTUnwrap(model.audioAttempt)
         let join = Task { await model.runAudio(attempt) }
         try await waitUntil { room.capturing }
@@ -573,6 +656,7 @@ final class CallModelTests: XCTestCase {
         let (model, backend, audio) = (fixture.model, fixture.backend, fixture.audio)
 
         await model.refresh()
+        model.joinAudio()
         let activeAttempt = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(activeAttempt)
         XCTAssertEqual(audio.joinedCalls, [activeAttempt.callID])
@@ -600,6 +684,8 @@ final class CallModelTests: XCTestCase {
         backend.callID = "new-call"
         backend.ended = false
         await relaunched.refresh()
+        XCTAssertNil(relaunched.audioAttempt)
+        relaunched.joinAudio()
         XCTAssertEqual(relaunched.audioAttempt?.callID, "new-call")
     }
 }
@@ -651,6 +737,7 @@ private final class ApprovalServiceStub {
     var callID = "approved-call"
     var offline = false
     var localApproved = true
+    var peerApproved = true
     var rejectApproval = false
     var failClosure = false
     var closurePending: Bool?
@@ -730,8 +817,8 @@ private final class ApprovalServiceStub {
         let pending = ["mlDsa": "pending", "ecdsa": "pending"]
         var snapshot: [String: Any] = [
             "callID": callID, "initiator": "John", "ended": ended,
-            "roomAccess": !ended && localApproved,
-            "results": ["John": localApproved ? verified : pending, "Mark": verified]
+            "roomAccess": !ended && localApproved && peerApproved,
+            "results": ["John": localApproved ? verified : pending, "Mark": peerApproved ? verified : pending]
         ]
         snapshot["roomClosurePending"] = closurePending
         return snapshot
