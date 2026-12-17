@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import enum SwiftUI.ScenePhase
 
 nonisolated enum Person: String, Codable, CaseIterable, Identifiable {
     case john = "John"
@@ -150,6 +151,11 @@ final class CallModel {
     private let defaults: UserDefaults
     private static let localEndKey = "SecureCom.lastLocalCallEnd"
     private var stateGeneration = 0
+    private var phase: ScenePhase = .active
+    private var activation = 0
+    private var needsForegroundCheck = false
+    private var callRevision = 0
+    private var backgroundRevision = 0
     // A saved enrollment or a restored server grant never restores mic intent.
     private var audioIntentCallID: String?
     private var audioRetry = 0
@@ -176,13 +182,18 @@ final class CallModel {
         catch { message = "Secure installation storage is unavailable." }
         #if DEBUG
         if enrollment == nil, self.enrollment != nil { trace.fingerprint = identity.signingFingerprint() }
-        self.audio.trace = { [weak self] detail, step in self?.trace.record(.audio, detail, step: step) }
+        self.audio.trace = { [weak self] attempt, detail, step in
+            guard let self, state.callID == attempt.callID, audioRetry == attempt.retry else { return }
+            trace.record(.audio, detail, step: step)
+        }
         #endif
     }
 
     var active: Bool { state.callID != nil && !state.ended }
 
-    var hasCurrentState: Bool { hasReceivedState && connectionIssue == nil }
+    var hasCurrentState: Bool {
+        phase == .active && !needsForegroundCheck && hasReceivedState && connectionIssue == nil
+    }
 
     var roomAccessStatus: String {
         guard hasReceivedState else { return "Unknown" }
@@ -224,7 +235,7 @@ final class CallModel {
 
     var endAction: CallEndReason {
         if awaitingEndConfirmation, let localEnd { return localEnd.action }
-        if let callID = state.callID, audio.establishedCallID == callID { return .hungUp }
+        if hadPeerAudio { return .hungUp }
         guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
             return .canceled
         }
@@ -258,10 +269,23 @@ final class CallModel {
         return audioAttempt == nil ? "Waiting for approvals" : currentAudio?.status ?? "Starting audio…"
     }
 
+    private func checkAudio(_ attempt: AudioAttempt) async throws {
+        try await waitForForeground()
+        guard audioAttempt == attempt else { throw CancellationError() }
+        guard hasCurrentState else { throw AudioFailure(message: "Check call status and retry audio.") }
+    }
+
     func runAudio(_ attempt: AudioAttempt) async {
+        do { try await waitForForeground() } catch { return }
         guard !Task.isCancelled, attempt == audioAttempt else { return }
-        await audio.join(attempt: attempt) {
-            guard self.audioAttempt == attempt else { throw CancellationError() }
+        guard hasCurrentState else {
+            audioIntentCallID = nil
+            return
+        }
+        await audio.join(attempt: attempt, beforePublish: {
+            try await self.checkAudio(attempt)
+        }) {
+            try await self.checkAudio(attempt)
             self.recordTrace(.device, "Requesting audio access")
             do {
                 let credentials: AudioAccess = try await self.request("token", body: ["callID": attempt.callID])
@@ -281,7 +305,7 @@ final class CallModel {
     }
 
     func retryAudio() {
-        guard audioAttempt != nil else { return }
+        guard hasCurrentState, audioAttempt != nil else { return }
         recordTrace(.device, "Retry Audio tapped")
         audio.stop()
         audioRetry += 1
@@ -336,21 +360,41 @@ final class CallModel {
         guard hasCurrentState, active, !localApprovalVerified, !awaitingEndConfirmation,
               let callID = state.callID, let enrollment else { return }
         await perform(.approve, step: .approval) {
+            let revision = callRevision
+            let background = backgroundRevision
+            func stillPending() -> Bool {
+                revision == callRevision && background == backgroundRevision &&
+                    active && !awaitingEndConfirmation && !localApprovalVerified
+            }
             #if DEBUG
             let started = ContinuousClock.now
-            defer { recordSigningTime("Approve flow", started.duration(to: .now)) }
+            defer {
+                if revision == callRevision && background == backgroundRevision {
+                    recordSigningTime("Approve flow", started.duration(to: .now))
+                }
+            }
             #endif
             let challenge: Challenge = try await request("challenge", body: ["callID": callID])
+            try await waitForForeground()
+            guard stillPending(), hasCurrentState else { throw CancellationError() }
             #if DEBUG
             let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
             trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
             #endif
             recordTrace(.device, "Requesting approval · \(DeviceIdentity.label)")
-            let signatures = try await identity.sign(challenge.payload, includeECDSA: enrollment.ecdsaEnrolled) {
+            let signatures = try await identity.sign(challenge.payload, includeECDSA: enrollment.ecdsaEnrolled, beforeSigning: {
+                guard stillPending() else { throw CancellationError() }
+                try await self.waitForForeground()
+                guard stillPending() else { throw CancellationError() }
+                // The peer may have ended the call while Face ID was waiting.
+                await self.refresh()
+                guard stillPending(), self.hasCurrentState, !Task.isCancelled else { throw CancellationError() }
+            }) {
                 #if DEBUG
-                self.recordSigningTime($0, $1)
+                if stillPending() { self.recordSigningTime($0, $1) }
                 #endif
             }
+            guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
             recordTrace(.device, "ML-DSA-65 signature · \(signatures.mlDsa.count) bytes")
             var body = [
                 "callID": callID, "challengeID": challenge.challengeID,
@@ -384,23 +428,63 @@ final class CallModel {
         }
     }
 
-    func poll() async {
-        while !Task.isCancelled {
-            if !busy { await refresh() }
+    var pollID: Int? { enrollment != nil && phase == .active ? activation : nil }
+
+    func sceneChanged(_ newPhase: ScenePhase) {
+        guard phase != newPhase else { return }
+        phase = newPhase
+        stateGeneration += 1
+        needsForegroundCheck = true
+        if phase == .active { activation += 1 }
+        if phase == .background {
+            backgroundRevision += 1
+            // A system prompt only makes the app inactive. A real background
+            // transition withdraws pending joins, while live calls can reconnect.
+            if audioIntentCallID != nil && currentAudio?.microphonePublished != true && !hadPeerAudio {
+                audioIntentCallID = nil
+                audio.stop()
+            }
+        }
+    }
+
+    private var hadPeerAudio: Bool {
+        guard let callID = state.callID else { return false }
+        return audio.establishedCallID == callID
+    }
+
+    private func waitForForeground() async throws {
+        if phase != .active || needsForegroundCheck {
+            let background = backgroundRevision
+            let ready = Observations {
+                self.phase == .background || self.backgroundRevision != background ||
+                    (self.phase == .active && !self.needsForegroundCheck)
+            }
+            for await active in ready where active { break }
+            guard phase == .active, background == backgroundRevision else { throw CancellationError() }
+        }
+        try Task.checkCancellation()
+    }
+
+    func poll(_ id: Int) async {
+        while !Task.isCancelled && pollID == id {
+            if needsForegroundCheck || !busy { await refresh() }
             do { try await Task.sleep(for: .seconds(1)) }
             catch { break }
         }
     }
 
     func refresh() async {
+        guard phase == .active, !Task.isCancelled else { return }
         stateGeneration += 1
         let generation = stateGeneration
         do {
             let updated: CallState = try await request("state")
             guard !Task.isCancelled, generation == stateGeneration else { return }
+            needsForegroundCheck = false
             updateState(updated)
         } catch {
             guard !Task.isCancelled, generation == stateGeneration else { return }
+            needsForegroundCheck = false
             let issue = userMessage(error)
             if connectionIssue != issue { recordTrace(.device, "Couldn’t refresh call status") }
             connectionIssue = issue
@@ -410,7 +494,9 @@ final class CallModel {
     private func perform(
         _ action: CallAction, step: CallActivityStep? = nil, _ operation: () async throws -> Void
     ) async {
-        guard !busy else { return }
+        guard !busy, !Task.isCancelled else { return }
+        let revision = callRevision
+        let background = backgroundRevision
         busy = true
         stateGeneration += 1
         message = nil
@@ -419,7 +505,8 @@ final class CallModel {
         recordTrace(.device, "\(action.title) tapped", step: step)
         do { try await operation() }
         catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !(error is CancellationError), revision == callRevision else { return }
+            if case .approve = action, background != backgroundRevision { return }
             #if DEBUG
             recordFailure(error, action: action.title, step: step == .approval ? .verification : nil)
             #endif
@@ -455,6 +542,8 @@ final class CallModel {
         recordCallChanges(updated, startedHere: startedHere)
         #endif
         let changedCall = updated.callID != state.callID
+        if changedCall || updated.ended != state.ended { callRevision += 1 }
+        stateGeneration += 1
         let previousAttempt = audioAttempt
         state = updated
         if changedCall || updated.ended || (previousAttempt != nil && !audioAuthorized) {
@@ -602,10 +691,19 @@ final class CallModel {
         }
         let encodedBody = try JSONEncoder().encode(body)
         request.httpBody = encodedBody
+        let revision = callRevision
+        let background = backgroundRevision
         #if DEBUG
         let started = ContinuousClock.now
         #endif
         let (data, response) = try await requestData(request)
+        try Task.checkCancellation()
+        if route != "register" && route != "state" {
+            guard revision == callRevision else { throw CancellationError() }
+            if route == "challenge" || route == "approve" {
+                guard background == backgroundRevision else { throw CancellationError() }
+            }
+        }
         #if DEBUG
         if route == "challenge" || route == "approve" {
             recordApprovalRequest(route, encodedBody.count, response: response as? HTTPURLResponse,

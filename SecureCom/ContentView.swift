@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State private var model = CallModel()
+    let model: CallModel
     #if DEBUG
     @State private var showsFullTrace = false
     #endif
@@ -36,12 +36,6 @@ struct ContentView: View {
                 FullCallTrace(trace: model.trace)
             }
             #endif
-            .task(id: model.audioAttempt) {
-                if let attempt = model.audioAttempt { await model.runAudio(attempt) }
-            }
-            .task(id: model.enrollment?.person) {
-                if model.enrollment != nil { await model.poll() }
-            }
         }
     }
 
@@ -200,6 +194,7 @@ struct ContentView: View {
                         actionLabel("Retry Audio")
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(!model.hasCurrentState)
                 } else if model.state.roomAccess {
                     Text(model.audioActionStatus)
                         .foregroundStyle(.secondary)

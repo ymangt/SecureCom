@@ -28,7 +28,7 @@ protocol CallIdentity {
     func mlDsaPublicKey() throws -> Data
     func ecdsaPublicKey() throws -> Data
     func sign(_ payload: String, includeECDSA: Bool,
-              record: (String, Duration) -> Void) async throws -> ApprovalSignatures
+              beforeSigning: @MainActor () async throws -> Void, record: (String, Duration) -> Void) async throws -> ApprovalSignatures
     #if DEBUG
     func signingFingerprint() -> String?
     #endif
@@ -137,11 +137,13 @@ struct DeviceIdentity: CallIdentity {
     #endif
 
     func sign(
-        _ payload: String, includeECDSA: Bool, record: (String, Duration) -> Void
+        _ payload: String, includeECDSA: Bool,
+        beforeSigning: @MainActor () async throws -> Void, record: (String, Duration) -> Void
     ) async throws -> ApprovalSignatures {
         guard let mlDsaData = try read(mlDsaAccount) else { throw IdentityError.keyUnavailable }
         let data = Data(payload.utf8)
         #if targetEnvironment(simulator)
+        try await beforeSigning()
         let mlDsa = try measured("ML-DSA-65 sign", record: record) {
             let key = try MLDSA65.PrivateKey(seedRepresentation: mlDsaData, publicKey: nil)
             return try key.signature(for: data)
@@ -154,6 +156,7 @@ struct DeviceIdentity: CallIdentity {
         let context = try faceIDContext()
         defer { context.invalidate() }
         try await approveWithFaceID(context, record: record)
+        try await beforeSigning()
         let mlDsa = try measured("ML-DSA-65 sign", record: record) {
             let key = try SecureEnclave.MLDSA65.PrivateKey(
                 dataRepresentation: mlDsaData, authenticationContext: context

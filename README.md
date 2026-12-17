@@ -39,6 +39,8 @@ flowchart TD
 
 Approving a call in this app session allows audio to start when both approvals are verified. If you quit and reopen SecureCom, existing approvals remain visible. Tap **Join Audio** to return to that call. Until then, SecureCom does not request a room token or start the microphone. Ordinary reconnects during the same session retain your choice.
 
+All windows share one call session. SecureCom pauses approval polling while inactive and refreshes when you return. A system permission prompt can interrupt the app without ending the call. After Face ID, SecureCom checks that the call is still active before signing. Moving the app to the background cancels an unfinished approval before submission and clears a pending microphone join. Already submitted requests can still complete on the server. An established call keeps its audio session if iOS permits, and a confirmed remote end stops it. Local hang-up and cleanup continue independently of the screen.
+
 **Stopping microphone…** remains visible while local audio shuts down. SecureCom checks the LiveKit audio engine and local publication before reporting the microphone off. If that check fails, **Retry microphone stop** repeats local cleanup. A new audio session waits for cleanup. Confirm the physical microphone indicator separately on a device.
 
 When the approval service is unavailable, SecureCom marks previous results as out of date and retries automatically. Before the first successful check, call status is unknown. You can still end a call during an outage. Revoking approval blocks new room credentials immediately. If the media service has not confirmed room closure, SecureCom reports that separately.

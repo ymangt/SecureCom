@@ -160,10 +160,11 @@ protocol CallAudioClient: AnyObject {
     var activity: AudioActivity? { get }
     var establishedCallID: String? { get }
     #if DEBUG
-    var trace: ((String, CallActivityStep?) -> Void)? { get set }
+    var trace: ((AudioAttempt, String, CallActivityStep?) -> Void)? { get set }
     #endif
 
-    func join(attempt: AudioAttempt, access: @escaping @MainActor () async throws -> AudioAccess) async
+    func join(attempt: AudioAttempt, beforePublish: @escaping @MainActor () async throws -> Void,
+              access: @escaping @MainActor () async throws -> AudioAccess) async
 }
 
 @Observable
@@ -182,15 +183,17 @@ final class CallAudio: CallAudioClient {
     }
 
     #if DEBUG
-    var trace: ((String, CallActivityStep?) -> Void)?
+    var trace: ((AudioAttempt, String, CallActivityStep?) -> Void)?
+    private var traceAttempt: AudioAttempt?
     private var didConnect = false
 
     private func record(_ detail: String, step: CallActivityStep? = nil) {
-        trace?(detail, step)
+        if let traceAttempt { trace?(traceAttempt, detail, step) }
     }
     #endif
 
-    func join(attempt: AudioAttempt, access: @escaping @MainActor () async throws -> AudioAccess) async {
+    func join(attempt: AudioAttempt, beforePublish: @escaping @MainActor () async throws -> Void,
+              access: @escaping @MainActor () async throws -> AudioAccess) async {
         guard !Task.isCancelled else { return }
         stop()
         let generation = owner
@@ -204,8 +207,11 @@ final class CallAudio: CallAudioClient {
 
         let current = makeRoom()
         room = current
+        #if DEBUG
+        traceAttempt = attempt
+        #endif
         activity = AudioActivity(attempt: attempt)
-        let task = Task { await run(current, attempt: attempt, access: access) }
+        let task = Task { await run(current, attempt: attempt, beforePublish: beforePublish, access: access) }
         worker = task
         await withTaskCancellationHandler {
             await task.value
@@ -243,6 +249,7 @@ final class CallAudio: CallAudioClient {
                 #if DEBUG
                 if didConnect { record("Audio disconnected") }
                 didConnect = false
+                traceAttempt = nil
                 #endif
             }
             stopState = stopped ? nil : .unconfirmed
@@ -251,6 +258,7 @@ final class CallAudio: CallAudioClient {
     }
 
     private func run(_ current: any AudioRoom, attempt: AudioAttempt,
+                     beforePublish: @MainActor () async throws -> Void,
                      access: @MainActor () async throws -> AudioAccess) async {
         let started = ContinuousClock.now
         do {
@@ -281,6 +289,8 @@ final class CallAudio: CallAudioClient {
             didConnect = true
             record("LiveKit connected")
             #endif
+            try await beforePublish()
+            try Task.checkCancellation()
             do {
                 try await current.publish()
                 try Task.checkCancellation()
