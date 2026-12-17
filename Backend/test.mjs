@@ -11,7 +11,7 @@ import { createMedia } from './media.mjs';
 
 async function fixture(t, overrides = {}, withoutECDSA) {
     const directory = mkdtempSync(join(tmpdir(), 'securecom-'));
-    const { server } = createService({ directory, ...overrides });
+    const { server, shutdown, handle } = createService({ directory, ...overrides });
     t.after(async () => {
         await new Promise(resolve => server.close(resolve));
         rmSync(directory, { recursive: true, force: true });
@@ -55,6 +55,7 @@ async function fixture(t, overrides = {}, withoutECDSA) {
         registrations[user] = session;
     }
     return {
+        shutdown, handle,
         invoke: (user, route, body = {}, inspect) => request(route, body, registrations[user], inspect),
         approval: (user, challenge) => {
             const payload = Buffer.from(challenge.payload);
@@ -80,7 +81,7 @@ test('signed approvals gate microphone access and reject wrong key, expiry, and 
         media: {
             open: async () => { opened++; },
             issue: tokens.issue,
-            end: async () => { ended++; },
+            end: async () => { ended++; return { room: 'confirmed', removals: [] }; },
         },
     }, 'Mark');
     let previous;
@@ -206,7 +207,7 @@ test('canceling during room creation closes the room and withholds the token', a
         media: {
             open: () => new Promise(resolve => { finishOpen = resolve; startOpen(); }),
             issue: () => assert.fail('Issued a token after hang-up'),
-            end: () => { closed = true; },
+            end: () => { closed = true; return { room: 'confirmed', removals: [] }; },
         },
     });
     const { callID } = await invoke('John', '/call');
@@ -278,6 +279,7 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
                 if (cleanupCalls.length === 1) throw new Error('Simulated temporary audio-service failure');
                 await nextCallStarted.promise;
                 closed.resolve(callID);
+                return { room: 'confirmed', removals: [] };
             },
         },
     });
@@ -303,4 +305,162 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
     assert.deepEqual(cleanupCalls, [callID, callID]);
     assert.equal((await invoke('Mark', '/state')).roomClosurePending, undefined);
     await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
+});
+
+async function openApprovedCall({ invoke, approval }) {
+    const { callID } = await invoke('John', '/call');
+    for (const person of ['John', 'Mark']) {
+        const challenge = await invoke(person, '/challenge', { callID });
+        await invoke(person, '/approve', { callID, ...approval(person, challenge) });
+    }
+    await invoke('John', '/token', { callID });
+    return { callID };
+}
+
+function controlledMedia(roomService) {
+    return {
+        ...createMedia({ url: 'wss://example.test', cloud: true,
+            roomService: { createRoom: async () => {}, ...roomService } }),
+        issue: async () => ({ token: 'test-only' }),
+    };
+}
+
+const absent = () => { throw Object.assign(new Error('absent'), { code: 'not_found' }); };
+
+test('partial removal does not block deletion and retries only the failed identity', { timeout: 3000 }, async t => {
+    const attempts = [], deletions = [], events = [];
+    const retry = Promise.withResolvers();
+    const complete = Promise.withResolvers();
+    t.after(() => retry.resolve());
+    const media = controlledMedia({
+        async removeParticipant(room, identity, { revokeTokenTs }) {
+            assert.equal(typeof revokeTokenTs, 'bigint');
+            attempts.push({ room, identity });
+            if (attempts.length === 2) throw new Error('private provider detail');
+            if (attempts.length === 3) await retry.promise;
+        },
+        async deleteRoom(room) {
+            deletions.push(room);
+            if (deletions.length > 1) absent();
+        },
+    });
+    const service = await fixture(t, {
+        media, cleanupRetryDelay: 10, reportCleanup(event) {
+            events.push(event);
+            if (event.status === 'complete') complete.resolve();
+        },
+    });
+    const body = await openApprovedCall(service);
+    const ended = await service.invoke('John', '/hangup', body);
+    assert.equal(ended.roomAccess, false);
+    assert.equal(ended.roomClosurePending, false);
+    assert.equal(ended.participantRemovalPending, true);
+    await assert.rejects(service.invoke('Mark', '/token', body), /no longer active/);
+    assert.equal(events[0].removed, 1);
+    assert.equal(events[0].removalPending, 1);
+    assert.equal(events[0].status, 'pending');
+    const next = await service.invoke('Mark', '/call');
+    retry.resolve();
+    await complete.promise;
+    const name = 'securecom-' + body.callID;
+    assert.deepEqual(deletions, [name, name]);
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(attempts[2], attempts[1]);
+    assert.notEqual(attempts[0].identity, attempts[1].identity);
+    assert.equal(events[1].room, 'absent');
+    assert.equal(events[1].cleanup, events[0].cleanup);
+    assert.deepEqual(await service.invoke('John', '/state'), next);
+    for (const value of [body.callID, ...attempts.map(entry => entry.identity), 'private provider detail']) {
+        assert.equal(JSON.stringify(events).includes(value), false);
+    }
+});
+
+test('absent participants and room are reported distinctly without another retry', async t => {
+    const events = [];
+    const service = await fixture(t, {
+        media: controlledMedia({ removeParticipant: absent, deleteRoom: absent }),
+        reportCleanup: event => events.push(event),
+    });
+    const body = await openApprovedCall(service);
+    const ended = await service.invoke('Mark', '/hangup', body);
+    assert.equal(ended.roomClosurePending, false);
+    assert.equal(ended.participantRemovalPending, undefined);
+    await service.invoke('John', '/hangup', body);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].room, 'absent');
+    assert.equal(events[0].absent, 2);
+    assert.equal(events[0].removed, 0);
+    assert.equal(events[0].status, 'complete');
+});
+
+test('failed deletion backs off to a cap and recovers without repeating removals', { timeout: 3000 }, async t => {
+    const events = [];
+    const done = Promise.withResolvers();
+    let removals = 0, deletions = 0;
+    const service = await fixture(t, {
+        media: controlledMedia({
+            removeParticipant() { removals++; },
+            deleteRoom() { if (++deletions <= 4) throw new Error('failure'); },
+        }),
+        cleanupRetryDelay: 10, cleanupMaxDelay: 25,
+        reportCleanup(event) {
+            events.push(event);
+            if (event.status === 'complete') done.resolve();
+        },
+    });
+    const body = await openApprovedCall(service);
+    await assert.rejects(service.invoke('Mark', '/hangup', body), { status: 502 });
+    assert.equal((await service.invoke('John', '/state')).roomClosurePending, true);
+    await done.promise;
+    assert.deepEqual(events.map(e => e.retryMs), [10, 20, 25, 25, undefined]);
+    assert.equal(removals, 2);
+    assert.equal(deletions, 5);
+    assert.equal((await service.invoke('John', '/state')).roomClosurePending, false);
+});
+
+test('slow cleanup returns pending status and shutdown drains old and active calls', { timeout: 3000 }, async t => {
+    const release = Promise.withResolvers();
+    const rooms = [];
+    const service = await fixture(t, {
+        media: controlledMedia({
+            removeParticipant() {},
+            async deleteRoom(room) {
+                rooms.push(room);
+                await release.promise;
+            },
+        }),
+        cleanupResponseWait: 10,
+    });
+    const first = await openApprovedCall(service);
+    const ended = await service.invoke('John', '/hangup', first);
+    assert.equal(ended.ended, true);
+    assert.equal(ended.roomClosurePending, true);
+    assert.equal(ended.roomAccess, false);
+    const second = await openApprovedCall(service);
+    const drain = service.shutdown(1000);
+    assert.equal(drain, service.shutdown(1000));
+    await assert.rejects(service.handle('/register', {}), { status: 503 });
+    release.resolve();
+    assert.equal(await drain, true);
+    assert.deepEqual(rooms, [first, second].map(({ callID }) => 'securecom-' + callID));
+});
+
+test('shutdown expedites pending retries and stops waiting at the deadline', { timeout: 3000 }, async t => {
+    const events = [];
+    let attempts = 0;
+    const service = await fixture(t, {
+        media: controlledMedia({
+            removeParticipant() {},
+            deleteRoom() {
+                if (++attempts === 1) throw new Error('failure');
+                return new Promise(() => {});
+            },
+        }),
+        cleanupRetryDelay: 30_000, reportCleanup: event => events.push(event),
+    });
+    const body = await openApprovedCall(service);
+    await assert.rejects(service.invoke('John', '/hangup', body), { status: 502 });
+    assert.equal(await service.shutdown(30), false);
+    assert.equal(attempts, 2);
+    assert.deepEqual(events.at(-1), { status: 'incomplete', pending: 1 });
 });

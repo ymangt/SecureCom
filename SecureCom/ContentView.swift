@@ -134,6 +134,10 @@ struct ContentView: View {
                 Label("Audio room closure unconfirmed", systemImage: "exclamationmark.triangle")
                     .accessibilityIdentifier("room-closure-warning")
             }
+            if model.state.participantRemovalPending == true {
+                Label("Audio participant removal unconfirmed", systemImage: "exclamationmark.triangle")
+                    .accessibilityIdentifier("participant-removal-warning")
+            }
             LabeledContent("Audio", value: model.audioStatus)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("call-audio-status")

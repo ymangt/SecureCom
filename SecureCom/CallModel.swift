@@ -75,6 +75,7 @@ nonisolated struct CallState: Decodable {
     var results: [String: ApprovalResult] = [:]
     var roomAccess = false
     var roomClosurePending: Bool?
+    var participantRemovalPending: Bool?
 }
 
 private nonisolated struct Challenge: Decodable {

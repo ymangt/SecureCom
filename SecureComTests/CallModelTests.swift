@@ -777,6 +777,25 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testParticipantRemovalCanRemainPendingAfterRoomCloses() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        fixture.backend.ended = true
+        fixture.backend.closurePending = false
+        fixture.backend.removalPending = true
+        await model.refresh()
+        XCTAssertTrue(model.state.participantRemovalPending == true)
+        XCTAssertFalse(model.closureUnconfirmed)
+        XCTAssertEqual(model.roomAccessStatus, "Locked")
+        XCTAssertNil(model.audioAttempt)
+        fixture.backend.removalPending = nil
+        await model.refresh()
+        XCTAssertNil(model.state.participantRemovalPending)
+        XCTAssertFalse(model.closureUnconfirmed)
+    }
+
+    @MainActor
     func testRevocationAloneDoesNotDismissRoomClosureWarning() async throws {
         let fixture = try CallFixture()
         defer { fixture.clear() }
@@ -1096,6 +1115,7 @@ private final class ApprovalServiceStub {
     var rejectApproval = false
     var failClosure = false
     var closurePending: Bool?
+    var removalPending: Bool?
     private(set) var startRequests = 0
     var ended = false
     var confirmHangUp = false
@@ -1184,6 +1204,7 @@ private final class ApprovalServiceStub {
             "results": ["John": localApproved ? verified : pending, "Mark": peerApproved ? verified : pending]
         ]
         snapshot["roomClosurePending"] = closurePending
+        snapshot["participantRemovalPending"] = removalPending
         return snapshot
     }
 }

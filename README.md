@@ -100,6 +100,16 @@ xcrun simctl launch "$SECOND_SIMULATOR_ID" com.ymangt.SecureCom
 
 </details>
 
+## Media cleanup
+
+Hang Up immediately blocks new room tokens at the approval service. The backend waits up to 1.5 seconds for cleanup before returning an ended call with pending status. Both clients keep checking for the result. A failed participant removal can remain pending even after room deletion succeeds.
+
+The phone profile attempts both participant removals and asks the provider to revoke prior tokens. It still requests room deletion if a removal fails. A provider response of `not_found` records an absent participant or room. Absence alone does not prove that a token was invalidated. Verify the deployment’s [token revocation behavior](https://docs.livekit.io/frontends/reference/tokens-grants/) before relying on the phone profile. The local simulator service deletes the room with automatic room creation disabled.
+
+Failed cleanup retries stay attached to the original call. The delay starts at one second and doubles up to 30 seconds. The launcher reports outcomes by a process-local sequence number, with counts and retry timing. It omits room names, participant identifiers, credentials and provider error details.
+
+On SIGINT or SIGTERM the launcher stops new requests and allows up to 12 seconds for cleanup, including earlier calls. An incomplete shutdown reports the pending count and exits with a failure status. A crash or forced exit loses in-memory retries. Check the provider for remaining rooms and participants after an interrupted shutdown.
+
 ## Verification
 
 ```sh

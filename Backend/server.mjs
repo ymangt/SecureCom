@@ -56,7 +56,8 @@ function writePrivate(path, value) {
 }
 
 export function createService({ directory, now = Date.now, ttl = 60_000, approvalWindow = 60_000,
-                                cleanupRetryDelay = 1_000, media, tls }) {
+                                cleanupRetryDelay = 1_000, cleanupMaxDelay = 30_000,
+                                cleanupResponseWait = 1_500, reportCleanup = () => {}, media, tls }) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, 'state.json');
     let state;
@@ -100,28 +101,101 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             results,
             roomAccess: !current.ended && approvedByBoth(current),
             // Revocation is immediate. The media service may still be closing this room.
+            participantRemovalPending: current.removalTargets?.length ? true : undefined,
             roomClosurePending: current.ended && current.mediaRequested ? !current.roomClosed : undefined,
         };
     }
 
+    // Each entry owns the original call and room, even after a new call begins.
+    const pending = new Set();
+    let cleanupNumber = 0;
+    let stopping = false;
+    let shutdownTask;
+    let drainFinished;
+    let timedOut = false;
+
+    function report(event) {
+        // A diagnostics failure must not prevent retry or shutdown.
+        try { reportCleanup(event); } catch { /* No provider details in logs. */ }
+    }
+
     function closeRoom(current) {
         if (current.closing) return current.closing;
-        clearTimeout(current.cleanupRetry);
-        current.cleanupRetry = undefined;
+        if (current.cleanupRetry) return Promise.resolve(false);
+        pending.add(current);
+        current.cleanupNumber ??= ++cleanupNumber;
+        current.attempt = (current.attempt ?? 0) + 1;
         current.closing = (async () => {
             await current.room?.catch(() => {});
-            await media.end(current.id, Object.values(current.identities));
-            current.roomClosed = true;
-        })().catch(error => {
-            current.closing = undefined;
-            // The retry retains this call even after a later call becomes active.
-            current.cleanupRetry = setTimeout(() => {
-                void closeRoom(current).catch(() => {});
-            }, cleanupRetryDelay);
-            current.cleanupRetry.unref();
-            throw error;
-        });
+            const targets = current.removalTargets ?? Object.values(current.identities);
+            let result;
+            try {
+                result = await media.end(current.id, targets);
+            } catch {
+                // Provider exception details can include credentials and room identifiers.
+                result = { room: 'failed', removals: [] };
+            }
+            const removals = result?.removals ?? [];
+            if (removals.length) {
+                current.removalTargets = targets.filter((_, i) => !['confirmed', 'absent'].includes(removals[i]));
+            }
+            const room = ['confirmed', 'absent'].includes(result?.room) ? result.room : 'failed';
+            current.roomClosed = room !== 'failed';
+            const complete = current.roomClosed && !current.removalTargets?.length;
+            const retryMs = Math.min(cleanupMaxDelay, cleanupRetryDelay * 2 ** Math.min(current.attempt - 1, 30));
+            if (timedOut) return false;
+            if (complete) {
+                pending.delete(current);
+                if (pending.size === 0) drainFinished?.();
+            } else {
+                current.closing = undefined;
+                current.cleanupRetry = setTimeout(() => {
+                    current.cleanupRetry = undefined;
+                    void closeRoom(current);
+                }, retryMs);
+                current.cleanupRetry.unref();
+            }
+            report({
+                cleanup: current.cleanupNumber, attempt: current.attempt, room,
+                removed: removals.filter(value => value === 'confirmed').length,
+                absent: removals.filter(value => value === 'absent').length,
+                removalPending: current.removalTargets?.length ?? 0,
+                status: complete ? 'complete' : 'pending', retryMs: complete ? undefined : retryMs,
+            });
+            return complete;
+        })();
         return current.closing;
+    }
+
+    // Stop admission synchronously. Give an active room and previously failed
+    // cleanups the same finite grace period, including any in-flight room open.
+    function shutdown(timeoutMs = 12_000) {
+        if (shutdownTask) return shutdownTask;
+        stopping = true;
+        server.close();
+        if (call) {
+            call.ended = true;
+            if (call.mediaRequested && !call.roomClosed) pending.add(call);
+        }
+        shutdownTask = new Promise(resolve => {
+            if (!pending.size) return resolve(true);
+            const deadline = setTimeout(() => {
+                timedOut = true;
+                for (const current of pending) clearTimeout(current.cleanupRetry);
+                report({ status: 'incomplete', pending: pending.size });
+                resolve(false);
+            }, timeoutMs);
+            drainFinished = () => {
+                clearTimeout(deadline);
+                resolve(true);
+            };
+            for (const current of pending) {
+                clearTimeout(current.cleanupRetry);
+                current.cleanupRetry = undefined;
+                void closeRoom(current);
+            }
+        });
+        return shutdownTask;
     }
 
     async function endCall(current, user, action) {
@@ -140,8 +214,20 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             current.ended = true;
         }
         if (media && current.mediaRequested) {
-            try { await closeRoom(current); }
-            catch { fail(502, 'Call ended. Audio server did not confirm room closure.'); }
+            // A slow provider cannot hold the client past its request budget.
+            // Polling reports the eventual outcome after a pending response.
+            let timer;
+            try {
+                const result = await Promise.race([
+                    closeRoom(current),
+                    new Promise(resolve => { timer = setTimeout(resolve, cleanupResponseWait); }),
+                ]);
+                if (result === false && !current.roomClosed) {
+                    fail(502, 'Call ended. Audio server did not confirm room closure.');
+                }
+            } finally {
+                clearTimeout(timer);
+            }
         }
         return view(current);
     }
@@ -174,6 +260,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     }
 
     async function handle(route, body, authorization, timings = []) {
+        if (stopping) fail(503, 'Service shutting down');
         if (route === '/register') return register(body);
         const token = typeof authorization === 'string' ? /^Bearer ([\w-]+)$/.exec(authorization)?.[1] : undefined;
         const user = token && participants.find(person => {
@@ -276,5 +363,6 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         res.end(JSON.stringify(result));
     }
 
-    return { server: tls ? https.createServer(tls, respond) : http.createServer(respond), handle };
+    const server = tls ? https.createServer(tls, respond) : http.createServer(respond);
+    return { server, handle, shutdown };
 }

@@ -12,10 +12,17 @@ const phones = process.argv[2] === 'phones';
 const directory = fileURLToPath(new URL(phones ? './private/phones/' : './private/', import.meta.url));
 let child;
 let server;
-function stop(code) {
-    child?.kill();
-    server?.close();
+let shutdown;
+let stopping = false;
+async function stop(code) {
+    if (stopping) return;
+    stopping = true;
     process.exitCode = code;
+    // Keep local LiveKit available until room cleanup completes or times out.
+    const drained = await shutdown?.();
+    server?.closeAllConnections();
+    child?.kill();
+    if (drained === false) process.exit(1);
 }
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => stop(0));
 
@@ -66,11 +73,15 @@ async function start() {
             } catch {}
             if (!ready) await delay(150);
         }
+        if (stopping) return;
         if (!ready || exited) throw new Error('Local LiveKit did not start. Check that livekit-server is installed and ports 7880 and 7882 are free.');
     }
 
     const media = createMedia({ ...settings, cloud: phones });
-    ({ server } = createService({ directory: join(directory, 'approval-v2'), media, tls }));
+    ({ server, shutdown } = createService({
+        directory: join(directory, 'approval-v2'), media, tls,
+        reportCleanup: event => console.info('Media cleanup', JSON.stringify(event)),
+    }));
     server.listen(phones ? 8788 : 8787, phones ? '0.0.0.0' : '127.0.0.1');
     try { await once(server, 'listening'); }
     catch { throw new Error(`Could not open the approval service port ${phones ? 8788 : 8787}.`); }

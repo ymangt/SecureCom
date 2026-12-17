@@ -1,8 +1,17 @@
 import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 
-export function createMedia({ url, apiKey, apiSecret, cloud = false }) {
+async function outcome(operation) {
+    try {
+        await operation();
+        return 'confirmed';
+    } catch (error) {
+        return error?.code === 'not_found' ? 'absent' : 'failed';
+    }
+}
+
+export function createMedia({ url, apiKey, apiSecret, cloud = false, roomService }) {
     const adminURL = url.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
-    const rooms = new RoomServiceClient(adminURL, apiKey, apiSecret, { requestTimeout: 5 });
+    const rooms = roomService ?? new RoomServiceClient(adminURL, apiKey, apiSecret, { requestTimeout: 5 });
     const roomName = callID => `securecom-${callID}`;
     return {
         async open(callID) {
@@ -18,13 +27,15 @@ export function createMedia({ url, apiKey, apiSecret, cloud = false }) {
         },
         async end(callID, identities) {
             const room = roomName(callID);
+            let removals = [];
             if (cloud) {
                 // A cutoff just after the current second also rejects tokens issued this second.
                 const cutoff = BigInt(Math.floor(Date.now() / 1000) + 1);
-                await Promise.allSettled(identities.map(identity => rooms.removeParticipant(room, identity, { revokeTokenTs: cutoff })));
+                removals = await Promise.all(identities.map(identity =>
+                    outcome(() => rooms.removeParticipant(room, identity, { revokeTokenTs: cutoff }))));
             }
-            try { await rooms.deleteRoom(room); }
-            catch (error) { if (error.code !== 'not_found') throw error; }
+            // A failed removal must never prevent deletion of the room.
+            return { removals, room: await outcome(() => rooms.deleteRoom(room)) };
         },
     };
 }
