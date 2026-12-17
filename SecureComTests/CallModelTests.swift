@@ -1,9 +1,96 @@
 import Foundation
+import LocalAuthentication
+import Security
 import enum SwiftUI.ScenePhase
 import XCTest
 @testable import SecureCom
 
 final class CallModelTests: XCTestCase {
+    @MainActor
+    func testLockedInstallationCannotRegisterAndRecoversOnUnlock() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        fixture.identity.readError = .storage
+        let model = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: fixture.identity,
+                              requestData: fixture.backend.response)
+        XCTAssertEqual(model.installationIssue, .storage)
+        XCTAssertNil(model.pollID)
+        model.code = "unused"
+        await model.register()
+        XCTAssertTrue(fixture.backend.registrations.isEmpty)
+        model.sceneChanged(.background)
+        fixture.identity.readError = nil
+        model.sceneChanged(.active)
+        XCTAssertNil(model.installationIssue)
+        XCTAssertEqual(model.enrollment?.person, .john)
+        XCTAssertEqual(model.code, "")
+        XCTAssertNotNil(model.pollID)
+    }
+
+    @MainActor
+    func testKeychainPreservesPendingBindingAndRejectsOrphanedAndDamagedItems() throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
+        XCTAssertNil(try identity.enrollment())
+        let key = try identity.mlDsaPublicKey()
+        let session = try identity.registrationSession()
+        let retry = DeviceIdentity(defaults: fixture.defaults, service: service)
+        XCTAssertNil(try retry.enrollment())
+        XCTAssertEqual(try retry.mlDsaPublicKey(), key)
+        XCTAssertEqual(try retry.registrationSession(), session)
+        let id = try XCTUnwrap(fixture.defaults.string(forKey: "installation.id"))
+        fixture.defaults.removeObject(forKey: "installation.id")
+        XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
+        XCTAssertNil(fixture.defaults.string(forKey: "installation.id"))
+        fixture.defaults.set(id, forKey: "installation.id")
+        var item: [String: Any] = query
+        item[kSecAttrAccount as String] = "\(id).approval-v2-session"
+        item[kSecValueData as String] = Data("invalid JSON".utf8)
+        XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
+        XCTAssertEqual(try retry.mlDsaPublicKey(), key)
+        XCTAssertEqual(try retry.registrationSession(), session)
+    }
+
+    @MainActor
+    func testMissingRequiredKeyBlocksSetupAndSigningFailureCannotSubmit() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
+        try identity.save(XCTUnwrap(fixture.identity.saved))
+        let blocked = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: identity,
+                                requestData: fixture.backend.response)
+        XCTAssertEqual(blocked.installationIssue, .keyUnavailable)
+        await blocked.register()
+        XCTAssertTrue(fixture.backend.registrations.isEmpty)
+        XCTAssertEqual(SecItemDelete(query as CFDictionary), errSecSuccess)
+        blocked.checkInstallation()
+        XCTAssertEqual(blocked.installationIssue, .invalidBinding)
+        fixture.backend.localApproved = false
+        fixture.identity.signError = .keyUnavailable
+        await fixture.model.refresh()
+        await fixture.model.approve()
+        XCTAssertEqual(fixture.backend.approvalRequests, 0)
+        XCTAssertEqual(fixture.model.message, IdentityError.keyUnavailable.errorDescription)
+        XCTAssertNotNil(fixture.model.enrollment)
+    }
+
+    @MainActor
+    func testFaceIDFailuresGiveDistinctRecoveryInstructions() {
+        XCTAssertEqual(IdentityError.authentication(.biometryLockout), .lockedOut)
+        XCTAssertEqual(IdentityError.authentication(.biometryNotEnrolled), .faceIDRequired)
+        XCTAssertEqual(IdentityError.authentication(.biometryNotAvailable), .biometryUnavailable)
+        XCTAssertEqual(IdentityError.authentication(.passcodeNotSet), .passcodeRequired)
+        XCTAssertEqual(IdentityError.authentication(.userFallback), .canceled)
+    }
+
     @MainActor
     func testBackgroundDuringConnectionRequiresJoinAndRejectsLatePublication() async throws {
         let room = AudioRoomStub()
@@ -922,7 +1009,12 @@ private final class IdentityStub: CallIdentity {
     var duringAuthentication: (() async -> Void)?
     private(set) var signatures = 0
     var saved: Enrollment?
-    func enrollment() -> Enrollment? { saved }
+    var readError: IdentityError?
+    var signError: IdentityError?
+    func enrollment() throws -> Enrollment? {
+        if let readError { throw readError }
+        return saved
+    }
     func save(_ enrollment: Enrollment) { saved = enrollment }
     func registrationSession() -> String { "test-session" }
     func mlDsaPublicKey() -> Data { Data([1]) }
@@ -932,6 +1024,7 @@ private final class IdentityStub: CallIdentity {
               beforeSigning: @MainActor () async throws -> Void, record: (String, Duration) -> Void) async throws -> ApprovalSignatures {
         await duringAuthentication?()
         try await beforeSigning()
+        if let signError { throw signError }
         signatures += 1
         return ApprovalSignatures(mlDsa: Data([3]), ecdsa: nil)
     }

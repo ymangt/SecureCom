@@ -135,6 +135,7 @@ final class CallModel {
     var person = Person.john
     var code = ""
     private(set) var enrollment: Enrollment?
+    private(set) var installationIssue: IdentityError?
     private(set) var state = CallState()
     private(set) var busy = false
     private(set) var message: String?
@@ -178,15 +179,31 @@ final class CallModel {
         if let data = defaults.data(forKey: Self.localEndKey) {
             localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
         }
-        do { self.enrollment = try enrollment ?? identity.enrollment() }
-        catch { message = "Secure installation storage is unavailable." }
+        self.enrollment = enrollment
+        checkInstallation()
         #if DEBUG
-        if enrollment == nil, self.enrollment != nil { trace.fingerprint = identity.signingFingerprint() }
         self.audio.trace = { [weak self] attempt, detail, step in
             guard let self, state.callID == attempt.callID, audioRetry == attempt.retry else { return }
             trace.record(.audio, detail, step: step)
         }
         #endif
+    }
+
+    func checkInstallation() {
+        guard enrollment == nil, !busy else { return }
+        do {
+            enrollment = try identity.enrollment()
+            installationIssue = nil
+            if enrollment != nil {
+                code = ""
+                message = nil
+                #if DEBUG
+                trace.fingerprint = identity.signingFingerprint()
+                #endif
+            }
+        } catch {
+            installationIssue = error as? IdentityError ?? .storage
+        }
     }
 
     var active: Bool { state.callID != nil && !state.ended }
@@ -317,7 +334,9 @@ final class CallModel {
     }
 
     func register() async {
-        guard enrollment == nil else { return }
+        guard enrollment == nil, !busy, installationIssue == nil else { return }
+        checkInstallation()
+        guard enrollment == nil, installationIssue == nil else { return }
         await perform(.register) {
             let submittedPerson = person
             let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -335,6 +354,7 @@ final class CallModel {
                 body["ecdsaPublicKey"] = ecdsa.base64EncodedString()
             }
             let response: Registration = try await request("register", server: url, body: body)
+            guard response.session == body["session"] else { throw IdentityError.invalidBinding }
             recordTrace(.backend, response.ecdsaEnrolled ? "Registered ML-DSA-65 and ECDSA public keys"
                         : "Registered ML-DSA-65 public key · ECDSA unavailable")
             let registered = Enrollment(
@@ -435,7 +455,10 @@ final class CallModel {
         phase = newPhase
         stateGeneration += 1
         needsForegroundCheck = true
-        if phase == .active { activation += 1 }
+        if phase == .active {
+            activation += 1
+            checkInstallation()
+        }
         if phase == .background {
             backgroundRevision += 1
             // A system prompt only makes the app inactive. A real background
@@ -507,6 +530,10 @@ final class CallModel {
         catch {
             guard !Task.isCancelled, !(error is CancellationError), revision == callRevision else { return }
             if case .approve = action, background != backgroundRevision { return }
+            if case .register = action, let issue = error as? IdentityError {
+                installationIssue = issue
+                return
+            }
             #if DEBUG
             recordFailure(error, action: action.title, step: step == .approval ? .verification : nil)
             #endif
@@ -718,7 +745,7 @@ final class CallModel {
         return try JSONDecoder().decode(Value.self, from: data)
     }
 
-    private static func allowedServer(_ url: URL) -> Bool {
+    static func allowedServer(_ url: URL) -> Bool {
         guard let host = url.host, url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil else { return false }
         #if targetEnvironment(simulator)

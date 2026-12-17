@@ -11,6 +11,12 @@ struct ContentView: View {
             Form {
                 if let enrollment = model.enrollment {
                     callSections(enrollment)
+                } else if let issue = model.installationIssue {
+                    Section("Installation unavailable") {
+                        Label(issue.localizedDescription, systemImage: "exclamationmark.triangle")
+                            .accessibilityIdentifier("installation-issue")
+                        Button("Retry", action: model.checkInstallation)
+                    }
                 } else {
                     setupSection
                 }
@@ -26,6 +32,9 @@ struct ContentView: View {
             .listSectionSpacing(12)
             .navigationTitle("SecureCom")
             .navigationBarTitleDisplayMode(.inline)
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                model.checkInstallation()
+            }
             #if DEBUG
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if model.enrollment != nil {

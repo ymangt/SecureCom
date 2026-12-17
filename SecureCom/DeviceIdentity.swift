@@ -3,14 +3,29 @@ import Foundation
 import LocalAuthentication
 import Security
 
-enum IdentityError: LocalizedError {
+enum IdentityError: LocalizedError, Equatable {
     case faceIDRequired, canceled, keyUnavailable, storage
+    case invalidBinding, lockedOut, biometryUnavailable, passcodeRequired
     var errorDescription: String? {
         switch self {
         case .faceIDRequired: "Set up Face ID in Settings to approve calls."
         case .canceled: "Face ID approval canceled."
-        case .keyUnavailable: "This installation’s signing key is unavailable."
-        case .storage: "Secure installation storage is unavailable."
+        case .keyUnavailable: "The required signing key is missing or invalid. Ask the test operator to restore this enrollment."
+        case .storage: "Secure storage is unavailable. Unlock this device and retry."
+        case .invalidBinding: "The saved installation cannot be verified. Ask the test operator to restore this enrollment."
+        case .lockedOut: "Face ID is locked. Unlock the device with its passcode, then retry Face ID."
+        case .biometryUnavailable: "Face ID is unavailable. Check device access and try again."
+        case .passcodeRequired: "Set a device passcode and enable Face ID before continuing."
+        }
+    }
+
+    static func authentication(_ code: LAError.Code) -> Self {
+        switch code {
+        case .biometryLockout: .lockedOut
+        case .biometryNotEnrolled: .faceIDRequired
+        case .passcodeNotSet: .passcodeRequired
+        case .userCancel, .appCancel, .systemCancel, .userFallback: .canceled
+        default: .biometryUnavailable
         }
     }
 }
@@ -41,33 +56,83 @@ struct DeviceIdentity: CallIdentity {
     static let label = "Secure Enclave · Face ID"
     #endif
 
-    private let installationID: String
+    private let defaults: UserDefaults
+    private let service: String
+    private let savedEnrollmentKey = "installation.hasEnrollment"
     private let mlDsaAccount = "mldsa65-signing"
     private let ecdsaAccount = "signing"
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, service: String = "com.ymangt.SecureCom.installation") {
+        self.defaults = defaults
+        self.service = service
+    }
+
+    private func installationID() throws -> String {
         if let existing = defaults.string(forKey: "installation.id") {
-            installationID = existing
-        } else {
-            installationID = UUID().uuidString
-            defaults.set(installationID, forKey: "installation.id")
+            guard UUID(uuidString: existing) != nil else { throw IdentityError.invalidBinding }
+            return existing
         }
+        // Never silently adopt or orphan items left by an earlier installation.
+        guard defaults.object(forKey: "installation.id") == nil,
+              !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
+        let query = [kSecClass as String: kSecClassGenericPassword as String,
+                     kSecAttrService as String: service]
+        switch SecItemCopyMatching(query as CFDictionary, nil) {
+        case errSecItemNotFound: break
+        case errSecSuccess: throw IdentityError.invalidBinding
+        default: throw IdentityError.storage
+        }
+        let id = UUID().uuidString
+        defaults.set(id, forKey: "installation.id")
+        return id
     }
 
     func enrollment() throws -> Enrollment? {
-        guard let data = try read("approval-v2-session") else { return nil }
-        return try JSONDecoder().decode(Enrollment.self, from: data)
+        guard let data = try read("approval-v2-session") else {
+            guard !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
+            // A pending registration can retry with the original key and session.
+            if let pending = try read("approval-v2-registration") {
+                _ = try validatedSession(pending)
+                try checkRequiredKey()
+            }
+            return nil
+        }
+        guard let stored = try? JSONDecoder().decode(Enrollment.self, from: data),
+              !stored.session.isEmpty, CallModel.allowedServer(stored.server) else {
+            throw IdentityError.invalidBinding
+        }
+        if let pending = try read("approval-v2-registration"), try validatedSession(pending) != stored.session {
+            throw IdentityError.invalidBinding
+        }
+        try checkRequiredKey()
+        defaults.set(true, forKey: savedEnrollmentKey)
+        return stored
+    }
+
+    private func checkRequiredKey() throws {
+        guard let key = try read(mlDsaAccount), !key.isEmpty else { throw IdentityError.keyUnavailable }
+        #if targetEnvironment(simulator)
+        guard (try? MLDSA65.PrivateKey(seedRepresentation: key, publicKey: nil)) != nil else {
+            throw IdentityError.keyUnavailable
+        }
+        #endif
     }
 
     func save(_ enrollment: Enrollment) throws {
         try write(JSONEncoder().encode(enrollment), as: "approval-v2-session")
+        defaults.set(true, forKey: savedEnrollmentKey)
+    }
+
+    private func validatedSession(_ data: Data) throws -> String {
+        let session = String(decoding: data, as: UTF8.self)
+        guard session.utf8.count == 64, session.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
+            throw IdentityError.invalidBinding
+        }
+        return session
     }
 
     func registrationSession() throws -> String {
-        if let existing = try read("approval-v2-registration") {
-            return String(decoding: existing, as: UTF8.self)
-        }
+        if let existing = try read("approval-v2-registration") { return try validatedSession(existing) }
         var bytes = [UInt8](repeating: 0, count: 32)
         let result = bytes.withUnsafeMutableBytes { buffer in
             SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
@@ -158,10 +223,16 @@ struct DeviceIdentity: CallIdentity {
         try await approveWithFaceID(context, record: record)
         try await beforeSigning()
         let mlDsa = try measured("ML-DSA-65 sign", record: record) {
-            let key = try SecureEnclave.MLDSA65.PrivateKey(
-                dataRepresentation: mlDsaData, authenticationContext: context
-            )
-            return try key.signature(for: data)
+            do {
+                let key = try SecureEnclave.MLDSA65.PrivateKey(
+                    dataRepresentation: mlDsaData, authenticationContext: context
+                )
+                return try key.signature(for: data)
+            } catch let error as LAError {
+                throw IdentityError.authentication(error.code)
+            } catch {
+                throw IdentityError.keyUnavailable
+            }
         }
         let ecdsa = includeECDSA ? try? measured("ECDSA sign", record: record) {
             guard let keyData = try read(ecdsaAccount) else { throw IdentityError.keyUnavailable }
@@ -199,43 +270,41 @@ struct DeviceIdentity: CallIdentity {
             )
             guard confirmed else { throw IdentityError.canceled }
         } catch let error as LAError {
-            switch error.code {
-            case .userCancel, .appCancel, .systemCancel, .userFallback:
-                throw IdentityError.canceled
-            default:
-                throw IdentityError.faceIDRequired
-            }
+            throw IdentityError.authentication(error.code)
         }
     }
 
     private func faceIDContext() throws -> LAContext {
         let context = LAContext()
         context.localizedFallbackTitle = ""
-        guard SecureEnclave.isAvailable,
-              context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
-              context.biometryType == .faceID else { throw IdentityError.faceIDRequired }
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            throw IdentityError.authentication(LAError.Code(rawValue: error?.code ?? 0) ?? .biometryNotAvailable)
+        }
+        guard SecureEnclave.isAvailable, context.biometryType == .faceID else { throw IdentityError.faceIDRequired }
         return context
     }
     #endif
 
-    private func query(_ name: String) -> [String: Any] {
+    private func query(_ name: String) throws -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "com.ymangt.SecureCom.installation",
-         kSecAttrAccount as String: "\(installationID).\(name)"]
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: "\(try installationID()).\(name)"]
     }
 
     private func read(_ name: String) throws -> Data? {
-        var attributes = query(name)
+        var attributes = try query(name)
         attributes[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(attributes as CFDictionary, &value)
         if status == errSecItemNotFound { return nil }
+        if status == errSecDecode { throw IdentityError.invalidBinding }
         guard status == errSecSuccess, let data = value as? Data else { throw IdentityError.storage }
         return data
     }
 
     private func write(_ data: Data, as name: String) throws {
-        var attributes = query(name)
+        var attributes = try query(name)
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         attributes[kSecValueData as String] = data
         guard SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess else {
