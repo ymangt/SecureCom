@@ -5,7 +5,7 @@ import Security
 
 enum IdentityError: LocalizedError, Equatable {
     case faceIDRequired, canceled, keyUnavailable, storage
-    case invalidBinding, lockedOut, biometryUnavailable, passcodeRequired
+    case invalidBinding, lockedOut, biometryUnavailable, passcodeRequired, unsupportedDevice
     var errorDescription: String? {
         switch self {
         case .faceIDRequired: "Set up Face ID in Settings to approve calls."
@@ -16,6 +16,7 @@ enum IdentityError: LocalizedError, Equatable {
         case .lockedOut: "Face ID is locked. Unlock the device with its passcode, then retry Face ID."
         case .biometryUnavailable: "Face ID is unavailable. Check device access and try again."
         case .passcodeRequired: "Set a device passcode and enable Face ID before continuing."
+        case .unsupportedDevice: "Use a device with Secure Enclave and Face ID. SecureCom requires ML-DSA-65 signing."
         }
     }
 
@@ -37,6 +38,7 @@ struct ApprovalSignatures {
 
 @MainActor
 protocol CallIdentity {
+    func checkEligibility() throws
     func enrollment() throws -> Enrollment?
     func save(_ enrollment: Enrollment) throws
     func registrationSession() throws -> String
@@ -52,9 +54,25 @@ protocol CallIdentity {
 struct DeviceIdentity: CallIdentity {
     #if targetEnvironment(simulator)
     static let label = "Simulator software keys"
+    static let requirements = "Simulator testing uses software keys for ML-DSA-65. Face ID is skipped."
     #else
     static let label = "Secure Enclave · Face ID"
+    static let requirements = "Calls require iOS or iPadOS 27 or later, Secure Enclave, a passcode and enrolled Face ID for ML-DSA-65 signing."
     #endif
+
+    func checkEligibility() throws {
+        #if !targetEnvironment(simulator)
+        let context = try faceIDContext()
+        context.invalidate()
+        #endif
+    }
+
+    static func requireFaceID(enclave: Bool, type: LABiometryType, available: Bool,
+                              error: LAError.Code?) throws {
+        guard enclave, type == .faceID || type == .none else { throw IdentityError.unsupportedDevice }
+        guard available else { throw IdentityError.authentication(error ?? .biometryNotAvailable) }
+        guard type == .faceID else { throw IdentityError.unsupportedDevice }
+    }
 
     private let defaults: UserDefaults
     private let service: String
@@ -278,10 +296,9 @@ struct DeviceIdentity: CallIdentity {
         let context = LAContext()
         context.localizedFallbackTitle = ""
         var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
-            throw IdentityError.authentication(LAError.Code(rawValue: error?.code ?? 0) ?? .biometryNotAvailable)
-        }
-        guard SecureEnclave.isAvailable, context.biometryType == .faceID else { throw IdentityError.faceIDRequired }
+        let available = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        try Self.requireFaceID(enclave: SecureEnclave.isAvailable, type: context.biometryType,
+                               available: available, error: error.flatMap { LAError.Code(rawValue: $0.code) })
         return context
     }
     #endif

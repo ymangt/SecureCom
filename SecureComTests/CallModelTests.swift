@@ -7,6 +7,52 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testEligibilityRequiresEnclaveAndFaceIDAndDistinguishesTemporaryFailures() {
+        XCTAssertNoThrow(try DeviceIdentity.requireFaceID(enclave: true, type: .faceID, available: true, error: nil))
+        XCTAssertThrowsError(try DeviceIdentity.requireFaceID(enclave: false, type: .faceID, available: true, error: nil)) {
+            XCTAssertEqual($0 as? IdentityError, .unsupportedDevice)
+        }
+        XCTAssertThrowsError(try DeviceIdentity.requireFaceID(enclave: true, type: .touchID, available: true, error: nil)) {
+            XCTAssertEqual($0 as? IdentityError, .unsupportedDevice)
+        }
+        XCTAssertThrowsError(try DeviceIdentity.requireFaceID(enclave: true, type: .faceID, available: false,
+                                                            error: .biometryLockout)) {
+            XCTAssertEqual($0 as? IdentityError, .lockedOut)
+        }
+        XCTAssertThrowsError(try DeviceIdentity.requireFaceID(enclave: true, type: .none, available: false,
+                                                            error: .biometryNotAvailable)) {
+            XCTAssertEqual($0 as? IdentityError, .biometryUnavailable)
+        }
+    }
+
+    @MainActor
+    func testEligibilityRecheckedBeforeConsumingCodeAndDoesNotHideExistingEnrollment() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        fixture.identity.eligibilityError = .unsupportedDevice
+        let model = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: fixture.identity,
+                              requestData: fixture.backend.response)
+        XCTAssertEqual(model.installationIssue, .unsupportedDevice)
+        fixture.identity.eligibilityError = nil
+        model.checkInstallation()
+        model.code = "first"
+        fixture.identity.eligibilityError = .lockedOut
+        await model.register()
+        XCTAssertEqual(model.installationIssue, .lockedOut)
+        XCTAssertTrue(fixture.backend.registrations.isEmpty)
+        XCTAssertEqual(fixture.identity.keyRequests, 0)
+        fixture.identity.eligibilityError = nil
+        model.checkInstallation()
+        await model.register()
+        XCTAssertEqual(fixture.backend.registrations.count, 1)
+        fixture.identity.eligibilityError = .biometryUnavailable
+        let restored = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: fixture.identity,
+                                 requestData: fixture.backend.response)
+        XCTAssertNotNil(restored.enrollment)
+        XCTAssertNil(restored.installationIssue)
+    }
+
+    @MainActor
     func testLockedInstallationCannotRegisterAndRecoversOnUnlock() async throws {
         let fixture = try CallFixture()
         defer { fixture.clear() }
@@ -1011,13 +1057,21 @@ private final class IdentityStub: CallIdentity {
     var saved: Enrollment?
     var readError: IdentityError?
     var signError: IdentityError?
+    var eligibilityError: IdentityError?
+    private(set) var keyRequests = 0
+    func checkEligibility() throws {
+        if let eligibilityError { throw eligibilityError }
+    }
     func enrollment() throws -> Enrollment? {
         if let readError { throw readError }
         return saved
     }
     func save(_ enrollment: Enrollment) { saved = enrollment }
     func registrationSession() -> String { "test-session" }
-    func mlDsaPublicKey() -> Data { Data([1]) }
+    func mlDsaPublicKey() -> Data {
+        keyRequests += 1
+        return Data([1])
+    }
     func ecdsaPublicKey() -> Data { Data([2]) }
     func signingFingerprint() -> String? { nil }
     func sign(_ payload: String, includeECDSA: Bool,

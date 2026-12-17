@@ -8,7 +8,9 @@ SecureCom starts with **authentication before room access**. Voice cloning can m
 
 The physical-iPhone implementation asks for Face ID for each new approval, even if the phone is already unlocked. The proof shows that the enrolled key signed the challenge for that call. The backend relies on the one-time setup code to associate that key with a person.
 
-**Test status.** Verified in Simulator. Face ID approval and two-way audio on physical iPhones are pending verification.
+**Device requirements.** The minimum is iOS or iPadOS 27. Physical devices need Secure Enclave, a passcode and enrolled Face ID. SecureCom checks eligibility before showing setup and again before registration. ML-DSA-65 is required. Optional P-256 signing cannot replace it.
+
+**Test status.** Verified on iPhone 18 Pro and Pro Max simulators running iOS 27.2 with software signing keys. The physical-device Release target was built without signing. Hardware Face ID, Secure Enclave signing, iPad behavior and two-way audio on physical iPhones remain unverified.
 
 This version supports two test identities, John and Mark. WebRTC protects audio in transit between each device and LiveKit. Larger groups and end-to-end media encryption are future milestones.
 

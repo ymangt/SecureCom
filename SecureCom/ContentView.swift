@@ -15,7 +15,9 @@ struct ContentView: View {
                     Section("Installation unavailable") {
                         Label(issue.localizedDescription, systemImage: "exclamationmark.triangle")
                             .accessibilityIdentifier("installation-issue")
-                        Button("Retry", action: model.checkInstallation)
+                        if issue != .unsupportedDevice {
+                            Button("Retry", action: model.checkInstallation)
+                        }
                     }
                 } else {
                     setupSection
@@ -51,6 +53,10 @@ struct ContentView: View {
     private var setupSection: some View {
         @Bindable var model = model
         return Section("Set up this installation") {
+            Label(DeviceIdentity.requirements, systemImage: "key.horizontal")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("signing-requirements")
             Picker("Test user", selection: $model.person) {
                 ForEach(Person.allCases) { person in
                     Text(person.rawValue).tag(person)
@@ -69,8 +75,6 @@ struct ContentView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("setup-code")
-            Label(DeviceIdentity.label, systemImage: "key.horizontal")
-                .foregroundStyle(.secondary)
             Button("Register installation") { Task { await model.register() } }
                 .disabled(model.code.isEmpty || model.busy)
             #if DEBUG

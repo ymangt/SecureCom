@@ -193,6 +193,7 @@ final class CallModel {
         guard enrollment == nil, !busy else { return }
         do {
             enrollment = try identity.enrollment()
+            if enrollment == nil { try identity.checkEligibility() }
             installationIssue = nil
             if enrollment != nil {
                 code = ""
