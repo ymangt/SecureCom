@@ -55,7 +55,7 @@ When the approval service is unavailable, SecureCom marks previous results as ou
 | --- | --- |
 | Call approval | ML-DSA-65 is required. P-256 ECDSA with SHA-256 is checked separately when available. Each signature binds the same approval policy, participant, call, expiration, and random challenge. [Server verification](Backend/server.mjs) |
 | Device keys | Simulator uses software keys stored in Keychain. The physical-device implementation uses Face ID to authorize Secure Enclave signing. [Device identity](SecureCom/DeviceIdentity.swift) |
-| Hashing | The backend persists SHA-256 hashes of one-time setup codes and enrollment session tokens. Debug Trace displays the first eight bytes of the raw ML-DSA-65 public key’s SHA-256 hash. |
+| Hashing | The backend state stores SHA-256 hashes of unused setup codes and enrollment session tokens. A separate private file retains the original setup codes. Debug Trace displays the first eight bytes of the raw ML-DSA-65 public key’s SHA-256 hash. |
 | Room access | The backend issues a 60-second LiveKit JWT authenticated with HMAC-SHA-256 (`HS256`). It permits joining the specified room and publishing microphone audio. [Token grants](Backend/media.mjs) |
 | Transport | The simulator approval API and LiveKit signaling use loopback HTTP and WebSocket. WebRTC uses DTLS-SRTP for media transport between each client and LiveKit. [WebRTC security architecture](https://www.rfc-editor.org/rfc/rfc8827.html) |
 
@@ -78,7 +78,7 @@ npm --prefix Backend start
 
 1. Open `SecureCom.xcodeproj` in Xcode. Run the **SecureCom** Debug scheme on the first iPhone simulator. Open **Xcode → Open Developer Tool → Device Hub**, then open a second window using **File → New Window** in Device Hub. Select the second simulator in that window.
 2. Install and launch SecureCom on the second simulator. If Xcode asks to replace the first instance, cancel and use the steps below. Keep both SecureCom windows open.
-3. Register John on one simulator and Mark on the other. Leave the approval server at `http://127.0.0.1:8787` and enter the corresponding code from `Backend/private/approval-v2/setup-codes.json`. The service generates this private file on first start and consumes each code on enrollment. Installations enrolled under v0.1 need to register once using these new codes. The earlier enrollment files are kept separately.
+3. Register John on one simulator and Mark on the other. Leave the approval server at `http://127.0.0.1:8787` and enter the corresponding code from `Backend/private/approval-v2/setup-codes.json`. The service creates this file on first start. Redemption prevents fresh enrollment with the same code. The original file remains on disk. Installations enrolled under v0.1 need to register once using these new codes. The earlier enrollment files are kept separately.
 4. Start a call, approve on both simulators, and allow microphone access. **Recent Activity** on each screen shows signing, verification, and audio events. Open **Full Trace** for more detail and use **Clear Trace** to reset that simulator’s trace between runs.
 
 For manual testing, open **SecureCom** on each Home Screen. If you see **SecureComSmokeTests-Runner**, Xcode installed a helper for the [automated smoke test](#two-simulator-smoke-test). Start that test from Terminal.
@@ -127,7 +127,33 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -destination "id=$JOHN
   -parallel-testing-enabled NO -only-testing:SecureComTests test
 ```
 
-**Full Trace** in Debug records Face ID wait on hardware, elapsed signing calls, backend verification, approval HTTP body sizes and round trips, and audio startup to the first observed incoming packets. Signature sizes are raw bytes. HTTP body sizes include JSON and Base64 and exclude headers and TLS framing. Signing times are measured by the app and include key access. The trace records counts and timings and excludes signature bytes, private keys, setup codes, and tokens.
+### Provisioning and diagnostic data
+
+The test operator controls `approval-v2/setup-codes.json` under `Backend/private/` for simulators and `Backend/private/phones/` for phones. The service writes this file with owner-only permissions. Keep it out of source control, logs and screenshots. Share each code only with its intended tester. Keep the file private until both enrollments and any registration retries are confirmed, then retire it under the test environment’s retention policy. Enrollment replaces that user’s code hash with the public keys and session hash in `state.json`. Preserve that state for existing installations.
+
+**Recent Activity** shows milestones for the current call. A retry clears earlier audio milestones and revocation clears the previous call steps. **Full Trace** keeps the newest 40 events in memory across calls. **Clear Trace** clears both lists and leaves the installation fingerprint intact. These controls are available only in Debug builds. The trace excludes credentials, setup codes, private keys, signature contents and raw service errors. Treat the fingerprint as a linkable identifier when sharing test evidence.
+
+| Debug measurement | Interval or unit |
+|---|---|
+| Face ID wait | Device authentication request through completion, including the user’s response. |
+| Key construction + sign | Each algorithm’s key construction from previously read data and signing attempt, including DER output for ECDSA. Keychain reads and the separate Face ID prompt are outside the interval. |
+| Decode + verify | Backend Base64 signature decoding, canonical encoding check and verification attempt. Public key construction is outside the interval. |
+| Approval attempt | From requesting the challenge through completion or failure of the approval attempt, including waits for authentication, foreground checks and network requests. |
+| HTTP round trip | Elapsed request time through receipt of the response. Byte counts cover JSON bodies including Base64. Headers and TLS framing are excluded. Signature sizes are measured before Base64 encoding. |
+| Audio startup | From checking microphone permission to the first observed incoming packets, including permission wait and sampling delay. |
+
+Use the verification result to distinguish successful and failed attempts. Compare like operations on the same hardware and build. These are elapsed times and include scheduling delays.
+
+### Accessibility checks
+
+Run the following on an enrolled, idle simulator with its local approval service running. The first check audits contrast, clipped text and hit regions at the simulator’s current text size. The second opens the trace at maximum Dynamic Type in portrait and landscape and checks the call and trace buttons. Separately verify VoiceOver reading order, reduced transparency and the controls during a call on hardware.
+
+```sh
+xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id=$JOHN_SIMULATOR_ID" \
+  -parallel-testing-enabled NO \
+  -only-testing:SecureComSmokeTests/TwoSimulatorCallTests/testCallScreenAccessibility \
+  -only-testing:SecureComSmokeTests/TwoSimulatorCallTests/testLargeTextCallControlsAndTrace test
+```
 
 ### Two-simulator smoke test
 

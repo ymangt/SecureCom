@@ -794,6 +794,86 @@ final class CallModelTests: XCTestCase {
         XCTAssertNil(model.audioAttempt)
     }
 
+    #if targetEnvironment(simulator)
+    @MainActor
+    func testSigningIntervalsOnlyCoverAvailableKeys() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
+        _ = try identity.mlDsaPublicKey()
+        var labels: [String] = []
+        let required = try await identity.sign("fixture", includeECDSA: true, beforeSigning: {}) { label, _ in
+            labels.append(label)
+        }
+        XCTAssertFalse(required.mlDsa.isEmpty)
+        XCTAssertNil(required.ecdsa)
+        XCTAssertEqual(labels, ["ML-DSA-65 key construction + sign"])
+        _ = try identity.ecdsaPublicKey()
+        labels.removeAll()
+        let both = try await identity.sign("fixture", includeECDSA: true, beforeSigning: {}) { label, _ in
+            labels.append(label)
+        }
+        XCTAssertNotNil(both.ecdsa)
+        XCTAssertEqual(labels, ["ML-DSA-65 key construction + sign", "ECDSA key construction + sign"])
+    }
+    #endif
+
+    @MainActor
+    func testUnexpectedServiceDetailCannotReachScreenOrTrace() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        backend.localApproved = false
+        backend.rejectApproval = true
+        await model.refresh()
+        await model.approve()
+        XCTAssertEqual(model.message, "The server couldn’t verify your required ML-DSA-65 signature.")
+        backend.rejectionDetail = "ML-DSA-65 signature rejected\nprivate-fixture-value"
+        await model.approve()
+        XCTAssertEqual(model.message, "The approval service did not accept the request.")
+        XCTAssertFalse((model.trace.entries + model.trace.recentEntries).contains {
+            $0.detail.contains("private-fixture-value")
+        })
+    }
+
+    @MainActor
+    func testTraceHistoryBoundRetryRevocationAndNewCall() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let trace = model.trace
+        for number in 0..<45 { trace.record(.device, "Event \(number)") }
+        XCTAssertEqual(trace.entries.count, 40)
+        XCTAssertEqual(trace.entries.last?.detail, "Event 5")
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.trace?(attempt, "First microphone", .microphone)
+        fixture.audio.trace?(attempt, "First packets", .incomingAudio)
+        XCTAssertTrue(trace.recentEntries.contains { $0.step == .microphone })
+        model.retryAudio()
+        XCTAssertFalse(trace.recentEntries.contains { $0.step == .microphone || $0.step == .incomingAudio })
+        XCTAssertTrue(trace.entries.contains { $0.detail == "First microphone" })
+        let retry = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.trace?(retry, "Second microphone", .microphone)
+        fixture.backend.ended = true
+        await model.refresh()
+        fixture.audio.trace?(retry, "Delayed disconnect", .incomingAudio)
+        XCTAssertEqual(trace.recentEntries.map(\.step), [.room])
+        XCTAssertTrue(trace.entries.contains { $0.detail == "Second microphone" })
+        fixture.backend.ended = false
+        fixture.backend.callID = "next-call"
+        await model.refresh()
+        XCTAssertFalse(trace.recentEntries.contains { $0.detail.contains("revoked") })
+        trace.clear()
+        XCTAssertTrue(trace.entries.isEmpty)
+        XCTAssertTrue(trace.recentEntries.isEmpty)
+    }
+
     @MainActor
     func testUnresolvedApprovalFailureSurvivesPollAndOutageButNotAnotherCall() async throws {
         let fixture = try CallFixture()
@@ -1157,6 +1237,7 @@ private final class ApprovalServiceStub {
     var localApproved = true
     var peerApproved = true
     var rejectApproval = false
+    var rejectionDetail = "ML-DSA-65 signature rejected"
     var failClosure = false
     var closurePending: Bool?
     var removalPending: Bool?
@@ -1193,7 +1274,7 @@ private final class ApprovalServiceStub {
             await beforeApprovalResponse?()
             if rejectApproval {
                 status = 403
-                body = ["error": "ML-DSA-65 signature rejected"]
+                body = ["error": rejectionDetail]
             } else {
                 localApproved = true
                 throw URLError(.timedOut)

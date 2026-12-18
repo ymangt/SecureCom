@@ -227,20 +227,16 @@ struct DeviceIdentity: CallIdentity {
         let data = Data(payload.utf8)
         #if targetEnvironment(simulator)
         try await beforeSigning()
-        let mlDsa = try measured("ML-DSA-65 sign", record: record) {
+        let mlDsa = try measured("ML-DSA-65 key construction + sign", record: record) {
             let key = try MLDSA65.PrivateKey(seedRepresentation: mlDsaData, publicKey: nil)
             return try key.signature(for: data)
         }
-        let ecdsa = includeECDSA ? try? measured("ECDSA sign", record: record) {
-            guard let keyData = try read(ecdsaAccount) else { throw IdentityError.keyUnavailable }
-            return try P256.Signing.PrivateKey(rawRepresentation: keyData).signature(for: data).derRepresentation
-        } : nil
         #else
         let context = try faceIDContext()
         defer { context.invalidate() }
         try await approveWithFaceID(context, record: record)
         try await beforeSigning()
-        let mlDsa = try measured("ML-DSA-65 sign", record: record) {
+        let mlDsa = try measured("ML-DSA-65 key construction + sign", record: record) {
             do {
                 let key = try SecureEnclave.MLDSA65.PrivateKey(
                     dataRepresentation: mlDsaData, authenticationContext: context
@@ -252,14 +248,23 @@ struct DeviceIdentity: CallIdentity {
                 throw IdentityError.keyUnavailable
             }
         }
-        let ecdsa = includeECDSA ? try? measured("ECDSA sign", record: record) {
-            guard let keyData = try read(ecdsaAccount) else { throw IdentityError.keyUnavailable }
-            let key = try SecureEnclave.P256.Signing.PrivateKey(
-                dataRepresentation: keyData, authenticationContext: context
-            )
-            return try key.signature(for: data).derRepresentation
-        } : nil
         #endif
+        // Both intervals exclude Keychain reads and include key construction.
+        let ecdsa: Data?
+        if includeECDSA, let keyData = try? read(ecdsaAccount) {
+            ecdsa = try? measured("ECDSA key construction + sign", record: record) {
+                #if targetEnvironment(simulator)
+                let key = try P256.Signing.PrivateKey(rawRepresentation: keyData)
+                #else
+                let key = try SecureEnclave.P256.Signing.PrivateKey(
+                    dataRepresentation: keyData, authenticationContext: context
+                )
+                #endif
+                return try key.signature(for: data).derRepresentation
+            }
+        } else {
+            ecdsa = nil
+        }
         return ApprovalSignatures(mlDsa: mlDsa, ecdsa: ecdsa)
     }
 
@@ -280,7 +285,7 @@ struct DeviceIdentity: CallIdentity {
 
     private func approveWithFaceID(_ context: LAContext, record: (String, Duration) -> Void) async throws {
         let started = ContinuousClock.now
-        defer { record("Face ID", started.duration(to: .now)) }
+        defer { record("Face ID wait", started.duration(to: .now)) }
         do {
             let confirmed = try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,

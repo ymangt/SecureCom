@@ -48,8 +48,13 @@ final class CallTrace {
         recentEntries.removeAll()
     }
 
+    func resetAudio() {
+        recentEntries.removeAll { $0.step == .microphone || $0.step == .incomingAudio }
+    }
+
     func revokeApprovals(outcome: String) {
-        recentEntries.removeAll { $0.step == .verification }
+        // Prior milestones remain in the timestamped history only.
+        recentEntries.removeAll()
         record(.backend, outcome)
         record(.backend, "Call approvals revoked · room locked", step: .room)
     }

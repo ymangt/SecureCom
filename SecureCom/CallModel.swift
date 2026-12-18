@@ -90,7 +90,28 @@ private nonisolated struct Registration: Decodable {
 private nonisolated struct ServiceError: Decodable, LocalizedError {
     static let closureUnconfirmed = "Call ended. Audio server did not confirm room closure."
     let error: String
-    var errorDescription: String? { error }
+    // Response text is untrusted, including on a local demo server.
+    var errorDescription: String? {
+        switch error {
+        case "Enter a valid approval server address.": "Enter a valid approval server address."
+        case "Setup code invalid or already used": "Check your setup code and selected user. The code may already be used."
+        case "This key is already registered to an installation": "This signing key is already registered."
+        case "Installation not registered", "This installation is not registered.":
+            "This installation is not registered with the approval server."
+        case "A call is already active": "A call is already active."
+        case "Already approved": "You already approved this call."
+        case "Call is no longer active": "This call is no longer active."
+        case "Challenge expired", "Replay rejected", "Unknown challenge":
+            "This approval request is no longer valid. Try approving again."
+        case "ML-DSA-65 signature rejected": "The server couldn’t verify your required ML-DSA-65 signature."
+        case "Both approvals required": "Both approvals are required before audio can start."
+        case "Audio service not configured": "The audio service is unavailable."
+        case "Can’t reach the audio service. Try again.": "Can’t reach the audio service. Try again."
+        case Self.closureUnconfirmed: Self.closureUnconfirmed
+        case "Service shutting down": "The approval service is shutting down. Try again later."
+        default: "The approval service did not accept the request."
+        }
+    }
 }
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
@@ -185,7 +206,7 @@ final class CallModel {
         #if DEBUG
         self.audio.trace = { [weak self] attempt, detail, step in
             guard let self, state.callID == attempt.callID, audioRetry == attempt.retry else { return }
-            trace.record(.audio, detail, step: step)
+            trace.record(.audio, detail, step: audioAttempt == attempt ? step : nil)
         }
         #endif
     }
@@ -341,6 +362,9 @@ final class CallModel {
 
     func retryAudio() {
         guard hasCurrentState, audioAttempt != nil else { return }
+        #if DEBUG
+        trace.resetAudio()
+        #endif
         recordTrace(.device, "Retry Audio tapped")
         audio.stop()
         audioRetry += 1
@@ -408,7 +432,7 @@ final class CallModel {
             let started = ContinuousClock.now
             defer {
                 if revision == callRevision && background == backgroundRevision {
-                    recordSigningTime("Approve flow", started.duration(to: .now))
+                    recordSigningTime("Approval attempt including waits", started.duration(to: .now))
                 }
             }
             #endif
@@ -453,6 +477,9 @@ final class CallModel {
         let action = endAction
         await perform(.end(action)) {
             let end = LocalCallEnd(callID: callID, action: action)
+            #if DEBUG
+            trace.resetAudio()
+            #endif
             localEnd = end
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
             audioIntentCallID = nil
@@ -632,7 +659,7 @@ final class CallModel {
 
     private func recordApprovalRequest(_ route: String, _ requestBytes: Int, response: HTTPURLResponse?,
                                        _ responseBytes: Int, _ duration: Duration) {
-        trace.record(.device, "\(route.capitalized) HTTP · \(duration.traceMilliseconds) ms · \(requestBytes) B sent · \(responseBytes) B received")
+        trace.record(.device, "\(route.capitalized) HTTP round trip · \(duration.traceMilliseconds) ms · \(requestBytes) B sent · \(responseBytes) B received")
         guard let metrics = response?.value(forHTTPHeaderField: "Server-Timing") else { return }
         for metric in metrics.split(separator: ",") {
             let fields = metric.trimmingCharacters(in: .whitespaces).components(separatedBy: ";dur=")
@@ -643,7 +670,7 @@ final class CallModel {
             case "ecdsa": label = "ECDSA"
             default: continue
             }
-            trace.record(.backend, "\(label) verify · \(String(format: "%.3f", milliseconds)) ms")
+            trace.record(.backend, "\(label) decode + verify · \(String(format: "%.3f", milliseconds)) ms")
         }
     }
 
@@ -773,7 +800,7 @@ final class CallModel {
     }
 
     private func userMessage(_ error: Error) -> String {
-        if let error = error as? ServiceError { return error.error }
+        if let error = error as? ServiceError { return error.localizedDescription }
         if let error = error as? IdentityError { return error.errorDescription ?? "Signing failed." }
         if error is URLError { return "Can’t reach the approval server. Check the address and connection." }
         return "SecureCom couldn’t complete the request."
