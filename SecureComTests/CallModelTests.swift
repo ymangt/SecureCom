@@ -7,6 +7,48 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testGuidanceTracksWhoseApprovalIsNeededAndSuppressesStaleInstructions() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let backend = fixture.backend
+        backend.idle = true
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "No active call")
+        XCTAssertEqual(model.audioStatus, "Microphone off")
+        XCTAssertNil(model.approvalGuidance)
+        backend.idle = false
+        backend.localApproved = false
+        backend.peerApproved = false
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "Approve your call with Mark")
+        XCTAssertTrue(try XCTUnwrap(model.approvalGuidance).contains("one minute"))
+        backend.initiator = "Mark"
+        backend.peerApproved = true
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "Incoming call from Mark")
+        XCTAssertTrue(try XCTUnwrap(model.approvalGuidance).contains("Mark’s approval"))
+        backend.peerApproved = false
+        backend.localApproved = true
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "Waiting for Mark to approve")
+        XCTAssertEqual(model.audioStatus, "Microphone off")
+        backend.offline = true
+        await model.refresh()
+        XCTAssertNil(model.approvalGuidance)
+        XCTAssertEqual(model.callHeading, "Checking call status…")
+        backend.offline = false
+        backend.peerApproved = true
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "Join audio with Mark")
+        XCTAssertNil(model.approvalGuidance)
+        backend.ended = true
+        await model.refresh()
+        XCTAssertEqual(model.callHeading, "Call ended")
+        XCTAssertEqual(model.audioStatus, "Ended")
+    }
+
+    @MainActor
     func testEligibilityRequiresEnclaveAndFaceIDAndDistinguishesTemporaryFailures() {
         XCTAssertNoThrow(try DeviceIdentity.requireFaceID(enclave: true, type: .faceID, available: true, error: nil))
         XCTAssertThrowsError(try DeviceIdentity.requireFaceID(enclave: false, type: .faceID, available: true, error: nil)) {
@@ -1108,6 +1150,8 @@ private final class ApprovalServiceStub {
     var beforeRegistrationResponse: (() async -> Void)?
     var loseRegistrationResponse = false
     private(set) var registrations: [[String: String]] = []
+    var idle = false
+    var initiator = "John"
     var callID = "approved-call"
     var offline = false
     var localApproved = true
@@ -1196,10 +1240,11 @@ private final class ApprovalServiceStub {
     }
 
     private var state: [String: Any] {
+        if idle { return ["results": [:], "roomAccess": false, "ended": false] }
         let verified = ["mlDsa": "verified", "ecdsa": "unavailable"]
         let pending = ["mlDsa": "pending", "ecdsa": "pending"]
         var snapshot: [String: Any] = [
-            "callID": callID, "initiator": "John", "ended": ended,
+            "callID": callID, "initiator": initiator, "ended": ended,
             "roomAccess": !ended && localApproved && peerApproved,
             "results": ["John": localApproved ? verified : pending, "Mark": peerApproved ? verified : pending]
         ]

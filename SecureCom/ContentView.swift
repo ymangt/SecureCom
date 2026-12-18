@@ -50,9 +50,10 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
     private var setupSection: some View {
         @Bindable var model = model
-        return Section("Set up this installation") {
+        Section("Set up this installation") {
             Label(DeviceIdentity.requirements, systemImage: "key.horizontal")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -64,30 +65,45 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .disabled(model.busy)
-            TextField("Approval server", text: $model.serverAddress)
-                .disabled(model.busy)
-                .keyboardType(.URL)
-                .textContentType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            SecureField("One-time setup code", text: $model.code)
-                .disabled(model.busy)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityIdentifier("setup-code")
-            Button("Register installation") { Task { await model.register() } }
-                .disabled(model.code.isEmpty || model.busy)
-            #if DEBUG
-            Button("Full Trace") { showsFullTrace = true }
-            #endif
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Approval server").font(.subheadline.weight(.medium))
+                TextField("Server URL", text: $model.serverAddress)
+                    .accessibilityLabel("Approval server")
+                    .disabled(model.busy)
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("One-time setup code").font(.subheadline.weight(.medium))
+                SecureField("Enter code", text: $model.code)
+                    .accessibilityLabel("One-time setup code")
+                    .disabled(model.busy)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("setup-code")
+            }
+            Button {
+                Task { await model.register() }
+            } label: {
+                actionLabel("Register installation")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.code.isEmpty || model.busy)
         }
+        #if DEBUG
+        Section {
+            Button("Full Trace") { showsFullTrace = true }
+        }
+        #endif
     }
 
     @ViewBuilder
     private func callSections(_ enrollment: Enrollment) -> some View {
         Section {
             HStack(alignment: .firstTextBaseline) {
-                Text(enrollment.person.rawValue)
+                Text("You · \(enrollment.person.rawValue)")
                     .font(.headline)
                 Spacer()
                 Text(DeviceIdentity.label)
@@ -109,23 +125,45 @@ struct ContentView: View {
                 }
             }
         } else {
-            callStatus
             Section {
-                callActions(enrollment)
-                    .listRowBackground(Color.clear)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.callHeading)
+                        .font(.title3.bold())
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("call-heading")
+                    if let guidance = model.approvalGuidance {
+                        Text(guidance).font(.subheadline)
+                    }
+                    if let issue = model.connectionIssue {
+                        Label("Approval status out of date", systemImage: "exclamationmark.triangle")
+                            .accessibilityHint("\(issue) Retrying automatically.")
+                            .accessibilityIdentifier("connection-issue")
+                    }
+                }
+            LabeledContent("Audio", value: model.audioStatus)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("call-audio-status")
+            if model.audio.stopState == .unconfirmed {
+                Button("Retry microphone stop", action: model.retryMicrophoneStop)
             }
+                callActions(enrollment)
+                if model.active && model.endAction == .canceled && !model.awaitingEndConfirmation {
+                    Text("Cancel ends the call for both of you.")
+                        .font(.footnote)
+                }
+            }
+            if model.active || model.state.ended { callStatus(enrollment.person) }
         }
     }
 
-    private var callStatus: some View {
+    private func callStatus(_ local: Person) -> some View {
         Section {
             if model.state.ended {
                 Label("Call approvals revoked", systemImage: "lock.fill")
                     .accessibilityIdentifier("call-approvals-revoked")
             } else {
-                ForEach(Person.allCases) { person in
-                    approvalRow(person)
-                }
+                approvalRow(local, isLocal: true)
+                approvalRow(local.peer, isLocal: false)
             }
             LabeledContent("Room access", value: model.roomAccessStatus)
                 .accessibilityElement(children: .combine)
@@ -138,12 +176,6 @@ struct ContentView: View {
                 Label("Audio participant removal unconfirmed", systemImage: "exclamationmark.triangle")
                     .accessibilityIdentifier("participant-removal-warning")
             }
-            LabeledContent("Audio", value: model.audioStatus)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("call-audio-status")
-            if model.audio.stopState == .unconfirmed {
-                Button("Retry microphone stop", action: model.retryMicrophoneStop)
-            }
             #if DEBUG && targetEnvironment(simulator)
             LabeledContent(
                 "Audio packets received",
@@ -154,30 +186,20 @@ struct ContentView: View {
             .accessibilityValue(model.audioAttempt == nil ? "—" : String(model.currentAudio?.receivedPackets ?? 0))
             .accessibilityIdentifier("incoming-packets")
             #endif
-        } header: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.callHeading)
-                if let issue = model.connectionIssue {
-                    Label("Approval status out of date", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(Color.primary)
-                        .accessibilityHint("\(issue) Retrying automatically.")
-                        .accessibilityIdentifier("connection-issue")
-                }
-            }
         }
     }
 
-    private func approvalRow(_ person: Person) -> some View {
-        LabeledContent(person.rawValue) {
+    private func approvalRow(_ person: Person, isLocal: Bool) -> some View {
+        LabeledContent(isLocal ? "You" : person.rawValue) {
             if let result = model.state.results[person.rawValue] {
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("ML-DSA-65 · \(result.mlDsa.title)")
+                    Text("ML-DSA-65 · \(result.mlDsa.title) (required)")
                     Text("ECDSA (optional) · \(result.ecdsa.title)")
                         .font(.caption)
                 }
                 .multilineTextAlignment(.trailing)
             } else {
-                Text("No call")
+                Text("Unknown")
             }
         }
         .accessibilityElement(children: .combine)
@@ -214,10 +236,6 @@ struct ContentView: View {
                     .disabled(!model.hasCurrentState)
                 } else if model.state.roomAccess {
                     Text(model.audioActionStatus)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                } else {
-                    Label("Approved", systemImage: "checkmark")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }

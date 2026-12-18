@@ -244,12 +244,28 @@ final class CallModel {
     }
 
     var callHeading: String {
+        if awaitingEndConfirmation { return submittingEnd ? "Ending call…" : "Retry ending the call" }
+        if !hasCurrentState { return "Checking call status…" }
         if state.ended { return endDescription(for: state) }
-        guard active, let person = enrollment?.person else { return "Call status" }
-        if state.roomAccess || state.initiator == nil { return "Call with \(person.peer.rawValue)" }
-        return state.initiator == person
-            ? "Calling \(person.peer.rawValue)"
-            : "Incoming call from \(person.peer.rawValue)"
+        guard active, let person = enrollment?.person else { return "No active call" }
+        let peer = person.peer.rawValue
+        if !localApprovalVerified {
+            return state.initiator == person ? "Approve your call with \(peer)" : "Incoming call from \(peer)"
+        }
+        if !state.roomAccess { return "Waiting for \(peer) to approve" }
+        if needsAudioJoin { return "Join audio with \(peer)" }
+        return "Call with \(peer)"
+    }
+
+    var approvalGuidance: String? {
+        guard active, hasCurrentState, !awaitingEndConfirmation, !state.roomAccess,
+              let person = enrollment?.person else { return nil }
+        let peer = person.peer.rawValue
+        if localApprovalVerified { return "\(peer) has one minute from your approval." }
+        let timing = state.results[peer]?.mlDsa == .verified
+            ? "Approve within one minute of \(peer)’s approval."
+            : "Both must approve within one minute of each other."
+        return "\(timing) Audio starts after both approve."
     }
 
     var endAction: CallEndReason {
@@ -285,7 +301,7 @@ final class CallModel {
             return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
         }
         if needsAudioJoin { return "Microphone off · tap Join Audio" }
-        return audioAttempt == nil ? "Waiting for approvals" : currentAudio?.status ?? "Starting audio…"
+        return audioAttempt == nil ? "Microphone off" : currentAudio?.status ?? "Starting audio…"
     }
 
     private func checkAudio(_ attempt: AudioAttempt) async throws {
