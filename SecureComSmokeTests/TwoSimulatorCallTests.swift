@@ -3,6 +3,8 @@ import XCTest
 final class TwoSimulatorCallTests: XCTestCase {
     @MainActor
     func testJohnStartsAndEndsCall() throws {
+        let original = XCUIDevice.shared.orientation
+        defer { if original.isLandscape { XCUIDevice.shared.orientation = original } }
         let app = startApp(as: "John")
         let marker = try markReadyFile()
         let start = app.buttons["Start call with Mark"]
@@ -24,10 +26,14 @@ final class TwoSimulatorCallTests: XCTestCase {
 
     @MainActor
     func testMarkSeesLockedRoomAndApproves() throws {
+        let original = XCUIDevice.shared.orientation
+        defer { if original.isLandscape { XCUIDevice.shared.orientation = original } }
         let app = startApp(as: "Mark")
         let marker = try markReadyFile()
-        expect("ML-DSA-65 · Verified", in: "approval-John", app: app, timeout: 45)
-        expect("ML-DSA-65 · Pending", in: "approval-Mark", app: app)
+        expect("Required ML-DSA-65 · Verified", in: "approval-John", app: app, timeout: 45)
+        expect("Required ML-DSA-65 · Pending", in: "approval-Mark", app: app)
+        expect("Optional ECDSA", in: "approval-Mark", app: app)
+        expect("Microphone off", in: "call-audio-status", app: app)
         expect("Locked", in: "room-access", app: app)
 
         tap("Approve", in: app)
@@ -35,6 +41,54 @@ final class TwoSimulatorCallTests: XCTestCase {
         expectIncomingPackets(in: app, role: "Mark")
         try Data().write(to: marker, options: .atomic)
         assertRevoked(in: app, timeout: 45)
+    }
+
+    // Run independently on an enrolled, idle simulator.
+    @MainActor
+    func testLargeTextCallControlsAndTrace() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original.isLandscape ? original : .portrait }
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            device.orientation = orientation
+            app.launch()
+            let heading = app.descendants(matching: .any)["call-heading"].firstMatch
+            XCTAssertTrue(heading.waitForExistence(timeout: 15))
+            let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Start call with'")).firstMatch
+            let trace = app.buttons["full-trace"]
+            for control in [start, trace] {
+                for _ in 0..<6 {
+                    if control.exists && control.isHittable { break }
+                    app.swipeUp(velocity: .slow)
+                }
+                XCTAssertTrue(control.isHittable)
+                XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            }
+            trace.tap()
+            tap("Done", in: app)
+            app.terminate()
+        }
+    }
+
+    // Use the simulator's actual text size. The audit changes layout and scroll
+    // position when the launch argument overrides the system preference.
+    @MainActor
+    func testCallScreenAccessibility() throws {
+        let app = XCUIApplication()
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original.isLandscape ? original : .portrait }
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            device.orientation = orientation
+            app.launch()
+            let heading = app.descendants(matching: .any)["call-heading"].firstMatch
+            XCTAssertTrue(heading.waitForExistence(timeout: 15))
+            try app.performAccessibilityAudit(for: [.textClipped, .contrast, .hitRegion])
+            app.terminate()
+        }
     }
 
     private func markReadyFile() throws -> URL {
@@ -47,6 +101,9 @@ final class TwoSimulatorCallTests: XCTestCase {
     private func expectIncomingPackets(in app: XCUIApplication, role: String) {
         expect("Live", in: "call-audio-status", app: app, timeout: 20)
         let counter = app.descendants(matching: .any)["incoming-packets"].firstMatch
+        let needsScroll = !counter.exists
+        if needsScroll { app.swipeUp(velocity: .slow) }
+        defer { if needsScroll { app.swipeDown(velocity: .fast) } }
         XCTAssertTrue(counter.waitForExistence(timeout: 5), "Missing \(role) packet counter")
         let baseline = packetCount(counter)
         XCTAssertGreaterThan(baseline, 0, "\(role) reported Live without incoming packets")
@@ -65,6 +122,8 @@ final class TwoSimulatorCallTests: XCTestCase {
     @MainActor
     private func startApp(as name: String) -> XCUIApplication {
         continueAfterFailure = false
+        // Keep the paired packet checks in a consistent viewport after rotation tests.
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launch()
         expect(name, in: "enrolled-installation", app: app, timeout: 15)

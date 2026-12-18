@@ -2,6 +2,20 @@ import SwiftUI
 
 struct ContentView: View {
     let model: CallModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    // Keep white titles legible on filled buttons in either appearance.
+    private let actionBlue = Color(red: 0.02, green: 0.32, blue: 0.70)
+    private var warningRed: Color {
+        colorScheme == .dark ? Color(red: 1, green: 0.62, blue: 0.60) : Color(red: 0.66, green: 0.08, blue: 0.09)
+    }
+
+    private var rowLayout: AnyLayout {
+        typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+    }
+
     #if DEBUG
     @State private var showsFullTrace = false
     #endif
@@ -26,23 +40,26 @@ struct ContentView: View {
                 if let message = model.message {
                     Section {
                         Label(message, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(warningRed)
                             .accessibilityIdentifier("call-error")
                     }
                 }
+
+                #if DEBUG
+                if model.enrollment != nil {
+                    RecentCallActivity(trace: model.trace) { showsFullTrace = true }
+                }
+                #endif
             }
+            .scrollDismissesKeyboard(.interactively)
             .listSectionSpacing(12)
+            .tint(colorScheme == .dark ? Color.cyan : actionBlue)
             .navigationTitle("SecureCom")
             .navigationBarTitleDisplayMode(.inline)
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 model.checkInstallation()
             }
             #if DEBUG
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if model.enrollment != nil {
-                    RecentCallActivity(trace: model.trace) { showsFullTrace = true }
-                }
-            }
             .sheet(isPresented: $showsFullTrace) {
                 FullCallTrace(trace: model.trace)
             }
@@ -56,7 +73,7 @@ struct ContentView: View {
         Section("Set up this installation") {
             Label(DeviceIdentity.requirements, systemImage: "key.horizontal")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary.opacity(0.78))
                 .accessibilityIdentifier("signing-requirements")
             Picker("Test user", selection: $model.person) {
                 ForEach(Person.allCases) { person in
@@ -66,7 +83,7 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .disabled(model.busy)
             VStack(alignment: .leading, spacing: 5) {
-                Text("Approval server").font(.subheadline.weight(.medium))
+                Text("Approval server").font(.subheadline.weight(.medium)).accessibilityHidden(true)
                 TextField("Server URL", text: $model.serverAddress)
                     .accessibilityLabel("Approval server")
                     .disabled(model.busy)
@@ -76,7 +93,7 @@ struct ContentView: View {
                     .autocorrectionDisabled()
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text("One-time setup code").font(.subheadline.weight(.medium))
+                Text("One-time setup code").font(.subheadline.weight(.medium)).accessibilityHidden(true)
                 SecureField("Enter code", text: $model.code)
                     .accessibilityLabel("One-time setup code")
                     .disabled(model.busy)
@@ -89,7 +106,7 @@ struct ContentView: View {
             } label: {
                 actionLabel("Register installation")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.borderedProminent).tint(actionBlue)
             .disabled(model.code.isEmpty || model.busy)
         }
         #if DEBUG
@@ -102,14 +119,14 @@ struct ContentView: View {
     @ViewBuilder
     private func callSections(_ enrollment: Enrollment) -> some View {
         Section {
-            HStack(alignment: .firstTextBaseline) {
+            rowLayout {
                 Text("You · \(enrollment.person.rawValue)")
                     .font(.headline)
-                Spacer()
+                if typeSize < .xxLarge { Spacer(minLength: 0) }
                 Text(DeviceIdentity.label)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.primary.opacity(0.78))
+                    .multilineTextAlignment(typeSize >= .xxLarge ? .leading : .trailing)
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("enrolled-installation")
@@ -131,6 +148,11 @@ struct ContentView: View {
                         .font(.title3.bold())
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("call-heading")
+                    if model.state.ended {
+                        Text("Call approvals revoked")
+                            .font(.subheadline)
+                            .accessibilityIdentifier("call-approvals-revoked")
+                    }
                     if let guidance = model.approvalGuidance {
                         Text(guidance).font(.subheadline)
                     }
@@ -140,12 +162,11 @@ struct ContentView: View {
                             .accessibilityIdentifier("connection-issue")
                     }
                 }
-            LabeledContent("Audio", value: model.audioStatus)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("call-audio-status")
-            if model.audio.stopState == .unconfirmed {
-                Button("Retry microphone stop", action: model.retryMicrophoneStop)
-            }
+                statusRow("Audio", value: model.audioStatus)
+                    .accessibilityIdentifier("call-audio-status")
+                if model.audio.stopState == .unconfirmed {
+                    Button("Retry microphone stop", action: model.retryMicrophoneStop)
+                }
                 callActions(enrollment)
                 if model.active && model.endAction == .canceled && !model.awaitingEndConfirmation {
                     Text("Cancel ends the call for both of you.")
@@ -158,15 +179,11 @@ struct ContentView: View {
 
     private func callStatus(_ local: Person) -> some View {
         Section {
-            if model.state.ended {
-                Label("Call approvals revoked", systemImage: "lock.fill")
-                    .accessibilityIdentifier("call-approvals-revoked")
-            } else {
+            if !model.state.ended {
                 approvalRow(local, isLocal: true)
                 approvalRow(local.peer, isLocal: false)
             }
-            LabeledContent("Room access", value: model.roomAccessStatus)
-                .accessibilityElement(children: .combine)
+            statusRow("Room access", value: model.roomAccessStatus)
                 .accessibilityIdentifier("room-access")
             if model.closureUnconfirmed {
                 Label("Audio room closure unconfirmed", systemImage: "exclamationmark.triangle")
@@ -189,30 +206,47 @@ struct ContentView: View {
         }
     }
 
-    private func approvalRow(_ person: Person, isLocal: Bool) -> some View {
-        LabeledContent(isLocal ? "You" : person.rawValue) {
-            if let result = model.state.results[person.rawValue] {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("ML-DSA-65 · \(result.mlDsa.title) (required)")
-                    Text("ECDSA (optional) · \(result.ecdsa.title)")
-                        .font(.caption)
-                }
-                .multilineTextAlignment(.trailing)
-            } else {
-                Text("Unknown")
-            }
+    private func statusRow(_ title: String, value: String) -> some View {
+        rowLayout {
+            Text(title)
+            if typeSize < .xxLarge { Spacer(minLength: 0) }
+            Text(value)
+                .multilineTextAlignment(typeSize >= .xxLarge ? .leading : .trailing)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func approvalRow(_ person: Person, isLocal: Bool) -> some View {
+        let result = model.state.results[person.rawValue]
+        let required = result?.mlDsa.title ?? "Unknown"
+        let optional = result?.ecdsa.title ?? "Unknown"
+        let label = isLocal ? "You" : person.rawValue
+        return rowLayout {
+            Text(label).font(.headline)
+            if typeSize < .xxLarge { Spacer(minLength: 0) }
+            VStack(alignment: typeSize >= .xxLarge ? .leading : .trailing, spacing: 4) {
+                Text("ML-DSA-65 · \(required) (required)")
+                Text("ECDSA · \(optional) (optional)").font(.subheadline)
+            }
+            .multilineTextAlignment(typeSize >= .xxLarge ? .leading : .trailing)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue("Required ML-DSA-65 · \(required). Optional ECDSA · \(optional).")
         .accessibilityIdentifier("approval-\(person.rawValue)")
     }
 
     @ViewBuilder
     private func callActions(_ enrollment: Enrollment) -> some View {
         if model.active {
-            HStack(spacing: 12) {
+            let actions = typeSize >= .xxLarge || model.awaitingEndConfirmation
+                ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 12))
+            actions {
                 if model.awaitingEndConfirmation {
                     Text(model.audio.stopState == nil ? "Microphone off" : "Ending…")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.78))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if !model.localApprovalVerified {
                     Button {
@@ -220,23 +254,23 @@ struct ContentView: View {
                     } label: {
                         actionLabel("Approve")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).tint(actionBlue)
                     .disabled(!model.hasCurrentState)
                 } else if model.needsAudioJoin {
                     Button(action: model.joinAudio) {
                         actionLabel("Join Audio")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).tint(actionBlue)
                     .disabled(!model.hasCurrentState || model.audio.stopState != nil)
                 } else if model.audio.stopState == nil && model.currentAudio?.canRetry == true {
                     Button(action: model.retryAudio) {
                         actionLabel("Retry Audio")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).tint(actionBlue)
                     .disabled(!model.hasCurrentState)
                 } else if model.state.roomAccess {
                     Text(model.audioActionStatus)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.78))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 Button(role: .destructive) {
@@ -244,7 +278,7 @@ struct ContentView: View {
                 } label: {
                     actionLabel(model.awaitingEndConfirmation ? "Retry \(model.endAction.actionTitle)" : model.endAction.actionTitle)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.bordered).tint(warningRed)
             }
             .disabled(model.busy)
         } else {
@@ -253,13 +287,15 @@ struct ContentView: View {
             } label: {
                 actionLabel("Start call with \(enrollment.person.peer.rawValue)")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.borderedProminent).tint(actionBlue)
             .disabled(model.busy || !model.hasCurrentState)
         }
     }
 
     private func actionLabel(_ title: String) -> some View {
         Text(title)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, minHeight: 34)
     }
