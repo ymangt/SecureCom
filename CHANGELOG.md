@@ -4,8 +4,21 @@
 
 ## Unreleased
 
-- Updated the approval and audio flow diagram, documented the latest simulator checks and removed the outdated v0.2 recording and screenshot.
-- Added the versioning rules below. This documentation update leaves the app and backend unchanged.
+### Cross-device diagnostics (`dde3d95`)
+
+- Added a native [macOS controller](docs/diagnostics.md) for two iOS Debug apps and the Node.js backend. Operators can launch simulator pairs, select their enrollment profile, collect event logs and compare saved reports locally.
+- Added automatic collection, recovery for missing logs and [offline review](docs/reviewer.md). Signed iPhone collection still needs [hardware validation](docs/diagnostics-hardware.md).
+
+### Call performance (`1971d97`)
+
+- Added authenticated change notifications with a fresh state check, a periodic refresh and a polling fallback. Updated microphone permission handling, audio preparation, packet progress checks and hangup cleanup.
+- In three paired simulator scenarios, the delay from backend approval to the other phone applying it fell from 827–937 ms to 0–7 ms. Combined synchronization requests per second fell by 63%. One local microphone stop took longer. See [all nine changes, measurements and limitations](docs/diagnostics-performance-followup.md).
+
+### Documentation
+
+- Reorganized the [README](README.md) around the call flow, with screenshots of the Release build on an iPhone simulator, Mac reports and diagrams showing the approval path, synchronization and performance results.
+- Moved detailed [simulator setup](docs/simulator-setup.md), [call behavior and trace measurements](docs/call-lifecycle.md) and [test instructions and results](docs/testing.md) into separate guides.
+- Retired the outdated v0.2 recording and screenshot and documented the [versioning rules](#versioning).
 
 ## v0.3.0-pre-observability · 2026-12-18
 
@@ -30,7 +43,7 @@ This checkpoint captures the behavior tested before adding diagnostics across de
 
 - Call instructions and microphone state appear before signature details. Controls adapt to larger text and diagnostics scroll with the form.
 - The app filters unexpected service errors, uses consistent signing intervals and clears stale audio milestones from Recent Activity.
-- Tests cover delayed operations, cleanup failures, two-way packet progress, accessibility and trace history. See the [verification results](README.md#last-tested-baseline).
+- Tests cover delayed operations, cleanup failures, two-way packet progress, accessibility and trace history. See the [verification results](docs/testing.md#last-tested-baseline).
 
 ## Earlier prototypes
 
