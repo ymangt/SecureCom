@@ -2,65 +2,58 @@
 <title id="title">How call state reaches the other phone</title>
 <desc id="desc">Before, the phone polled every second. Now the server wakes an authenticated wait on a change or after seven seconds. The phone reads the current state before acting. A failed wait or older server falls back to polling.</desc>
 <rect x="0" y="0" width="1160" height="754" fill="#0D1829" rx="20"/>
-<rect x="42" y="37.0" width="4" height="8" fill="#55E3CE" rx="2"/>
-<rect x="49" y="32.0" width="4" height="18" fill="#55E3CE" rx="2"/>
-<rect x="56" y="26.0" width="4" height="30" fill="#55E3CE" rx="2"/>
-<rect x="63" y="33.5" width="4" height="15" fill="#55E3CE" rx="2"/>
-<rect x="70" y="29.5" width="4" height="23" fill="#55E3CE" rx="2"/>
-<rect x="77" y="36.5" width="4" height="9" fill="#55E3CE" rx="2"/>
-<text x="98" y="48" fill="#F4F8FF" font-size="18" font-weight="700" text-anchor="start" letter-spacing="2">SECURECOM</text>
-<text x="1117" y="48" fill="#B8C9DE" font-size="17" font-weight="600" text-anchor="end" letter-spacing="1.6">CALL SYNCHRONIZATION</text>
-<text x="40" y="106" fill="#F4F8FF" font-size="40" font-weight="700" text-anchor="start" letter-spacing="-0.8">How call state reaches the other phone</text>
-<text x="42" y="144" fill="#B8C9DE" font-size="22" font-weight="400" text-anchor="start" letter-spacing="0">Both designs require two verified approvals. Only the way the peer checks for updates changes.</text>
+<text x="1117" y="48" fill="#B8C9DE" font-size="14.96" font-weight="600" text-anchor="end" letter-spacing="1.408">CALL SYNCHRONIZATION</text>
+<text x="40" y="106" fill="#F4F8FF" font-size="35.2" font-weight="700" text-anchor="start" letter-spacing="-0.704">How call state reaches the other phone</text>
+<text x="42" y="144" fill="#B8C9DE" font-size="19.36" font-weight="400" text-anchor="start" letter-spacing="0">Both designs require two verified approvals. Only the way the peer checks for updates changes.</text>
 <rect x="36" y="180" width="535" height="453" fill="#14243A" rx="14"/>
-<text x="59" y="220" fill="#FDB978" font-size="26" font-weight="700" text-anchor="start" letter-spacing="0">Before   /   Poll every second</text>
-<text x="59" y="252" fill="#B8C9DE" font-size="19" font-weight="400" text-anchor="start" letter-spacing="0">The phone checks again after its timer fires.</text>
+<text x="59" y="220" fill="#FDB978" font-size="22.88" font-weight="700" text-anchor="start" letter-spacing="0">Before   /   Poll every second</text>
+<text x="59" y="252" fill="#B8C9DE" font-size="16.72" font-weight="400" text-anchor="start" letter-spacing="0">The phone checks again after its timer fires.</text>
 <path d="M58 273 L549 273" stroke="#32455E" stroke-width="1"/>
-<text x="123" y="312" fill="#F4F8FF" font-size="20" font-weight="600" text-anchor="middle" letter-spacing="0">Peer iPhone</text>
+<text x="123" y="312" fill="#F4F8FF" font-size="17.6" font-weight="600" text-anchor="middle" letter-spacing="0">Peer iPhone</text>
 <path d="M123 328 L123 607" stroke="#536E8E" stroke-width="2"/>
-<text x="484" y="312" fill="#F4F8FF" font-size="20" font-weight="600" text-anchor="middle" letter-spacing="0">Backend</text>
+<text x="484" y="312" fill="#F4F8FF" font-size="17.6" font-weight="600" text-anchor="middle" letter-spacing="0">Backend</text>
 <path d="M484 328 L484 607" stroke="#536E8E" stroke-width="2"/>
 <path d="M123 364 L479 364" stroke="#FDB978" stroke-width="2.3"/>
 <path d="M484 364 l-12 -6 v12 Z" fill="#FDB978"/>
-<text x="303.5" y="353" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
+<text x="303.5" y="353" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
 <path d="M484 411 L128 411" stroke="#FDB978" stroke-width="2.3" stroke-dasharray="7 5"/>
 <path d="M123 411 l12 -6 v12 Z" fill="#FDB978"/>
-<text x="303.5" y="400" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">Still locked</text>
+<text x="303.5" y="400" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">Still locked</text>
 <rect x="296" y="432" width="206" height="36" fill="#233F61" rx="8"/>
-<text x="390" y="456" fill="#8CC2FF" font-size="18" font-weight="600" text-anchor="middle" letter-spacing="0">Access granted</text>
+<text x="390" y="456" fill="#8CC2FF" font-size="15.84" font-weight="600" text-anchor="middle" letter-spacing="0">Access granted</text>
 <circle cx="484" cy="450" r="5" fill="#8CC2FF"/>
 <path d="M123 421 L123 532" stroke="#FDB978" stroke-width="5"/>
-<text x="143" y="496" fill="#FDB978" font-size="19" font-weight="500" text-anchor="start" letter-spacing="0">Wait for the next poll</text>
+<text x="143" y="496" fill="#FDB978" font-size="16.72" font-weight="500" text-anchor="start" letter-spacing="0">Wait for the next poll</text>
 <path d="M123 551 L479 551" stroke="#FDB978" stroke-width="2.3"/>
 <path d="M484 551 l-12 -6 v12 Z" fill="#FDB978"/>
-<text x="303.5" y="540" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
+<text x="303.5" y="540" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
 <path d="M484 599 L128 599" stroke="#FDB978" stroke-width="2.3" stroke-dasharray="7 5"/>
 <path d="M123 599 l12 -6 v12 Z" fill="#FDB978"/>
-<text x="303.5" y="588" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">Current state · granted</text>
+<text x="303.5" y="588" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">Current state · granted</text>
 <rect x="589" y="180" width="535" height="453" fill="#14243A" rx="14"/>
-<text x="612" y="220" fill="#55E3CE" font-size="26" font-weight="700" text-anchor="start" letter-spacing="0">After   /   Wait for a change</text>
-<text x="612" y="252" fill="#B8C9DE" font-size="19" font-weight="400" text-anchor="start" letter-spacing="0">The backend responds when the state changes.</text>
+<text x="612" y="220" fill="#55E3CE" font-size="22.88" font-weight="700" text-anchor="start" letter-spacing="0">After   /   Wait for a change</text>
+<text x="612" y="252" fill="#B8C9DE" font-size="16.72" font-weight="400" text-anchor="start" letter-spacing="0">The backend responds when the state changes.</text>
 <path d="M611 273 L1102 273" stroke="#32455E" stroke-width="1"/>
-<text x="676" y="312" fill="#F4F8FF" font-size="20" font-weight="600" text-anchor="middle" letter-spacing="0">Peer iPhone</text>
+<text x="676" y="312" fill="#F4F8FF" font-size="17.6" font-weight="600" text-anchor="middle" letter-spacing="0">Peer iPhone</text>
 <path d="M676 328 L676 607" stroke="#536E8E" stroke-width="2"/>
-<text x="1037" y="312" fill="#F4F8FF" font-size="20" font-weight="600" text-anchor="middle" letter-spacing="0">Backend</text>
+<text x="1037" y="312" fill="#F4F8FF" font-size="17.6" font-weight="600" text-anchor="middle" letter-spacing="0">Backend</text>
 <path d="M1037 328 L1037 607" stroke="#536E8E" stroke-width="2"/>
 <path d="M676 364 L1032 364" stroke="#55E3CE" stroke-width="2.3"/>
 <path d="M1037 364 l-12 -6 v12 Z" fill="#55E3CE"/>
-<text x="856.5" y="353" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">POST /changes with version</text>
-<text x="694" y="411" fill="#55E3CE" font-size="19" font-weight="500" text-anchor="start" letter-spacing="0">Request stays open</text>
+<text x="856.5" y="353" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">POST /changes with version</text>
+<text x="694" y="411" fill="#55E3CE" font-size="16.72" font-weight="500" text-anchor="start" letter-spacing="0">Request stays open</text>
 <rect x="849" y="432" width="206" height="36" fill="#233F61" rx="8"/>
-<text x="943" y="456" fill="#8CC2FF" font-size="18" font-weight="600" text-anchor="middle" letter-spacing="0">Access granted</text>
+<text x="943" y="456" fill="#8CC2FF" font-size="15.84" font-weight="600" text-anchor="middle" letter-spacing="0">Access granted</text>
 <circle cx="1037" cy="450" r="5" fill="#8CC2FF"/>
 <path d="M1037 500 L681 500" stroke="#55E3CE" stroke-width="2.3" stroke-dasharray="7 5"/>
 <path d="M676 500 l12 -6 v12 Z" fill="#55E3CE"/>
-<text x="856.5" y="489" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">204 · state changed</text>
+<text x="856.5" y="489" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">204 · state changed</text>
 <path d="M676 551 L1032 551" stroke="#55E3CE" stroke-width="2.3"/>
 <path d="M1037 551 l-12 -6 v12 Z" fill="#55E3CE"/>
-<text x="856.5" y="540" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
+<text x="856.5" y="540" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">POST /state</text>
 <path d="M1037 599 L681 599" stroke="#55E3CE" stroke-width="2.3" stroke-dasharray="7 5"/>
 <path d="M676 599 l12 -6 v12 Z" fill="#55E3CE"/>
-<text x="856.5" y="588" fill="#F4F8FF" font-size="19" font-weight="500" text-anchor="middle" letter-spacing="0">Current state · granted</text>
-<text x="42" y="678" fill="#F4F8FF" font-size="22" font-weight="600" text-anchor="start" letter-spacing="0">The notification only tells the phone to check again. Joining still requires a fresh grant.</text>
-<text x="42" y="717" fill="#B8C9DE" font-size="20" font-weight="400" text-anchor="start" letter-spacing="0">A seven-second heartbeat triggers a fresh check. Older servers or failed waits use one-second polling.</text>
+<text x="856.5" y="588" fill="#F4F8FF" font-size="16.72" font-weight="500" text-anchor="middle" letter-spacing="0">Current state · granted</text>
+<text x="42" y="678" fill="#F4F8FF" font-size="19.36" font-weight="600" text-anchor="start" letter-spacing="0">The notification only tells the phone to check again. Joining still requires a fresh grant.</text>
+<text x="42" y="717" fill="#B8C9DE" font-size="17.6" font-weight="400" text-anchor="start" letter-spacing="0">A seven-second heartbeat triggers a fresh check. Older servers or failed waits use one-second polling.</text>
 </svg>
