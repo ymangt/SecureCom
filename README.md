@@ -90,14 +90,14 @@ Diagnostics guided nine changes across synchronization, audio startup, shutdown 
   </picture>
 </p>
 
-| Measurement | Before | After |
-| --- | ---: | ---: |
-| Final approval to peer state update | 827–937 ms | 0–7 ms |
-| Revocation to peer state update | 620–784 ms | 2–9 ms |
-| Revocation to confirmed peer microphone stop | 271–585 ms | 96–184 ms |
-| Routine state reads per second | 1.92 | 0.32 |
-| Synchronization requests per second, including change waits | 1.92 | 0.72 |
-| Normal hangups flagged as audio failures | 3 of 3 | 0 of 3 |
+| Metric | Before → After |
+| --- | --- |
+| Final approval to peer state update | 827–937 ms → 0–7 ms |
+| Revocation to peer state update | 620–784 ms → 2–9 ms |
+| Revocation to confirmed peer microphone stop | 271–585 ms → 96–184 ms |
+| Routine state reads per second | 1.92 → 0.32 |
+| State reads and change waits per second | 1.92 → 0.72 |
+| Normal hangups flagged as audio failures | 3 of 3 → 0 of 3 |
 
 The delay from server approval to the other phone updating its state fell by **more than 99%** in each pair. Together, the phones made **63% fewer synchronization requests per second**, including change waits. Human response time, screen rendering and audio startup fall outside that approval measurement.
 
@@ -111,10 +111,7 @@ The ranges include clock uncertainty. A lower bound of zero reflects the limits 
 
 Use a Mac with Xcode 27.2 or later, two iPhone simulators running iOS 27 or later, Node.js 24.6.0 or later and LiveKit. Run commands from the repository root.
 
-```sh
-brew install livekit
-npm --prefix Backend ci
-```
+Install LiveKit with `brew install livekit`, then install the backend dependencies with `npm --prefix Backend ci`.
 
 ### With the Mac controller
 
@@ -126,20 +123,15 @@ Run `bash scripts/build-diagnostics-mac.sh`, then open `build/Current/SecureCom 
 
 ### With Terminal
 
-For a manual call, start the same backend directly. Use one command for the selected pair and leave that Terminal tab open.
+For a manual call, run the command for your pair from the repository root and leave that Terminal tab open. The [Terminal setup guide](docs/simulator-setup.md#terminal) also has copyable command blocks.
 
 **Default pair**
 
-```sh
-npm --prefix Backend start
-```
+`npm --prefix Backend start`
 
 **Second pair** (`iphone17` profile)
 
-```sh
-SC_SIMULATOR_PROFILE=iphone17 \
-npm --prefix Backend start
-```
+`SC_SIMULATOR_PROFILE=iphone17 npm --prefix Backend start`
 
 Both profiles share the same ports and keep separate enrollment records. Stop the running service before switching profiles or launchers. [Set up both simulators, find the correct codes and troubleshoot enrollment](docs/simulator-setup.md).
 
