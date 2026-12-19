@@ -1,0 +1,399 @@
+import AppKit
+import SwiftUI
+
+struct Device: Decodable, Identifiable {
+  let id, name, status: String
+  let os: String?
+  var label: String { name + (os.map { " · iOS " + $0 } ?? "") + " · " + status }
+}
+struct SimulatorPair: Decodable, Identifiable, Equatable {
+  let id, name, john, mark: String
+  func contains(_ key: String) -> Bool { key == john || key == mark }
+}
+struct Discovery: Decodable {
+  let devices: [Device]
+  let addresses: [String]
+}
+struct Visit: Decodable, Identifiable {
+  let launch, source, collection: String
+  let epoch, build, error, deletion: String?
+  let at: Double
+  let ack, contact, exit: Double?
+  let drops, seq: Int?
+  let receipt: Receipt?
+  let failed, withheld, attach: Bool?
+  var id: String { launch }
+  var label: String { source == "N" ? "Backend" : "iPhone " + source }
+  struct Receipt: Decodable {
+    let bytes, count, seq: Int
+    let clean, loss: Bool
+  }
+  func state(_ stopped: Bool) -> String {
+    if collection == "conflict" { return "Conflicting log copies · Review needed" }
+    if collection == "altered" { return "Mac copy missing or changed" }
+    if failed == true { return "Could not finish writing the log" }
+    if let receipt {
+      if !receipt.clean { return "Verified on Mac · Log ended unexpectedly" }
+      if receipt.loss { return "Verified on Mac · Some events are missing" }
+      return "Log verified on Mac"
+    }
+    if collection == "transferring" { return "Transfer started · Waiting for verification" }
+    if collection == "withheld" || (withheld == true && collection == "waiting") {
+      return "Logging stopped on the phone · Log not sent to Mac"
+    }
+    if exit != nil { return "Backend stopped · Log not verified" }
+    if collection == "recovery pending" { return "Log not verified · Recovery may be needed" }
+    if ack != nil { return "Stop confirmed · Waiting for the log" }
+    if stopped { return "Stop requested · Logging status unknown" }
+    guard let contact else { return "Waiting for logging to start" }
+    if Date.now.timeIntervalSince(Date(ms: contact)) > 20 {
+      return "Lost contact · Logging status unknown"
+    }
+    return source == "N" ? "Logging backend events" : "Logging app events"
+  }
+}
+extension Date {
+  init(ms: Double) { self.init(timeIntervalSince1970: ms / 1000) }
+}
+struct Revision: Decodable, Identifiable {
+  let revision, calls: Int
+  let out, coverage, digest: String
+  let live: Bool
+  let reviewed, deleted, ai: Bool?
+  var id: Int { revision }
+}
+struct Clip: Decodable {
+  let filename, epoch: String
+  let segment: Int
+}
+struct HistoryEntry: Decodable {
+  let event: String
+  let at: Double
+  let launch: String?
+}
+struct Run: Decodable, Identifiable {
+  let run, description, mode, destination, path: String
+  let start, until: Double
+  let stop: Double?
+  let number, bytes: Int
+  let launches: [Visit]
+  let unassigned, simulators: [String]?
+  let enrollment: String?
+  let revisions: [Revision]
+  let history: [HistoryEntry]
+  let collectorError: String?
+  let publishError, retired: Bool?
+  let clips: [Clip]?
+  var id: String { run }
+  var label: String { "Test " + String(format: "%04d", number) + " · " + run.prefix(8) }
+  var url: URL { URL(fileURLWithPath: path) }
+  var latest: Revision? { revisions.last { $0.deleted != true } }
+  var status: String {
+    latest?.coverage.capitalized ?? (stop == nil ? "Test in progress" : "Collecting logs")
+  }
+}
+struct Library: Decodable {
+  var runs = [Run]()
+  var available = 0
+  var ready = false
+  var serviceBuild, serviceBoot, serviceMode: String?
+  var pairs: [SimulatorPair]?
+  var serviceEnrollment: String?
+  var servicePort: Int?
+  var terminalBackend, serviceRecording, deviceHub: Bool?
+  var backendLabel: String {
+    guard let serviceMode else { return "Backend stopped" }
+    let pair = pairs?.first { $0.id == serviceEnrollment }
+    let name = serviceMode == "phone" ? "iPhone" : (pair?.name ?? "Simulator")
+    return name + (ready ? " backend running" : " backend unavailable")
+  }
+  var damaged = 0
+  var root = ""
+}
+struct ResultMessage: Decodable {
+  let run, error, build, version, prompt, path: String?
+  let names: [String]?
+  let running: Bool?
+}
+enum Bridge {
+  static let helper =
+    Bundle.main.url(
+      forResource: "controller", withExtension: "mjs", subdirectory: "DiagnosticsCollector")
+    ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().appending(path: "DiagnosticsCollector/controller.mjs")
+  @concurrent static func request(_ data: Data) async throws -> Data {
+    let task = Process()
+    let input = Pipe()
+    let output = Pipe()
+    let executable = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
+      FileManager.default.isExecutableFile(atPath: $0)
+    }
+    guard let executable else { throw CocoaError(.executableNotLoadable) }
+    task.executableURL = URL(fileURLWithPath: executable)
+    task.arguments = [helper.path]
+    task.standardInput = input
+    task.standardOutput = output
+    task.standardError = FileHandle.nullDevice
+    try task.run()
+    try input.fileHandleForWriting.write(contentsOf: data)
+    try input.fileHandleForWriting.close()
+    let result = try output.fileHandleForReading.readToEnd()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0, let result else {
+      throw CocoaError(.executableRuntimeMismatch)
+    }
+    return result
+  }
+}
+
+@MainActor @Observable final class Session {
+  var library = Library()
+  var selection: String?
+  var devices = [Device]()
+  var addresses = [String]()
+  var error: String?
+  var busy = false
+  var arrangingAllowed = DeviceHub.permitted
+  var preview: ResultMessage?
+  var previous: URL?
+  var external: URL?
+  var comparison: URL?
+  var selected: Run? { library.runs.first { $0.id == selection } }
+  var profile = "simulator"
+  var host = "127.0.0.1"
+  var first = ""
+  var second = ""
+  var note = ""
+  var pairs: [SimulatorPair] {
+    profile == "simulator" && simulatorPorts.approval == 8787 ? (library.pairs ?? []) : []
+  }
+  var chosenPair: SimulatorPair? {
+    pairs.first { $0.contains(first) || $0.contains(second) }
+  }
+  var enrollment: String { chosenPair?.id ?? "default" }
+  var pairAvailable: Bool {
+    guard let pair = chosenPair else { return true }
+    return [first, second].allSatisfy { key in
+      key.isEmpty || (pair.contains(key) && devices.contains { $0.id == key })
+    }
+  }
+  func selectPair(_ id: String) {
+    let pair = pairs.first { $0.id == id }
+    first = pair?.john ?? ""
+    second = pair?.mark ?? ""
+  }
+  func selectDevice(_ key: String, firstSlot: Bool) {
+    if let pair = pairs.first(where: { $0.contains(key) }), chosenPair != pair {
+      // Preserve the chosen slot when switching via an individual picker.
+      let peer = key == pair.john ? pair.mark : pair.john
+      first = firstSlot ? key : peer
+      second = firstSlot ? peer : key
+    } else {
+      if !key.isEmpty && chosenPair?.contains(key) == false { selectPair("") }
+      if firstSlot { first = key } else { second = key }
+    }
+  }
+  func chooseInitialPair() {
+    guard first.isEmpty, second.isEmpty, !devices.isEmpty,
+      let pair = pairs.first(where: { $0.id == library.serviceEnrollment }) ?? pairs.first,
+      [pair.john, pair.mark].allSatisfy({ id in devices.contains { $0.id == id } })
+    else { return }
+    selectPair(pair.id)
+  }
+  let simulatorPorts: (approval: Int, media: Int, udp: Int)
+  var simulatorAddress: String { "http://127.0.0.1:\(simulatorPorts.approval)" }
+  var approval: String
+
+  init(simulatorPorts: (Int, Int, Int) = (8787, 7880, 7882)) {
+    self.simulatorPorts = simulatorPorts
+    self.approval = "http://127.0.0.1:\(simulatorPorts.0)"
+  }
+  // A local development build can use the existing server without copying any service state.
+  var executable: String = {
+    let build = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    let root = build.deletingLastPathComponent()
+    let path = root.appending(path: "Backend/private/bin/livekit-server").path
+    guard build.lastPathComponent == "build",
+      FileManager.default.fileExists(atPath: root.appending(path: "SecureCom.xcodeproj").path),
+      FileManager.default.isExecutableFile(atPath: path)
+    else { return "" }
+    return path
+  }()
+  var backendProgress: String?
+  private var refreshID = 0
+  var minutes = 30
+  var together = true
+  var probes = false
+  var checked = [String: String]()
+
+  func invoke<T: Decodable>(_ input: [String: Any], as type: T.Type) async throws -> T {
+    let bytes = try await Bridge.request(JSONSerialization.data(withJSONObject: input))
+    if let issue = try JSONDecoder().decode(ResultMessage.self, from: bytes).error {
+      error =
+        switch issue {
+        case "port-busy":
+          "A backend port is busy. If you started SecureCom in Terminal, hang up and press Control-C there before starting it here."
+        case "project-backend-missing":
+          "Cannot find the project backend or its dependencies. Run npm ci --prefix Backend and rebuild Diagnostics from your SecureCom checkout."
+        case "select-livekit-server": "Choose the livekit-server executable under Call backend."
+        case "configure-phone-service":
+          "Add livekit.json, https-key.pem and https-cert.pem in the private phones folder."
+        case "approval-origin":
+          "Enter the HTTPS approval address with its port and no trailing slash."
+        case "backend-changed": "The backend changed. Check its current status before stopping it."
+        case "backend-already-recording":
+          "The backend is recording another test. Stop that test first."
+        case "wrong-enrollment", "invalid-enrollment":
+          "Choose two simulators that belong to the same enrollment profile."
+        case "different-backend-running":
+          "Hang up and stop the current backend before switching profiles or environments."
+        case "shutdown-unconfirmed":
+          "Backend shutdown could not be confirmed. Check service status and room cleanup."
+        case "backend-unavailable":
+          "The backend could not start. Check the service configuration and available ports."
+        default: issue.replacingOccurrences(of: "-", with: " ")
+        }
+      throw CancellationError()
+    }
+    return try JSONDecoder().decode(type, from: bytes)
+  }
+  func refresh() async {
+    refreshID += 1
+    let requested = refreshID
+    do {
+      let updated = try await invoke(["action": "status"], as: Library.self)
+      guard requested == refreshID else { return }
+      library = updated
+      arrangingAllowed = DeviceHub.permitted
+      if updated.pairs == nil {
+        error =
+          "An older Diagnostics helper is active. Finish any tests, quit Diagnostics and restart the Mac to update the helper."
+      }
+    } catch is CancellationError {} catch {
+      self.error =
+        "Cannot reach the local helper. Check Node 24.6 or newer and the private library."
+    }
+  }
+  func discover() async {
+    do {
+      let mode = profile
+      let discovery = try await invoke(["action": "devices", "mode": mode], as: Discovery.self)
+      guard profile == mode else { return }
+      devices = discovery.devices
+      addresses = discovery.addresses
+      chooseInitialPair()
+    } catch { self.error = "Xcode discovery unavailable. Check the selected toolchain." }
+  }
+  func check(_ key: String) {
+    Task {
+      do {
+        let r = try await invoke(
+          ["action": "check", "mode": profile, "key": key], as: ResultMessage.self)
+        checked[key] =
+          (r.running == true ? "Open · use attach" : "Ready to launch") + " · "
+          + (r.build.map { String($0.prefix(12)) } ?? r.version ?? "verify at join")
+      } catch { checked[key] = "Check installation and trust" }
+    }
+  }
+  var backendPort: Int { profile == "phone" ? (URL(string: approval)?.port ?? 8788) : simulatorPorts.approval }
+  var backendMatches: Bool {
+    library.serviceMode == profile
+      && (profile != "simulator" || (library.serviceEnrollment ?? "default") == enrollment)
+      && (library.servicePort == nil || library.servicePort == backendPort)
+  }
+  private var configuration: [String: Any] {
+    [
+      "mode": profile, "port": 18444, "approval": approval,
+      "enrollment": enrollment, "A": first, "B": second,
+      "ports": [backendPort, simulatorPorts.media, simulatorPorts.udp], "executable": executable,
+    ]
+  }
+  func startBackend() {
+    perform("startBackend", configuration)
+  }
+  func stopBackend(_ boot: String) {
+    perform("stopBackend", ["boot": boot])
+  }
+  func start() {
+    var input = configuration
+    input["host"] = host
+    input["minutes"] = minutes
+    input["description"] = note
+    input["together"] = together
+    input["deviceHub"] = profile == "simulator"
+    input["probes"] = probes
+    perform("start", input)
+  }
+  func perform(_ action: String, _ values: [String: Any] = [:]) {
+    guard !busy else { return }
+    if ["start", "startBackend", "launch"].contains(action), library.pairs == nil {
+      error = "The updated Diagnostics helper must be running before launching a test."
+      return
+    }
+    var input = values
+    input["action"] = action
+    if let selection { input["run"] = selection }
+    busy = true
+    error = nil
+    if action == "start" { backendProgress = "Starting test…" }
+    if action == "startBackend" { backendProgress = "Starting backend…" }
+    if action == "stopBackend" { backendProgress = "Stopping backend…" }
+    Task {
+      defer {
+        busy = false
+        backendProgress = nil
+      }
+      do {
+        let reply = try await invoke(input, as: ResultMessage.self)
+        if let run = reply.run {
+          selection = run
+          note = ""
+        }
+        if reply.prompt != nil { preview = reply }
+        await refresh()
+        guard let id = (reply.run ?? input["run"] as? String),
+          let run = library.runs.first(where: { $0.run == id }),
+          let ids = run.simulators, !ids.isEmpty else { return }
+        if action == "stop" && (input["closeWindows"] as? Bool) == true {
+          await manageWindows(ids, close: true)
+        } else if (action == "start" && input["together"] as? Bool == true
+          && run.launches.contains(where: { $0.source != "N" }))
+          || (action == "launch" && input["source"] as? String != "N") {
+          await manageWindows(ids, close: false)
+        }
+      } catch is CancellationError {
+        await refresh()
+      } catch {
+        self.error = "Action failed. Check Saved files for this test."
+        await refresh()
+      }
+    }
+  }
+  func manageWindows(_ ids: [String], close: Bool) async {
+    do {
+      let result = try await invoke(["action": "devices", "mode": "simulator"], as: Discovery.self)
+      if profile == "simulator" { devices = result.devices }
+      if close {
+        if library.runs.contains(where: { $0.stop == nil && !Set($0.simulators ?? []).isDisjoint(with: ids) }) {
+          error = "An active test still uses these phones. Their windows were left open."
+          return
+        }
+        error = await DeviceHub.close(ids, devices: result.devices)
+      } else {
+        error = await DeviceHub.show(ids, devices: result.devices)
+      }
+    } catch { self.error = "Device Hub windows could not be checked. Verify them manually." }
+  }
+  func selectFile(folder: Bool = false) -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = folder
+    panel.canChooseFiles = !folder
+    return panel.runModal() == .OK ? panel.url : nil
+  }
+  func load(_ action: String, _ fields: [String: Any] = [:]) {
+    guard let file = selectFile() else { return }
+    var args = fields
+    args["path"] = file.path
+    perform(action, args)
+  }
+}

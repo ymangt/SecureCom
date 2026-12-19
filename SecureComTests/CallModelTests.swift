@@ -6,6 +6,242 @@ import XCTest
 @testable import SecureCom
 
 final class CallModelTests: XCTestCase {
+    #if DEBUG
+    @MainActor
+    func testBoundedBurstAndLateOwner() async throws {
+        let prior = Diagnostics.current
+        defer { Diagnostics.current=prior }
+        for capacity in [16,64,128,256] {
+            let folder=URL.temporaryDirectory.appending(path:UUID().uuidString)
+            let log=try XCTUnwrap(Diagnostics(run:String(repeating:"b",count:32),source:"A",directory:folder,capacity:capacity))
+            Diagnostics.current=log
+            Diagnostics.$owningEpoch.withValue("old") {
+                Diagnostics.current?.record(.tap,.end)
+            }
+            for _ in 0..<100 { log.nextMarker() }
+            log.stop()
+            await log.drain()
+            XCTAssertEqual(log.mark,100)
+            if capacity>=128 { XCTAssertEqual(log.drops,0) }
+            else { XCTAssertGreaterThan(log.drops,0) }
+            let bytes=try Data(contentsOf:folder.appending(path:"A-\(log.epoch).ndjson"))
+            XCTAssertFalse(String(decoding:bytes,as:UTF8.self).contains("\"tap\""))
+            try FileManager.default.removeItem(at:folder)
+        }
+    }
+
+    @MainActor
+    func testControllerCosts() async throws {
+        guard let folder=ProcessInfo.processInfo.environment["SC_BENCH"] else { throw XCTSkip("Run with the private benchmark collector") }
+        let dir=URL(fileURLWithPath:folder)
+        let tickets=try JSONDecoder().decode([CollectionTicket].self,from:Data(contentsOf:dir.appending(path:"tickets.json")))
+        guard tickets.count == 44 else { return XCTFail("Expected two control tickets in each of 22 blocks") }
+        var index=0
+        let original=Diagnostics.current
+        defer { Diagnostics.current=original }
+        var rows=[[String:Double]]()
+        func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds)/1e6 }
+        func cpu() -> Double { Double(clock())*1000/Double(CLOCKS_PER_SEC) }
+        for block in 0..<22 {
+            for arm in (block.isMultiple(of:2) ? [0,1,3,2] : [2,3,1,0]) {
+                let ticket=tickets[arm >= 2 ? index : 0]
+                if arm>=2 { index+=1 }
+                let room=AudioRoomStub()
+                let audio=CallAudio { room }
+                let fixture=try CallFixture(client:audio)
+                defer { fixture.clear() }
+                fixture.backend.localApproved=false
+                let model=fixture.model
+                await model.refresh()
+                var row=["arm":Double(arm)]
+                let log=arm==0 ? nil : Diagnostics(run:arm>=2 ? ticket.run : UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased(),source:"A",server:ticket.approval,epoch:arm>=2 ? ticket.epoch : nil)
+                Diagnostics.current=log
+                if let log {
+                    try await waitUntil { log.ready || log.failed }
+                    XCTAssertFalse(log.failed)
+                }
+                var wire:DiagnosticTransfer?
+                if arm>=2, let log {
+                    let client=DiagnosticTransfer(ticket)
+                    wire=client
+                    let start=now()
+                    let health=Health(state:"recording",build:log.build,mode:"simulator",seq:log.sequence,drops:log.drops)
+                    _ = try await client.control(health)
+                    row["control"]=now()-start
+                    let beforeProbes = now()
+                    log.invitation = ticket
+                    log.calibrate()
+                    await log.probeTask?.value
+                    row["probes"]=now()-beforeProbes
+                }
+                let active=Diagnostics.current
+                let c=cpu(), begin=now()
+                await model.approve()
+                row["approval"]=now()-begin
+                XCTAssertTrue(model.localApprovalVerified)
+                let attempt=try XCTUnwrap(model.audioAttempt)
+                let worker=Task { await model.runAudio(attempt) }
+                try await waitUntil { room.capturing }
+                fixture.backend.offline=true
+                let end=now()
+                await model.endCall()
+                while !room.inputBlocked && now()-end<1000 { await Task.yield() }
+                row["input"]=now()-end
+                XCTAssertTrue(room.inputBlocked)
+                await worker.value
+                try await waitUntil { audio.stopState==nil }
+                let scheduling=now()
+                await Task.yield()
+                row["yield"]=now()-scheduling
+                row["cpu"]=cpu()-c
+                let sealing=now()
+                active?.stop(.remote)
+                await active?.drain()
+                row["seal"]=now()-sealing
+                row["drainedCPU"]=cpu()-c
+                row["drops"]=Double(active?.drops ?? 0)
+                if let active {
+                    XCTAssertFalse(active.failed)
+                    XCTAssertEqual(active.drops,0)
+                    let raw = try Data(contentsOf:active.epochFile)
+                    row["bytes"]=Double(raw.count)
+                    if arm>=2 {
+                        let events = try raw.split(separator:10).map { try JSONDecoder().decode(RunEvent.self,from:$0) }
+                        XCTAssertEqual(events.filter{$0.kind == .response && $0.route == .calibrate && $0.status == 204}.count,3)
+                    }
+                    if let wire, arm==3 {
+                        let start=now()
+                        let status=try await wire.control(Health(state:"recording",build:active.build,mode:"simulator",seq:active.sequence,drops:0))
+                        let command=try XCTUnwrap(status.command)
+                        _ = try await wire.control(Health(state:"ack",command:command))
+                        _ = try await wire.transfer(active.epochFile,command:command)
+                        row["upload"]=now()-start
+                    }
+                    await active.deleteRun()
+                }
+                wire?.cancel()
+                var usage=rusage()
+                getrusage(RUSAGE_SELF,&usage)
+                row["peakMB"]=Double(usage.ru_maxrss)/1e6
+                if block>=2 { rows.append(row) }
+                Diagnostics.current=nil
+            }
+        }
+        try JSONEncoder().encode(rows).write(to:dir.appending(path:"results.json"),options:.atomic)
+    }
+
+    @MainActor
+    private func captured(_ body: () async throws -> Void) async throws -> [[String: Any]] {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let log = try XCTUnwrap(Diagnostics(run: String(repeating: "a", count: 32), source: "A", directory: dir))
+        let prior = Diagnostics.current
+        Diagnostics.current = log
+        defer {
+            log.stop()
+            Diagnostics.current = prior
+            try? FileManager.default.removeItem(at: dir)
+        }
+        try await body()
+        log.stop()
+        await log.drain()
+        XCTAssertFalse(log.failed)
+        XCTAssertEqual(log.drops, 0)
+        let url = dir.appending(path: "A-\(log.epoch).ndjson")
+        let data = try Data(contentsOf: url)
+        let text = String(decoding: data, as: UTF8.self)
+        for secret in ["test-enrollment", "test-room-access", "approved-call", "FAKE-SECRET", "example.test", "test-session"] {
+            XCTAssertFalse(text.contains(secret))
+        }
+        let events = try data.split(separator: 10).map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]) }
+        XCTAssertEqual(events.first?["kind"] as? String, "begin")
+        XCTAssertEqual(events.last?["kind"] as? String, "end")
+        XCTAssertEqual(events.compactMap { $0["seq"] as? Int }, Array(1...events.count))
+        return events
+    }
+
+    @MainActor
+    func testEvidenceSurvivesLostApprovalAndStalePollWithoutChangingTrace() async throws {
+        let events = try await captured {
+            let fixture = try CallFixture()
+            defer { fixture.clear() }
+            let model = fixture.model, backend = fixture.backend
+            backend.localApproved = false
+            await model.refresh()
+            backend.beforeApprovalResponse = { try? await Task.sleep(for: .milliseconds(30)) }
+            await model.approve()
+            XCTAssertTrue(model.localApprovalVerified)
+            backend.confirmHangUp = true
+            backend.beforeStateResponse = { await model.endCall() }
+            await model.refresh()
+            XCTAssertTrue(model.state.ended)
+            model.trace.clear()
+            XCTAssertTrue(model.trace.entries.isEmpty)
+        }
+        let approval = events.filter { $0["route"] as? String == "approve" }
+        XCTAssertEqual(approval.compactMap { $0["kind"] as? String }, ["send", "transport"])
+        XCTAssertEqual(try XCTUnwrap(approval.first?["req"] as? String), approval.last?["req"] as? String)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(approval.last?["ms"] as? Double) - (approval.first?["ms"] as? Double ?? 0), 25)
+        XCTAssertTrue(events.contains { $0["reason"] as? String == "generation" })
+        XCTAssertTrue(events.contains { $0["kind"] as? String == "applied" && $0["required"] as? String == "verified" })
+    }
+
+    @MainActor
+    func testCaptureSeesDiscardedAuthenticationAndInterruptedPublish() async throws {
+        let events = try await captured {
+            let room = AudioRoomStub()
+            room.pauseAt = .publish
+            let audio = CallAudio { room }
+            let fixture = try CallFixture(client: audio)
+            defer { fixture.clear() }
+            let model = fixture.model, backend = fixture.backend
+            backend.localApproved = false
+            await model.refresh()
+            fixture.identity.duringAuthentication = { backend.ended = true }
+            await model.approve()
+            XCTAssertEqual(fixture.identity.signatures, 0)
+            backend.callID = "FAKE-SECRET"
+            backend.ended = false
+            backend.localApproved = true
+            await model.refresh()
+            model.joinAudio()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            let join = Task { await model.runAudio(attempt) }
+            try await waitUntil { room.paused }
+            backend.offline = true
+            await model.endCall()
+            try await waitUntil { room.inputBlocked }
+            room.resume()
+            await join.value
+            try await waitUntil { audio.stopState == nil }
+            let relaunched = CallModel(audio: AudioClientSpy(), defaults: fixture.defaults,
+                                       identity: fixture.identity, requestData: backend.response)
+            backend.offline = false
+            await relaunched.refresh()
+            XCTAssertNil(relaunched.audioAttempt)
+        }
+        let kinds = events.compactMap { $0["kind"] as? String }
+        for kind in ["revalidate", "discarded", "cancel", "suspend", "publish", "stopped", "restoredEnd"] {
+            XCTAssertTrue(kinds.contains(kind), kind)
+        }
+        XCTAssertLessThan(try XCTUnwrap(kinds.firstIndex(of: "suspend")), try XCTUnwrap(kinds.lastIndex(of: "publish")))
+        let owners = events.filter { ["suspend","publish","stopped"].contains($0["kind"] as? String ?? "") }
+        XCTAssertEqual(Set(owners.compactMap { $0["op"] as? Int }).count, 1)
+    }
+
+    @MainActor
+    func testCaptureRefusesBadRunAndSurfacesWriterFailure() async throws {
+        XCTAssertNil(Diagnostics(run: "FAKE-SECRET", source: "A"))
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let log = try XCTUnwrap(Diagnostics(run: String(repeating: "a", count: 32), source: "B", directory: file))
+        await log.drain()
+        XCTAssertTrue(log.failed)
+        var request = URLRequest(url: URL(string: "https://example.test")!)
+        XCTAssertNil(log.link(&request))
+    }
+    #endif
+
     @MainActor
     func testGuidanceTracksWhoseApprovalIsNeededAndSuppressesStaleInstructions() async throws {
         let fixture = try CallFixture()

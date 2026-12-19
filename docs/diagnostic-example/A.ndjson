@@ -1,0 +1,4 @@
+{"v":1,"run":"0123456789abcdef0123456789abcdef","source":"A","epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":1,"wall":1700000000000,"ms":0,"kind":"begin","build":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","os":"1.0","mode":"fixture"}
+{"v":1,"run":"0123456789abcdef0123456789abcdef","source":"A","epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":2,"wall":1700000000100,"ms":100,"kind":"send","req":"111111111111111111111111","route":"approve","call":"acacacacacacacacacacacac"}
+{"v":1,"run":"0123456789abcdef0123456789abcdef","source":"A","epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":3,"wall":1700000000155,"ms":155,"kind":"transport","req":"111111111111111111111111","route":"approve","call":"acacacacacacacacacacacac","reason":"timeout"}
+{"v":1,"run":"0123456789abcdef0123456789abcdef","source":"A","epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":4,"wall":1700000000300,"ms":300,"kind":"end","drops":0}

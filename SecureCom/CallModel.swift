@@ -46,7 +46,7 @@ struct Enrollment: Codable {
     let ecdsaEnrolled: Bool
 }
 
-nonisolated enum SignatureResult: String, Decodable {
+nonisolated enum SignatureResult: String, Codable {
     case pending, verified, invalid, missing, expired, unavailable, notChecked
 
     var title: String {
@@ -76,6 +76,14 @@ nonisolated struct CallState: Decodable {
     var roomAccess = false
     var roomClosurePending: Bool?
     var participantRemovalPending: Bool?
+    #if DEBUG
+    // Local correlation is never decoded from the server.
+    var observationID: String?
+    var observationEpoch: String?
+    private enum CodingKeys: String, CodingKey {
+        case callID, initiator, ended, termination, results, roomAccess, roomClosurePending, participantRemovalPending
+    }
+    #endif
 }
 
 private nonisolated struct Challenge: Decodable {
@@ -201,6 +209,9 @@ final class CallModel {
         if let data = defaults.data(forKey: Self.localEndKey) {
             localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
         }
+        #if DEBUG
+        if let localEnd { Diagnostics.current?.record(.restoredEnd, call: localEnd.callID) { $0.termination = localEnd.action } }
+        #endif
         self.enrollment = enrollment
         checkInstallation()
         #if DEBUG
@@ -214,8 +225,14 @@ final class CallModel {
     func checkInstallation() {
         guard enrollment == nil, !busy else { return }
         do {
+            #if DEBUG
+            Diagnostics.current?.record(.installation, .started)
+            #endif
             enrollment = try identity.enrollment()
             if enrollment == nil { try identity.checkEligibility() }
+            #if DEBUG
+            Diagnostics.current?.record(.installation, enrollment == nil ? .absent : .restored) { $0.slot = enrollment.map { $0.person == .john ? 1 : 2 } }
+            #endif
             installationIssue = nil
             if enrollment != nil {
                 code = ""
@@ -225,6 +242,9 @@ final class CallModel {
                 #endif
             }
         } catch {
+            #if DEBUG
+            Diagnostics.current?.record(.installation, Diagnostics.error(error))
+            #endif
             installationIssue = error as? IdentityError ?? .storage
         }
     }
@@ -304,9 +324,30 @@ final class CallModel {
 
     var needsAudioJoin: Bool { audioAuthorized && audioIntentCallID != state.callID }
 
+    #if DEBUG
+    private func recordIntent(_ reason: Cause) {
+        Diagnostics.current?.record(.intent, reason, call: state.callID) {
+            $0.fresh = hasCurrentState
+            $0.intent = audioIntentCallID != nil
+            $0.revision = callRevision
+        }
+    }
+    #endif
+
     func joinAudio() {
-        guard hasCurrentState, !busy, needsAudioJoin, audio.stopState == nil else { return }
+        #if DEBUG
+        recordIntent(.join)
+        #endif
+        guard hasCurrentState, !busy, needsAudioJoin, audio.stopState == nil else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         recordTrace(.device, "Join Audio tapped")
+        #if DEBUG
+        Diagnostics.current?.record(.audioIntent, .explicit, call: state.callID)
+        #endif
         audioIntentCallID = state.callID
     }
 
@@ -332,9 +373,36 @@ final class CallModel {
     }
 
     func runAudio(_ attempt: AudioAttempt) async {
-        do { try await waitForForeground() } catch { return }
-        guard !Task.isCancelled, attempt == audioAttempt else { return }
+        #if DEBUG
+        if let log = Diagnostics.current {
+            await log.withOperation {
+                log.record(.operation, .join, call: attempt.callID) { $0.attempt = attempt.retry }
+                await runAudioAttempt(attempt)
+                log.record(.completed, .join, call: attempt.callID) { $0.attempt = attempt.retry }
+            }
+            return
+        }
+        #endif
+        await runAudioAttempt(attempt)
+    }
+
+    private func runAudioAttempt(_ attempt: AudioAttempt) async {
+        do { try await waitForForeground() } catch {
+            #if DEBUG
+            Diagnostics.current?.record(.discarded, .foreground, call: attempt.callID)
+            #endif
+            return
+        }
+        guard !Task.isCancelled, attempt == audioAttempt else {
+            #if DEBUG
+            Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .revision, call: attempt.callID)
+            #endif
+            return
+        }
         guard hasCurrentState else {
+            #if DEBUG
+            Diagnostics.current?.record(.audioIntent, .stale, call: attempt.callID)
+            #endif
             audioIntentCallID = nil
             return
         }
@@ -361,7 +429,15 @@ final class CallModel {
     }
 
     func retryAudio() {
-        guard hasCurrentState, audioAttempt != nil else { return }
+        #if DEBUG
+        recordIntent(.retry)
+        #endif
+        guard hasCurrentState, audioAttempt != nil else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         #if DEBUG
         trace.resetAudio()
         #endif
@@ -371,12 +447,40 @@ final class CallModel {
     }
 
     func retryMicrophoneStop() {
-        guard audio.stopState == .unconfirmed else { return }
+        #if DEBUG
+        recordIntent(.retryStop)
+        #endif
+        guard audio.stopState == .unconfirmed else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         audio.stop()
     }
 
     func register() async {
-        guard enrollment == nil, !busy, installationIssue == nil else { return }
+        #if DEBUG
+        if let log = Diagnostics.current {
+            await log.withOperation {
+                await registerIntent()
+            }
+            return
+        }
+        #endif
+        await registerIntent()
+    }
+
+    private func registerIntent() async {
+        #if DEBUG
+        recordIntent(.register)
+        #endif
+        guard enrollment == nil, !busy, installationIssue == nil else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         checkInstallation()
         guard enrollment == nil, installationIssue == nil else { return }
         await perform(.register) {
@@ -385,6 +489,9 @@ final class CallModel {
             guard let url = URL(string: address), Self.allowedServer(url) else {
                 throw ServiceError(error: "Enter a valid approval server address.")
             }
+            #if DEBUG
+            Diagnostics.current?.record(.binding, .submitted) { $0.slot = submittedPerson == .john ? 1 : 2 }
+            #endif
             let publicKey = try identity.mlDsaPublicKey()
             var body = [
                 "user": submittedPerson.rawValue,
@@ -406,21 +513,64 @@ final class CallModel {
             #if DEBUG
             trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
             #endif
+            #if DEBUG
+            Diagnostics.current?.record(.binding, .saved) { $0.slot = registered.person == .john ? 1 : 2 }
+            #endif
             enrollment = registered
             code = ""
         }
     }
 
     func start() async {
-        guard hasCurrentState, !active else { return }
+        #if DEBUG
+        if let log = Diagnostics.current {
+            await log.withOperation {
+                await startIntent()
+            }
+            return
+        }
+        #endif
+        await startIntent()
+    }
+
+    private func startIntent() async {
+        #if DEBUG
+        recordIntent(.start)
+        #endif
+        guard hasCurrentState, !active else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         await perform(.start) {
             updateState(try await request("call"), startedHere: true)
         }
     }
 
     func approve() async {
+        #if DEBUG
+        if let log = Diagnostics.current {
+            await log.withOperation {
+                await approveIntent()
+            }
+            return
+        }
+        #endif
+        await approveIntent()
+    }
+
+    private func approveIntent() async {
+        #if DEBUG
+        recordIntent(.approve)
+        #endif
         guard hasCurrentState, active, !localApprovalVerified, !awaitingEndConfirmation,
-              let callID = state.callID, let enrollment else { return }
+              let callID = state.callID, let enrollment else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         await perform(.approve, step: .approval) {
             let revision = callRevision
             let background = backgroundRevision
@@ -437,6 +587,12 @@ final class CallModel {
             }
             #endif
             let challenge: Challenge = try await request("challenge", body: ["callID": callID])
+            #if DEBUG
+            Diagnostics.current?.record(.challenge, call: callID) {
+                if challenge.expires > 0 { $0.deadline = Int(exactly: challenge.expires) }
+                $0.challenge = Diagnostics.current?.alias(challenge.challengeID)
+            }
+            #endif
             try await waitForForeground()
             guard stillPending(), hasCurrentState else { throw CancellationError() }
             #if DEBUG
@@ -449,7 +605,13 @@ final class CallModel {
                 try await self.waitForForeground()
                 guard stillPending() else { throw CancellationError() }
                 // The peer may have ended the call while Face ID was waiting.
+                #if DEBUG
+                Diagnostics.current?.record(.revalidate, .started, call: callID)
+                #endif
                 await self.refresh()
+                #if DEBUG
+                Diagnostics.current?.record(.revalidate, stillPending() && self.hasCurrentState && !Task.isCancelled ? .success : .stale, call:callID)
+                #endif
                 guard stillPending(), self.hasCurrentState, !Task.isCancelled else { throw CancellationError() }
             }) {
                 #if DEBUG
@@ -457,6 +619,14 @@ final class CallModel {
                 #endif
             }
             guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
+            #if DEBUG
+            Diagnostics.current?.record(.signatureBytes, .required, call: callID) { $0.bytes = signatures.mlDsa.count }
+            if let optional = signatures.ecdsa {
+                Diagnostics.current?.record(.signatureBytes, .optional, call: callID) { $0.bytes = optional.count }
+            } else {
+                Diagnostics.current?.record(.signatureBytes, .unavailable, call: callID)
+            }
+            #endif
             recordTrace(.device, "ML-DSA-65 signature · \(signatures.mlDsa.count) bytes")
             var body = [
                 "callID": callID, "challengeID": challenge.challengeID,
@@ -467,23 +637,52 @@ final class CallModel {
                 body["ecdsaSignature"] = ecdsa.base64EncodedString()
             }
             // A lost response may be confirmed later by polling this same call.
+            #if DEBUG
+            Diagnostics.current?.record(.audioIntent, .automatic, call: callID)
+            #endif
             audioIntentCallID = callID
             updateState(try await request("approve", body: body))
         }
     }
 
     func endCall() async {
-        guard active, let callID = state.callID else { return }
+        #if DEBUG
+        if let log = Diagnostics.current {
+            await log.withOperation {
+                await endCallIntent()
+            }
+            return
+        }
+        #endif
+        await endCallIntent()
+    }
+
+    private func endCallIntent() async {
+        #if DEBUG
+        recordIntent(.end)
+        #endif
+        guard active, let callID = state.callID else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
+            #endif
+            return
+        }
         let action = endAction
         await perform(.end(action)) {
             let end = LocalCallEnd(callID: callID, action: action)
             #if DEBUG
             trace.resetAudio()
             #endif
+            #if DEBUG
+            Diagnostics.current?.record(.binding, .end, call: callID) { $0.termination = action }
+            #endif
             localEnd = end
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
             audioIntentCallID = nil
             audio.stop()
+            #if DEBUG
+            Diagnostics.current?.record(.audioIntent, .cleared, call: callID)
+            #endif
             submittingEnd = true
             defer { submittingEnd = false }
             updateState(try await request("hangup", body: [
@@ -497,6 +696,10 @@ final class CallModel {
 
     func sceneChanged(_ newPhase: ScenePhase) {
         guard phase != newPhase else { return }
+        #if DEBUG
+        if newPhase == .active && phase == .background { Diagnostics.current?.calibrate() }
+        Diagnostics.current?.record(.scene, newPhase == .active ? .active : newPhase == .background ? .background : .inactive, call: state.callID)
+        #endif
         phase = newPhase
         stateGeneration += 1
         needsForegroundCheck = true
@@ -511,6 +714,9 @@ final class CallModel {
             if audioIntentCallID != nil && currentAudio?.microphonePublished != true && !hadPeerAudio {
                 audioIntentCallID = nil
                 audio.stop()
+                #if DEBUG
+                Diagnostics.current?.record(.audioIntent, .background, call: state.callID)
+                #endif
             }
         }
     }
@@ -522,6 +728,10 @@ final class CallModel {
 
     private func waitForForeground() async throws {
         if phase != .active || needsForegroundCheck {
+            #if DEBUG
+            Diagnostics.current?.record(.wait, .foreground)
+            defer { Diagnostics.current?.record(.resume, .foreground) }
+            #endif
             let background = backgroundRevision
             let ready = Observations {
                 self.phase == .background || self.backgroundRevision != background ||
@@ -536,8 +746,14 @@ final class CallModel {
     func poll(_ id: Int) async {
         while !Task.isCancelled && pollID == id {
             if needsForegroundCheck || !busy { await refresh() }
+            #if DEBUG
+            Diagnostics.current?.record(.wait, .poll) { $0.count = id }
+            #endif
             do { try await Task.sleep(for: .seconds(1)) }
-            catch { break }
+            catch { return }
+            #if DEBUG
+            Diagnostics.current?.record(.resume, .poll) { $0.count = id }
+            #endif
         }
     }
 
@@ -547,14 +763,33 @@ final class CallModel {
         let generation = stateGeneration
         do {
             let updated: CallState = try await request("state")
-            guard !Task.isCancelled, generation == stateGeneration else { return }
+            guard !Task.isCancelled, generation == stateGeneration else {
+                #if DEBUG
+                Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .generation) {
+                    $0.generation = generation
+                    $0.revision = stateGeneration
+                }
+                #endif
+                return
+            }
             needsForegroundCheck = false
             updateState(updated)
         } catch {
-            guard !Task.isCancelled, generation == stateGeneration else { return }
+            guard !Task.isCancelled, generation == stateGeneration else {
+                #if DEBUG
+                Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .generation) {
+                    $0.generation = generation
+                    $0.revision = stateGeneration
+                }
+                #endif
+                return
+            }
             needsForegroundCheck = false
             let issue = userMessage(error)
             if connectionIssue != issue { recordTrace(.device, "Couldn’t refresh call status") }
+            #if DEBUG
+            Diagnostics.current?.record(.stale, Diagnostics.error(error), call: state.callID)
+            #endif
             connectionIssue = issue
         }
     }
@@ -562,7 +797,16 @@ final class CallModel {
     private func perform(
         _ action: CallAction, step: CallActivityStep? = nil, _ operation: () async throws -> Void
     ) async {
-        guard !busy, !Task.isCancelled else { return }
+        guard !busy, !Task.isCancelled else {
+            #if DEBUG
+            Diagnostics.current?.record(.refused, busy ? .busy : .canceled)
+            #endif
+            return
+        }
+        #if DEBUG
+        Diagnostics.current?.record(.operation, .started, call: state.callID)
+        defer { Diagnostics.current?.record(.completed) }
+        #endif
         let revision = callRevision
         let background = backgroundRevision
         busy = true
@@ -573,6 +817,14 @@ final class CallModel {
         recordTrace(.device, "\(action.title) tapped", step: step)
         do { try await operation() }
         catch {
+            #if DEBUG
+            Diagnostics.current?.record(.failed, Diagnostics.error(error))
+            if Task.isCancelled || error is CancellationError || revision != callRevision {
+                Diagnostics.current?.record(.discarded, revision != callRevision ? .revision : .canceled)
+            } else if case .approve = action, background != backgroundRevision {
+                Diagnostics.current?.record(.discarded, .background)
+            }
+            #endif
             guard !Task.isCancelled, !(error is CancellationError), revision == callRevision else { return }
             if case .approve = action, background != backgroundRevision { return }
             if case .register = action, let issue = error as? IdentityError {
@@ -630,6 +882,16 @@ final class CallModel {
         // Older servers omit this field. An ended call alone doesn't confirm media cleanup.
         if changedCall { closureUnconfirmed = false }
         if let pending = updated.roomClosurePending { closureUnconfirmed = pending }
+        #if DEBUG
+        Diagnostics.current?.record(.applied, call: updated.callID) { event in
+            event.state(updated, person: enrollment?.person)
+            event.appliedRequest = updated.observationEpoch == event.epoch ? updated.observationID : nil
+            event.revision = callRevision
+            event.generation = stateGeneration
+            event.fresh = hasCurrentState
+            event.intent = audioIntentCallID != nil
+        }
+        #endif
         guard let failedAction else { return }
         let resolved: Bool
         switch failedAction {
@@ -768,7 +1030,41 @@ final class CallModel {
         #if DEBUG
         let started = ContinuousClock.now
         #endif
+        #if DEBUG
+        let log = Diagnostics.current
+        let link = log?.link(&request, server: server)
+        let original = body["callID"] ?? (route == "state" ? state.callID : nil)
+        let generation = stateGeneration
+        func stamp(_ kind: RunEventKind, _ reason: Cause? = nil, status: Int? = nil, bytes: Int? = nil,
+                   result: CallState? = nil) {
+            log?.record(kind, reason, call: result == nil ? original : result?.callID) {
+                $0.route = Endpoint(rawValue: route) ?? .other
+                $0.req = link
+                $0.status = status
+                $0.bytes = bytes
+                $0.generation = generation
+                $0.revision = revision
+                if let result { $0.state(result, person: enrollment?.person) }
+            }
+        }
+        stamp(.send, bytes: encodedBody.count)
+        let data: Data, response: URLResponse
+        do { (data, response) = try await requestData(request) }
+        catch {
+            stamp(.transport, Diagnostics.error(error))
+            throw error
+        }
+        stamp(.response, status: (response as? HTTPURLResponse)?.statusCode, bytes: data.count)
+        if Task.isCancelled { stamp(.discarded, .canceled) }
+        else if route != "register" && route != "state" {
+            if revision != callRevision { stamp(.discarded, .revision) }
+            else if (route == "challenge" || route == "approve") && background != backgroundRevision {
+                stamp(.discarded, .background)
+            }
+        }
+        #else
         let (data, response) = try await requestData(request)
+        #endif
         try Task.checkCancellation()
         if route != "register" && route != "state" {
             guard revision == callRevision else { throw CancellationError() }
@@ -787,7 +1083,23 @@ final class CallModel {
             throw (try? JSONDecoder().decode(ServiceError.self, from: data))
                 ?? ServiceError(error: "The approval service did not accept the request.")
         }
-        return try JSONDecoder().decode(Value.self, from: data)
+        let value: Value
+        do { value = try JSONDecoder().decode(Value.self, from: data) }
+        catch {
+            #if DEBUG
+            stamp(.failed, .decode)
+            #endif
+            throw error
+        }
+        #if DEBUG
+        stamp(.decoded, result: value as? CallState)
+        if let link, var state = value as? CallState {
+            state.observationID = link
+            state.observationEpoch = log?.epoch
+            if let correlated = state as? Value { return correlated }
+        }
+        #endif
+        return value
     }
 
     static func allowedServer(_ url: URL) -> Bool {

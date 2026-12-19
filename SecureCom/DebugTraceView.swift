@@ -8,9 +8,12 @@ struct RecentCallActivity: View {
     var body: some View {
         Section {
             Button(action: openFullTrace) {
-                Label("Full Trace", systemImage: "list.bullet.rectangle")
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack {
+                    Image(systemName: "list.bullet.rectangle").accessibilityHidden(true)
+                    Text("Full Trace").fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .accessibilityIdentifier("full-trace")
             if trace.recentEntries.isEmpty {
@@ -67,7 +70,7 @@ struct FullCallTrace: View {
                     }
                 }
             }
-            .navigationTitle("Debug Trace")
+            .navigationTitle(Diagnostics.current?.finished == false ? "Trace · log active" : "Debug Trace")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

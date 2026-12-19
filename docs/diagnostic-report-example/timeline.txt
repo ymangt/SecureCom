@@ -1,0 +1,25 @@
+Local +ms, aligned Node epoch bounds in ms. ? marks a competing possible next event. Display order alone is not evidence.
+B/bbbbbbbbbb/1 +0 N/cccccccccc [-4.038,3.038] ? begin build=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd mode=fixture os=1.0
+A/aaaaaaaaaa/1 +0 unaligned ? begin build=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd mode=fixture os=1.0
+N/cccccccccc/1 +0 N/cccccccccc [0,0] ? begin build=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd mode=fixture os=1.0
+A/aaaaaaaaaa/2 +100 unaligned ? send call=acacacacacacacacacacacac req=111111111111111111111111 route=approve
+N/cccccccccc/2 +102 N/cccccccccc [102,102] ? receipt label=A link=linked op=2 req=111111111111111111111111 route=approve
+N/cccccccccc/3 +103 N/cccccccccc [103,103] ? auth label=A link=linked op=2 req=111111111111111111111111 route=approve slot=1
+N/cccccccccc/4 +104 N/cccccccccc [104,104] ? decision call=acacacacacacacacacacacac label=A link=linked op=2 optional=unavailable req=111111111111111111111111 required=verified route=approve
+N/cccccccccc/5 +105 N/cccccccccc [105,105] ? approved call=acacacacacacacacacacacac deadline=1700000060105 durationMs=60000 granted=false label=A link=linked op=2 req=111111111111111111111111 route=approve
+N/cccccccccc/6 +106 N/cccccccccc [106,106] ? snapshot call=acacacacacacacacacacacac ended=false granted=false label=A link=linked op=2 peerRequired=pending req=111111111111111111111111 required=verified route=approve
+N/cccccccccc/7 +107 N/cccccccccc [107,107] ? reply label=A link=linked op=2 req=111111111111111111111111 route=approve status=200
+N/cccccccccc/8 +108 N/cccccccccc [108,108] ? finish label=A link=linked op=2 req=111111111111111111111111 route=approve status=200
+A/aaaaaaaaaa/3 +155 unaligned ? transport call=acacacacacacacacacacacac reason=timeout req=111111111111111111111111 route=approve
+B/bbbbbbbbbb/2 +180 N/cccccccccc [175.998,183.002] ? send call=acacacacacacacacacacacac req=222222222222222222222222 route=state
+N/cccccccccc/9 +182 N/cccccccccc [182,182] ? receipt label=B link=linked op=9 req=222222222222222222222222 route=state
+N/cccccccccc/10 +183 N/cccccccccc [183,183] ? auth label=B link=linked op=9 req=222222222222222222222222 route=state slot=2
+N/cccccccccc/11 +186 N/cccccccccc [186,186] ? snapshot call=acacacacacacacacacacacac ended=false granted=false label=B link=linked op=9 peerRequired=pending req=222222222222222222222222 required=verified route=state
+N/cccccccccc/12 +187 N/cccccccccc [187,187] ? reply label=B link=linked op=9 req=222222222222222222222222 route=state status=200
+N/cccccccccc/13 +188 N/cccccccccc [188,188] ? finish label=B link=linked op=9 req=222222222222222222222222 route=state status=200
+B/bbbbbbbbbb/3 +190 N/cccccccccc [185.996,193.004] ? response req=222222222222222222222222 route=state status=200
+B/bbbbbbbbbb/4 +191 N/cccccccccc [186.995,194.005] ? decoded call=acacacacacacacacacacacac ended=false granted=false peerRequired=verified req=222222222222222222222222 required=pending route=state
+B/bbbbbbbbbb/5 +192 N/cccccccccc [187.995,195.005] ? applied appliedRequest=222222222222222222222222 call=acacacacacacacacacacacac ended=false granted=false peerRequired=verified required=pending
+B/bbbbbbbbbb/6 +300 N/cccccccccc [295.974,303.026] ? end drops=0
+A/aaaaaaaaaa/4 +300 unaligned ? end drops=0
+N/cccccccccc/14 +300 N/cccccccccc [300,300]  end drops=0

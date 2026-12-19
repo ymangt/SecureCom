@@ -1,0 +1,32 @@
+# Signed-device verification ledger
+
+**No physical run or deployment has occurred.** Every item below is open. The [simulator record](diagnostics-experiments.md) describes the evidence already available. Use this checklist only under separate authorization. Record the test number, prefix, build digests, operator observations and pass, fail or unknown for each item.
+
+## Before enrollment
+
+- [ ] Select two dedicated iPhones. Verify signed Debug installation, supported OS, development trust, Developer Mode, correct developer team, battery, free space, clock settings, device class, accessibility settings and role assignment privately. Keep names, identifiers and build archives outside the export.
+- [ ] Check Xcode discovery and process state on both. Exercise connected and paired wireless operation. Verify `devicectl` results for devices, installed apps, processes, appDataContainer copy to tmp, launch and in-process attach. Confirm a stopped app consumes its single invitation, an open app requires Join, and an ordinary icon launch stays off. Check locked, disconnected, unpaired, wrong build and missing app cases. No silent app replacement.
+- [ ] Select the reachable private Mac IPv4 interface in **Signed iPhones**. Permit local inbound access only on the controlled network. Test TCP 18444, local network permission grant, denial, later recovery and firewall behavior. Verify the pinned HTTPS collector accepts only the paired destination. Test an expired or changed invitation and trust renewal. No global trust change should be necessary for collection. The independent approval HTTPS certificate must satisfy normal iOS trust.
+- [ ] Use the private configuration folder shown by the Mac app. Prepare a fresh owner-only `phones/` profile with `https-key.pem`, `https-cert.pem` and `livekit.json` containing the authorized WSS url, apiKey and apiSecret. Use the separate test deployment's reachable HTTPS origin including the explicit port, normally 8788. A phone cannot use Mac loopback. Never include this directory in diagnostics. Media and HTTPS setup remain operator provisioning steps. Keep setup codes, identity data, notifications, provider logs and credentials off screen and out of the evidence.
+- [ ] Rehearse a staged test **before enrollment**. Start A and B in different orders, test with the approval service absent and then present, mark each, stop once on Mac, inspect the inventory and open the result offline. Test independent local stop, explicit recovery, a second run with old recovery pending and per-copy deletion. Confirm the service remains available across Stop Test. Enroll later in private with recording off.
+
+## Call and recovery campaign
+
+| Open check | What to compare against the evidence |
+|---|---|
+| Two successful calls ending from opposite sides | Fresh Face ID, both signature results, separate grants, harmless phrases in separate rooms, actual bidirectional speech, indicator onset and clearance, packet progress, both local stops and cleanup |
+| Withdrawals and races | Reverse roles, cancel before the peer, cross a simultaneous approval, end during Face ID or microphone permission, compare late completions and suppression of obsolete work |
+| Identity and deadlines | Secure Enclave, locked and damaged storage, pending binding after restart, biometric denial, interruption and lockout, optional-key failure, challenge expiry, first approval deadline, token lifetime and enforcement time |
+| Audio and connectivity | Denial and restoration, Bluetooth, speaker and wired routes, interruption, Wi-Fi and cellular transitions, backgrounding and offline hang-up, reconnect and cold relaunch without implicit microphone intent |
+| App, Mac and service termination | Force-quit before and during transfer, protected writes while locked and post-unlock reads, suspension, lost receipt, app and service restart, old epochs, crash and jetsam association, evidence revision and retained untouched original |
+| Controlled provider | Observe actual token acceptance before and after removal, same-second cutoffs, independent removal and deletion outcomes, old-call cleanup while a new call runs, retry backoff and service drain. An empty room alone cannot answer the token question. |
+| Recording | Obtain separate consent, use Focus, disable previews and microphone, inspect audio tracks. Use three or more legible markers per continuous segment, compare intermediate PTS against an endpoint fit and recheck after editing. Verify independent playback where a fit fails. |
+| Performance and accessibility | Repeat matched off, local, control, upload, recording and profiling arms. Measure thermals, battery, storage, memory, network and responsiveness. Exercise VoiceOver reading and focus order, largest type, reduced motion and transparency, hardware keyboard navigation and contrast. Check signed Release traffic and controls independently. |
+
+## Optional targeted profiling
+
+Form a narrow CPU question from an unexplained repeated interval. Keep Instruments off during ordinary tests. Archive that exact instrumented binary and its dSYM privately. Compare `xcrun dwarfdump --uuid` for each loaded executable, Debug dylib and matching symbols. Match the executable to the begin imageUUID and the running code to its SHA-256. Do not substitute a later rebuild. Check [Apple Processor Trace](https://developer.apple.com/documentation/xcode/analyzing-cpu-usage-with-processor-trace) availability in Instruments for the selected hardware. When supported, use a short capture bracketing the reproducible operation with markers. Compare a matched unprofiled repetition, check symbol coverage, and record trace overhead separately. Keep traces, device metadata and the run-to-trace association in private storage. Do not import a trace into a review folder.
+
+## Closeout
+
+While both devices are present, reconcile expected launches, first and last sequences, build identities, local closures, lost events, final receipts, pending work, calibration coverage and marker numbers. Compare the report with UI observations, independent provider counts and the actual recordings. Open the reviewed revision offline. Record each discrepancy with observed references, expected behavior, competing explanations, a falsifying test and the matched rerun. Preserve prior evidence until the operator chooses deletion. Follow the [runbook](diagnostics.md) for per-copy deletion and later review.

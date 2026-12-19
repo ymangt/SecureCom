@@ -57,7 +57,7 @@ function writePrivate(path, value) {
 
 export function createService({ directory, now = Date.now, ttl = 60_000, approvalWindow = 60_000,
                                 cleanupRetryDelay = 1_000, cleanupMaxDelay = 30_000,
-                                cleanupResponseWait = 1_500, reportCleanup = () => {}, media, tls }) {
+                                cleanupResponseWait = 1_500, reportCleanup = () => {}, media, tls, diagnostics }) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, 'state.json');
     let state;
@@ -71,16 +71,22 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     }
 
     let call;
+    const slot = user => user === 'John' ? 1 : 2;
+    const owner = current => diagnostics?.call(current.id);
+    function mediaEvent(current, kind, fields = {}) {
+        if (diagnostics) diagnostics.emit(kind, { call: owner(current), attempt: current.attempt, ...fields });
+    }
 
     function approvedByBoth(current) {
         return participants.every(user => current.results[user].mlDsa === 'verified');
     }
 
-    function expirePendingCall(current) {
+    function expirePendingCall(current, event) {
         if (current && !current.ended && current.approvalDeadline !== undefined
             && now() >= current.approvalDeadline && !approvedByBoth(current)) {
             current.ended = true;
             current.termination = { reason: 'approvalExpired' };
+            event?.('revoked', { call: owner(current), termination: 'approvalExpired' });
         }
     }
 
@@ -125,12 +131,18 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         pending.add(current);
         current.cleanupNumber ??= ++cleanupNumber;
         current.attempt = (current.attempt ?? 0) + 1;
+        mediaEvent(current, 'cleanupStart');
         current.closing = (async () => {
             await current.room?.catch(() => {});
             const targets = current.removalTargets ?? Object.values(current.identities);
             let result;
             try {
-                result = await media.end(current.id, targets);
+                mediaEvent(current, 'cleanupProvider');
+                result = await media.end(current.id, targets, diagnostics && ((kind, outcome, index) => {
+                    const fields = { reason: outcome };
+                    if (index !== undefined) fields.slot = slot(participants.find(p => current.identities[p] === targets[index]));
+                    mediaEvent(current, kind, fields);
+                }));
             } catch {
                 // Provider exception details can include credentials and room identifiers.
                 result = { room: 'failed', removals: [] };
@@ -143,6 +155,10 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             current.roomClosed = room !== 'failed';
             const complete = current.roomClosed && !current.removalTargets?.length;
             const retryMs = Math.min(cleanupMaxDelay, cleanupRetryDelay * 2 ** Math.min(current.attempt - 1, 30));
+            mediaEvent(current, 'cleanupResult', {
+                reason: room, removal: Boolean(current.removalTargets?.length), closure: !current.roomClosed,
+                count: current.removalTargets?.length ?? 0, retryMs: complete || timedOut ? 0 : retryMs,
+            });
             if (timedOut) return false;
             if (complete) {
                 pending.delete(current);
@@ -172,8 +188,10 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     function shutdown(timeoutMs = 12_000) {
         if (shutdownTask) return shutdownTask;
         stopping = true;
+        diagnostics?.emit('shutdown', { count: pending.size, durationMs: timeoutMs });
         server.close();
         if (call) {
+            if (!call.ended) diagnostics?.emit('revoked', { call: owner(call), reason: 'shutdown' });
             call.ended = true;
             if (call.mediaRequested && !call.roomClosed) pending.add(call);
         }
@@ -198,7 +216,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         return shutdownTask;
     }
 
-    async function endCall(current, user, action) {
+    async function endCall(current, user, action, event) {
         if (action !== undefined && action !== 'cancel' && action !== 'hangup') {
             fail(400, 'Invalid call end action');
         }
@@ -212,6 +230,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             }
             current.termination = { by: user, reason };
             current.ended = true;
+            event?.('revoked', { call: owner(current), termination: reason });
         }
         if (media && current.mediaRequested) {
             // A slow provider cannot hold the client past its request budget.
@@ -222,6 +241,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                     closeRoom(current),
                     new Promise(resolve => { timer = setTimeout(resolve, cleanupResponseWait); }),
                 ]);
+                event?.('cleanupWait', { call: owner(current), reason: result === undefined ? 'timeout' : result ? 'confirmed' : 'pending' });
                 if (result === false && !current.roomClosed) {
                     fail(502, 'Call ended. Audio server did not confirm room closure.');
                 }
@@ -232,13 +252,14 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         return view(current);
     }
 
-    function register(body) {
+    function register(body, event) {
         if (!participants.includes(body.user)) fail(403, 'Setup code invalid or already used');
         const user = state.users[body.user];
         const providedSession = typeof body.session === 'string' && /^[a-f0-9]{64}$/.test(body.session)
             ? body.session : undefined;
         if (user.mlDsaPublicKey && providedSession && user.sessionHash === hash(providedSession)
             && user.mlDsaPublicKey === body.mlDsaPublicKey) {
+            event?.('binding', { reason: 'restored', slot: slot(body.user) });
             return { session: providedSession, ecdsaEnrolled: Boolean(user.ecdsaPublicKey) };
         }
         if (user.mlDsaPublicKey || typeof body.code !== 'string' || hash(body.code) !== user.codeHash) {
@@ -256,19 +277,22 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         const updated = { users: { ...state.users, [body.user]: { mlDsaPublicKey, ecdsaPublicKey, sessionHash: hash(session) } } };
         writePrivate(path, updated);
         state = updated;
+        event?.('binding', { reason: 'saved', slot: slot(body.user) });
         return { session, ecdsaEnrolled: Boolean(ecdsaPublicKey) };
     }
 
-    async function handle(route, body, authorization, timings = []) {
+    async function handle(route, body, authorization, timings = [], event) {
         if (stopping) fail(503, 'Service shutting down');
-        if (route === '/register') return register(body);
+        if (route === '/calibrate') fail(404, 'Unknown endpoint');
+        if (route === '/register') return register(body, event);
         const token = typeof authorization === 'string' ? /^Bearer ([\w-]+)$/.exec(authorization)?.[1] : undefined;
         const user = token && participants.find(person => {
             const enrolled = state.users[person];
             return enrolled.mlDsaPublicKey && enrolled.sessionHash === hash(token);
         });
         if (!user) fail(401, 'Installation not registered');
-        expirePendingCall(call);
+        expirePendingCall(call, event);
+        event?.('auth', { slot: slot(user) });
         if (route === '/state') return view();
         if (route === '/call') {
             if (call && !call.ended) fail(409, 'A call is already active');
@@ -276,11 +300,12 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                 id: randomUUID(), initiator: user, ended: false, results: { John: pendingApproval, Mark: pendingApproval },
                 challenges: {}, identities: Object.fromEntries(participants.map(person => [person, randomUUID()])),
             };
+            event?.('created', { call: owner(call), slot: slot(user) });
             return view();
         }
         const current = call;
         if (!current || body.callID !== current.id) fail(409, 'Call is no longer active');
-        if (route === '/hangup') return endCall(current, user, body.action);
+        if (route === '/hangup') return endCall(current, user, body.action, event);
         if (current.ended) fail(409, 'Call is no longer active');
         if (route === '/challenge') {
             if (current.results[user].mlDsa === 'verified') fail(409, 'Already approved');
@@ -289,6 +314,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             const payload = `SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n${current.id}\n${user}\n${id}\n${expires}\n${random()}`;
             current.challenges[user] = { id, expires, payload, used: false };
             current.results[user] = pendingApproval;
+            event?.('issued', { call: owner(current), challenge: diagnostics.call(id), deadline: expires, durationMs: ttl });
             return { challengeID: id, payload, expires };
         }
         if (route === '/approve') {
@@ -296,7 +322,9 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             if (!challenge || challenge.id !== body.challengeID) fail(403, 'Unknown challenge');
             if (challenge.used) fail(403, 'Replay rejected');
             challenge.used = true;
-            if (now() >= challenge.expires) {
+            const expired = now() >= challenge.expires;
+            event?.('consumed', { call: owner(current), challenge: diagnostics.call(challenge.id), deadline: challenge.expires });
+            if (expired) {
                 current.results[user] = expiredApproval;
                 fail(403, 'Challenge expired');
             }
@@ -308,8 +336,15 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             const ecdsa = signatureResult('sha256', optionalKey, payload,
                 body.ecdsaSignature, timings, 'ecdsa', 'unavailable');
             current.results[user] = { mlDsa, ecdsa };
+            if (mlDsa === 'verified') current.approvalDeadline ??= now() + approvalWindow;
+            event?.('decision', { call: owner(current), required: mlDsa, optional: ecdsa });
+            if (event) for (const timing of timings) {
+                const [algorithm, ms] = timing.split(';dur=');
+                event('verification', { reason: algorithm === 'mldsa65' ? 'required' : 'optional', durationMs: Number(ms) });
+            }
             if (mlDsa !== 'verified') fail(403, 'ML-DSA-65 signature rejected');
-            current.approvalDeadline ??= now() + approvalWindow;
+            event?.('approved', { call: owner(current), deadline: current.approvalDeadline,
+                durationMs: approvalWindow, granted: approvedByBoth(current) });
             return view();
         }
         if (route === '/token') {
@@ -320,13 +355,22 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                 // Serialize room creation with hang-up. Re-create the room on a later retry
                 // if LiveKit has removed it because it was empty.
                 if (!current.room) {
-                    current.room = Promise.resolve().then(() => media.open(current.id)).finally(() => {
+                    current.room = Promise.resolve().then(() => {
+                        event?.('open', { reason: 'started', call: owner(current) });
+                        return media.open(current.id);
+                    }).finally(() => {
                         current.room = undefined;
                     });
                 }
+                event?.('roomWait', { call: owner(current) });
                 current.mediaRequested = true;
                 await current.room;
-                if (!current.ended) access = await media.issue(current.id, current.identities[user]);
+                event?.('roomReady', { call: owner(current) });
+                if (!current.ended) {
+                    event?.('tokenIssue', { reason: 'started', durationMs: 60000, call: owner(current) });
+                    access = await media.issue(current.id, current.identities[user]);
+                    event?.('tokenIssue', { reason: 'success', call: owner(current), ended: current.ended });
+                }
             } catch {
                 fail(503, 'Can’t reach the audio service. Try again.');
             }
@@ -339,6 +383,19 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     async function respond(req, res) {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
+        if (req.url === '/calibrate') {
+            // Never enter authentication, lazy expiry or call handling, even outside capture.
+            if (!diagnostics?.calibrating || req.method !== 'POST' || req.headers.authorization ||
+                req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
+                res.writeHead(404).end('{}');
+                return;
+            }
+            const sample = diagnostics.request(req,res);
+            sample?.('reply',{status:204});
+            res.writeHead(204).end();
+            return;
+        }
+        const event = diagnostics?.request(req, res);
         const timings = [];
         let result;
         try {
@@ -354,15 +411,34 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); }
             catch { fail(400, 'Invalid JSON'); }
             if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'Invalid request');
-            result = await handle(req.url, body, req.headers.authorization, timings);
+            result = await handle(req.url, body, req.headers.authorization, timings, event);
         } catch (error) {
             res.statusCode = error.status || 500;
+            const reason = {
+                'Challenge expired': 'expired', 'Replay rejected': 'replay', 'Unknown challenge': 'unknownChallenge',
+                'ML-DSA-65 signature rejected': 'required', 'Both approvals required': 'denied',
+                'Call is no longer active': 'inactive', 'Already approved': 'approved',
+                'Setup code invalid or already used': 'registration', 'Installation not registered': 'session',
+                'Call ended. Audio server did not confirm room closure.': 'unconfirmed',
+            }[error.message];
+            event?.('reject', { status: res.statusCode, reason: typeof reason === 'string' ? reason : 'rejection' });
             result = { error: error.status ? error.message : 'Service failure' };
         }
         if (timings.length) res.setHeader('Server-Timing', timings.join(', '));
-        res.end(JSON.stringify(result));
+        const encoded = JSON.stringify(result);
+        if (event && result?.callID) event('snapshot', {
+            call: diagnostics.call(result.callID), granted: result.roomAccess, ended: result.ended,
+            closure: result.roomClosurePending, removal: result.participantRemovalPending,
+            required: result.results.John.mlDsa, optional: result.results.John.ecdsa,
+            peerRequired: result.results.Mark.mlDsa, peerOptional: result.results.Mark.ecdsa,
+        });
+        event?.('reply', { status: res.statusCode });
+        res.end(encoded);
     }
 
-    const server = tls ? https.createServer(tls, respond) : http.createServer(respond);
-    return { server, handle, shutdown };
+    const dispatch = diagnostics?.scope ? (req,res) => diagnostics.scope(()=>respond(req,res)) : respond;
+    const server = tls ? https.createServer(tls, dispatch) : http.createServer(dispatch);
+    return { server, handle, shutdown, diagnosticState: () => ({
+        count:pending.size, running:!!call && !call.ended, granted:!!call && !call.ended && approvedByBoth(call),
+    }) };
 }

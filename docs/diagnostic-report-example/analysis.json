@@ -1,0 +1,405 @@
+{
+  "samples": [
+    {
+      "phone": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "server": "cccccccccccccccccccccccccccccccc",
+      "refs": [
+        "B/bbbbbbbbbb/2",
+        "N/cccccccccc/9",
+        "N/cccccccccc/12",
+        "B/bbbbbbbbbb/3"
+      ],
+      "at": 180,
+      "rtt": 10,
+      "service": 5,
+      "low": -4.002,
+      "high": 3.002,
+      "segment": 0,
+      "axis": 0,
+      "route": "state"
+    }
+  ],
+  "rejected": [
+    {
+      "start": "A/aaaaaaaaaa/2",
+      "reason": "no response"
+    }
+  ],
+  "effects": [
+    {
+      "decision": "N/cccccccccc/5",
+      "applied": "B/bbbbbbbbbb/5",
+      "request": "222222222222222222222222",
+      "low": 82,
+      "high": 91
+    }
+  ],
+  "findings": [
+    "A/aaaaaaaaaa/2 required approval accepted N/cccccccccc/5 ML-DSA-65 verified, P-256 unavailable phone transport failure A/aaaaaaaaaa/3",
+    "A/aaaaaaaaaa/3 transport timeout",
+    "N/cccccccccc/5 approved to A application time unresolved",
+    "N/cccccccccc/5 approved to B/bbbbbbbbbb/5 matching applied state [82.995, 90.005] ms including any polling wait"
+  ],
+  "approvals": [
+    {
+      "start": "A/aaaaaaaaaa/2",
+      "authority": "accepted",
+      "client": "transport",
+      "elapsedMs": 55
+    }
+  ],
+  "delays": [
+    {
+      "route": "approve",
+      "start": "A/aaaaaaaaaa/2",
+      "receipt": "N/cccccccccc/2",
+      "serverMs": 5,
+      "elapsedMs": 55,
+      "outcome": "timeout",
+      "end": "A/aaaaaaaaaa/3"
+    },
+    {
+      "route": "state",
+      "start": "B/bbbbbbbbbb/2",
+      "receipt": "N/cccccccccc/9",
+      "serverMs": 5,
+      "elapsedMs": 10,
+      "outcome": 200,
+      "end": "B/bbbbbbbbbb/3"
+    }
+  ],
+  "offsets": [],
+  "observations": [],
+  "order": [
+    {
+      "ref": "B/bbbbbbbbbb/1",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": -4.038,
+        "high": 3.038,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 180
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "A/aaaaaaaaaa/1",
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/1",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 0,
+        "high": 0,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "A/aaaaaaaaaa/2",
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/2",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 102,
+        "high": 102,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/3",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 103,
+        "high": 103,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/4",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 104,
+        "high": 104,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/5",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 105,
+        "high": 105,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/6",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 106,
+        "high": 106,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/7",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 107,
+        "high": 107,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/8",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 108,
+        "high": 108,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "A/aaaaaaaaaa/3",
+      "ambiguous": true
+    },
+    {
+      "ref": "B/bbbbbbbbbb/2",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 175.998,
+        "high": 183.002,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/9",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 182,
+        "high": 182,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/10",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 183,
+        "high": 183,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/11",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 186,
+        "high": 186,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/12",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 187,
+        "high": 187,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/13",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 188,
+        "high": 188,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "B/bbbbbbbbbb/3",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 185.996,
+        "high": 193.004,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 10
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "B/bbbbbbbbbb/4",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 186.995,
+        "high": 194.005,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 11
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "B/bbbbbbbbbb/5",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 187.995,
+        "high": 195.005,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 12
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "B/bbbbbbbbbb/6",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 295.974,
+        "high": 303.026,
+        "segment": 0,
+        "axis": 0,
+        "ageMs": 120
+      },
+      "ambiguous": true
+    },
+    {
+      "ref": "A/aaaaaaaaaa/4",
+      "ambiguous": true
+    },
+    {
+      "ref": "N/cccccccccc/14",
+      "aligned": {
+        "server": "cccccccccccccccccccccccccccccccc",
+        "low": 300,
+        "high": 300,
+        "segment": 0,
+        "axis": 0
+      },
+      "ambiguous": false
+    }
+  ],
+  "sections": [
+    {
+      "title": "1. Outcome and coverage",
+      "lines": [
+        "Call or microphone may still be active at cutoff. Stop Test does not hang up. Later changes are unknown.",
+        "Evidence coverage · partial · expected launch inventory unavailable",
+        "Recording evidence · no reviewed marker observations.",
+        "Timing · 1 bounded exchange, 1 excluded. Overlapping ranges leave order uncertain unless a causal link resolves it.",
+        "Call 1 · acacacacac · grant not established · end unknown"
+      ]
+    },
+    {
+      "title": "2. Environment",
+      "lines": [
+        "iPhone A · fixture · OS 1.0 · build dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd · A/aaaaaaaaaa/1",
+        "iPhone B · fixture · OS 1.0 · build dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd · B/bbbbbbbbbb/1",
+        "Backend · fixture · Node 1.0 · build dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd · N/cccccccccc/1",
+        "Analysis 2.0 · provider unknown · ordinary exchanges unless marked calibrate",
+        "Challenge lifetime begins at issuance. The pair deadline begins with first acceptance. Token lifetime is separate. Enforcement may follow a deadline."
+      ]
+    },
+    {
+      "title": "3. At a glance",
+      "lines": [
+        "N/cccccccccc/5 · approved · iPhone A for slot 1 · room locked · deadline 1700000060105 · window 60000 ms"
+      ]
+    },
+    {
+      "title": "4. Call by call",
+      "lines": [
+        "Call 1 · acacacacac · grant not established · end unknown",
+        "Call creation outside available evidence.",
+        "A/aaaaaaaaaa/2 · iPhone A attempted approval 111111111111111111111111 · authority accepted · client transport failure, no HTTP response · direct application unknown",
+        "N/cccccccccc/4 · decision · iPhone A for slot 1 · required verified · optional unavailable",
+        "N/cccccccccc/5 · approved · iPhone A for slot 1 · room locked · deadline 1700000060105 · window 60000 ms",
+        "iPhone A application time unresolved.",
+        "iPhone B applied matching state B/bbbbbbbbbb/5 via state B/bbbbbbbbbb/2 after 82–91 ms, including any polling wait."
+      ]
+    },
+    {
+      "title": "5. Where time went",
+      "lines": [
+        "Intervals overlap. Do not sum them. Signing includes construction and excludes key reads. HTTP includes scheduling. See analysis.json for every exchange.",
+        "A/aaaaaaaaaa/2 → A/aaaaaaaaaa/3 · approve · 55 ms including 5 ms server work · timeout"
+      ]
+    },
+    {
+      "title": "6. Audio and termination",
+      "lines": [
+        "A rising count on one track supports packet progress. Speech, the last audible sample and system microphone indicator require independent checks. Room deletion cannot prove old-token rejection."
+      ]
+    },
+    {
+      "title": "7. Discrepancies",
+      "lines": [
+        "A/aaaaaaaaaa/2 · iPhone A attempted approval 111111111111111111111111 · authority accepted · client transport failure, no HTTP response · direct application unknown. Check later state. A transport failure cannot locate a lost response.",
+        "A/aaaaaaaaaa/3 · transport · timeout"
+      ]
+    },
+    {
+      "title": "8. Evidence quality",
+      "lines": [
+        "iPhone A · 4 events through A/aaaaaaaaaa/4 · closed with 0 reported drops",
+        "iPhone A · 0/4 aligned · median width unknown · widest unknown · oldest nearest sample unknown",
+        "iPhone B · 6 events through B/bbbbbbbbbb/6 · closed with 0 reported drops",
+        "iPhone B · 6/6 aligned · median width 7.01 ms · widest 7.076 ms · oldest nearest sample 180 ms",
+        "Backend · 14 events through N/cccccccccc/14 · closed with 0 reported drops",
+        "A/aaaaaaaaaa/1 uncalibrated",
+        "A/aaaaaaaaaa/2 excluded · no response"
+      ]
+    },
+    {
+      "title": "9. Next investigation",
+      "lines": [
+        "Reconcile missing launches and local files. Recover the original epoch and compare the next revision before attributing silence to a crash.",
+        "Inspect A/aaaaaaaaaa/2 and its request or operation. Repeat with a delay at one boundary. Compare the backend decision and subsequent polling.",
+        "Check N/cccccccccc/5 → B/bbbbbbbbbb/5. Compare the preceding poll wait with server handling. A short wait would argue against polling as the explanation."
+      ]
+    },
+    {
+      "title": "10. References",
+      "lines": [
+        "No reviewed frame anchors. Render callbacks cannot establish display time.",
+        "A and B identify phones, N the backend. Each reference adds a recording epoch prefix and sequence. PTS means presentation timestamp. See reviewer.md for the full guide."
+      ]
+    }
+  ],
+  "version": "2.0"
+}

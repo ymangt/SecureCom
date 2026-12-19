@@ -61,9 +61,15 @@ struct DeviceIdentity: CallIdentity {
     #endif
 
     func checkEligibility() throws {
+        #if DEBUG
+        Diagnostics.current?.record(.eligibility, .started)
+        #endif
         #if !targetEnvironment(simulator)
         let context = try faceIDContext()
         context.invalidate()
+        #endif
+        #if DEBUG
+        Diagnostics.current?.record(.eligibility, .success)
         #endif
     }
 
@@ -226,6 +232,9 @@ struct DeviceIdentity: CallIdentity {
         guard let mlDsaData = try read(mlDsaAccount) else { throw IdentityError.keyUnavailable }
         let data = Data(payload.utf8)
         #if targetEnvironment(simulator)
+        #if DEBUG
+        Diagnostics.current?.record(.face, .simulator)
+        #endif
         try await beforeSigning()
         let mlDsa = try measured("ML-DSA-65 key construction + sign", record: record) {
             let key = try MLDSA65.PrivateKey(seedRepresentation: mlDsaData, publicKey: nil)
@@ -269,9 +278,27 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func measured<T>(_ label: String, record: (String, Duration) -> Void, _ work: () throws -> T) rethrows -> T {
+        #if DEBUG
+        let algorithm: Cause = label.hasPrefix("ML-DSA") ? .required : .optional
+        Diagnostics.current?.record(.key, algorithm)
+        var succeeded = false
+        #endif
         let started = ContinuousClock.now
-        defer { record(label, started.duration(to: .now)) }
-        return try work()
+        defer {
+            let duration = started.duration(to: .now)
+            record(label, duration)
+            #if DEBUG
+            Diagnostics.current?.record(.signature, algorithm) {
+                $0.durationMs = Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+                $0.granted = succeeded
+            }
+            #endif
+        }
+        let value = try work()
+        #if DEBUG
+        succeeded = true
+        #endif
+        return value
     }
 
     #if !targetEnvironment(simulator)
@@ -284,6 +311,9 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func approveWithFaceID(_ context: LAContext, record: (String, Duration) -> Void) async throws {
+        #if DEBUG
+        Diagnostics.current?.record(.face, .started)
+        #endif
         let started = ContinuousClock.now
         defer { record("Face ID wait", started.duration(to: .now)) }
         do {
@@ -291,8 +321,14 @@ struct DeviceIdentity: CallIdentity {
                 .deviceOwnerAuthenticationWithBiometrics,
                 localizedReason: "Approve this SecureCom call."
             )
+            #if DEBUG
+            Diagnostics.current?.record(.face, confirmed ? .success : .canceled)
+            #endif
             guard confirmed else { throw IdentityError.canceled }
         } catch let error as LAError {
+            #if DEBUG
+            Diagnostics.current?.record(.face, Diagnostics.error(IdentityError.authentication(error.code)))
+            #endif
             throw IdentityError.authentication(error.code)
         }
     }
@@ -315,13 +351,26 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func read(_ name: String) throws -> Data? {
+        #if DEBUG
+        let scope: Cause = name == mlDsaAccount ? .required : name == ecdsaAccount ? .optional :
+            name == "approval-v2-registration" ? .registration : .session
+        Diagnostics.current?.record(.storage, scope)
+        var result: Cause = .failure
+        defer { Diagnostics.current?.record(.storage, result) }
+        #endif
         var attributes = try query(name)
         attributes[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(attributes as CFDictionary, &value)
+        #if DEBUG
+        if status == errSecItemNotFound { result = .missing }
+        #endif
         if status == errSecItemNotFound { return nil }
         if status == errSecDecode { throw IdentityError.invalidBinding }
         guard status == errSecSuccess, let data = value as? Data else { throw IdentityError.storage }
+        #if DEBUG
+        result = .success
+        #endif
         return data
     }
 

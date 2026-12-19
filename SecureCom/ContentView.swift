@@ -17,12 +17,20 @@ struct ContentView: View {
     }
 
     #if DEBUG
+    @State private var showsLogs = false
+    @Environment(\.verticalSizeClass) private var heightClass
+    private var scrollLogStatus: Bool { heightClass == .compact || typeSize.isAccessibilitySize }
     @State private var showsFullTrace = false
     #endif
 
     var body: some View {
         NavigationStack {
             Form {
+                #if DEBUG
+                if scrollLogStatus, let log = Diagnostics.current {
+                    CaptureStatus(log: log)
+                }
+                #endif
                 if let enrollment = model.enrollment {
                     callSections(enrollment)
                 } else if let issue = model.installationIssue {
@@ -57,9 +65,36 @@ struct ContentView: View {
             .navigationTitle("SecureCom")
             .navigationBarTitleDisplayMode(.inline)
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                #if DEBUG
+                Diagnostics.current?.record(.unlock)
+                #endif
                 model.checkInstallation()
             }
             #if DEBUG
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Logs") { showsLogs = true }
+                        .accessibilityHint("View diagnostic logs and manage phone copies.")
+                        .accessibilityIdentifier("diagnostic-library")
+                }
+            }
+            .sheet(isPresented: $showsLogs) { CaptureLibrary() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !scrollLogStatus, let log = Diagnostics.current {
+                    CaptureStatus(log: log)
+                        .padding(.horizontal).padding(.vertical, 10)
+                        .background(.regularMaterial)
+                        .overlay(alignment: .top) { Divider() }
+                }
+            }
+            .onChange(of: model.callHeading + model.audioStatus, initial: true) {
+                Diagnostics.current?.record(.render, call: model.state.callID) {
+                    $0.fresh = model.hasCurrentState
+                    $0.live = model.callConnected
+                    $0.mic = model.currentAudio?.microphonePublished
+                    $0.state(model.state, person: model.enrollment?.person)
+                }
+            }
             .sheet(isPresented: $showsFullTrace) {
                 FullCallTrace(trace: model.trace)
             }
@@ -102,6 +137,9 @@ struct ContentView: View {
                     .accessibilityIdentifier("setup-code")
             }
             Button {
+                #if DEBUG
+                Diagnostics.current?.record(.tap, .register, call: model.state.callID)
+                #endif
                 Task { await model.register() }
             } label: {
                 actionLabel("Register installation")
@@ -250,6 +288,9 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if !model.localApprovalVerified {
                     Button {
+                        #if DEBUG
+                        Diagnostics.current?.record(.tap, .approve, call: model.state.callID)
+                        #endif
                         Task { await model.approve() }
                     } label: {
                         actionLabel("Approve")
@@ -274,6 +315,9 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 Button(role: .destructive) {
+                    #if DEBUG
+                    Diagnostics.current?.record(.tap, .end, call: model.state.callID)
+                    #endif
                     Task { await model.endCall() }
                 } label: {
                     actionLabel(model.awaitingEndConfirmation ? "Retry \(model.endAction.actionTitle)" : model.endAction.actionTitle)
@@ -283,12 +327,18 @@ struct ContentView: View {
             .disabled(model.busy)
         } else {
             Button {
+                #if DEBUG
+                Diagnostics.current?.record(.tap, .start, call: model.state.callID)
+                #endif
                 Task { await model.start() }
             } label: {
                 actionLabel("Start call with \(enrollment.person.peer.rawValue)")
             }
             .buttonStyle(.borderedProminent).tint(actionBlue)
             .disabled(model.busy || !model.hasCurrentState)
+            #if DEBUG
+            .accessibilityIdentifier("start-call")
+            #endif
         }
     }
 

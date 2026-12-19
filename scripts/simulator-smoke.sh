@@ -11,11 +11,30 @@ results=$(mktemp -d "${TMPDIR:-/tmp}/securecom-smoke.XXXXXX")
 derived_data=${SECURECOM_TEST_DERIVED_DATA:-"$results/DerivedData"}
 export TEST_RUNNER_SECURECOM_SMOKE_DIR="$results"
 
-echo "Building the smoke test. Results will be in $results"
-xcodebuild -quiet -project "$root/SecureCom.xcodeproj" -scheme SecureComChecks \
-    -configuration Debug -destination "id=$1" -derivedDataPath "$derived_data" build-for-testing
+if [[ -n "${SC_MANAGED:-}" ]]; then
+    [[ "$SC_MANAGED" =~ ^[a-f0-9]{32}$ && -z "${SC_RUN:-}" ]] || { echo "Invalid managed run"; exit 2; }
+    : "${SC_LIBRARY:?select isolated diagnostics library}"
+    export TEST_RUNNER_SC_MANAGED=1
+    if [[ "${SC_REPEAT:-}" == 1 ]]; then export TEST_RUNNER_SC_REPEAT=1; fi
+    export SC_STATUS_DIR="$SC_LIBRARY/simulator"
+fi
+if [[ -n "${SC_RUN:-}" ]]; then
+    [[ "$SC_RUN" =~ ^[a-f0-9]{32}$ ]] || { echo "Invalid diagnostic run"; exit 2; }
+    export TEST_RUNNER_SECURECOM_SMOKE_RUN="$SC_RUN"
+fi
 
-test_run=$(find "$derived_data/Build/Products" -maxdepth 1 -name 'SecureComChecks*.xctestrun' -print -quit)
+scheme=SecureComChecks
+configuration=Debug
+if [[ "${SC_RELEASE:-}" == 1 ]]; then
+    [[ -z "${SC_RUN:-}" && -z "${SC_MANAGED:-}" ]] || exit 2
+    scheme=SecureComPaired
+    configuration=Release
+fi
+echo "Building the smoke test. Results will be in $results"
+xcodebuild -quiet -project "$root/SecureCom.xcodeproj" -scheme "$scheme" \
+    -configuration "$configuration" -destination "id=$1" -derivedDataPath "$derived_data" build-for-testing
+
+test_run=$(find "$derived_data/Build/Products" -maxdepth 1 -name "$scheme*.xctestrun" -print -quit)
 if [[ -z "$test_run" ]]; then
     echo "Xcode did not produce a SecureComChecks test run." >&2
     exit 1
@@ -23,6 +42,7 @@ fi
 
 run_role() {
     local role=$1 simulator=$2 method=$3
+    export TEST_RUNNER_SC_ROLE="$role"
     exec xcodebuild -quiet -xctestrun "$test_run" -destination "id=$simulator" \
         -parallel-testing-enabled NO -only-testing:"SecureComSmokeTests/TwoSimulatorCallTests/$method" \
         -resultBundlePath "$results/$role.xcresult" test-without-building >"$results/$role.log" 2>&1
@@ -50,6 +70,17 @@ john_pid=$!
 trap 'kill "$mark_pid" "$john_pid" 2>/dev/null || true; wait "$mark_pid" "$john_pid" 2>/dev/null || true; exit 130' INT TERM
 
 status=0
+if [[ -n "${SC_MANAGED:-}" ]]; then
+    deadline=$((SECONDS+150))
+    until [[ -f "$results/John-ended" && -f "$results/Mark-ended" ]]; do
+        if (( SECONDS >= deadline )) || ! kill -0 "$john_pid" || ! kill -0 "$mark_pid"; then
+            status=1
+            break
+        fi
+        sleep 0.3
+    done
+    printf '{"action":"stop","run":"%s"}' "$SC_MANAGED" | node "$root/DiagnosticsCollector/controller.mjs"
+fi
 wait "$john_pid" || status=1
 wait "$mark_pid" || status=1
 trap - EXIT
@@ -67,4 +98,18 @@ until counts=$(node "$root/Backend/demo-status.mjs") && [[ "$counts" == "Rooms: 
     sleep 0.5
 done
 echo "$counts"
+if [[ -z "${SC_MANAGED:-}" && -n "${SC_RUN:-}" ]]; then
+    mkdir -m 700 "$results/observations"
+    for simulator in "$@"; do
+        container=$(xcrun simctl get_app_container "$simulator" com.ymangt.SecureCom data)
+        found=false
+        for file in "$container/Library/Application Support/Diagnostics/$SC_RUN/"*.ndjson; do
+            if [[ -f "$file" ]] && head -1 "$file" | grep -q "$SC_RUN"; then
+                cp "$file" "$results/observations/"
+                found=true
+            fi
+        done
+        "$found" || { echo "Missing diagnostic epoch"; exit 1; }
+    done
+fi
 echo "Both simulator roles passed. Results are in $results"

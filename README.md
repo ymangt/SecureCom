@@ -2,7 +2,7 @@
 
 SecureCom is a SwiftUI prototype for two-person audio calls. The Node.js backend keeps the LiveKit room locked until both enrolled devices approve the same call with ML-DSA-65 signatures. Each screen shows whose approval is still needed and whether the local microphone is on.
 
-[Run locally](#run-locally) · [Verification](#verification) · [Changelog](CHANGELOG.md) · [Versioning](CHANGELOG.md#versioning)
+[Diagnostics](#diagnostics-for-two-device-calls) · [Run locally](#run-locally) · [Verification](#verification) · [Changelog](CHANGELOG.md) · [Versioning](CHANGELOG.md#versioning)
 
 ## Motivation
 
@@ -15,6 +15,16 @@ The prototype supports two test identities, John and Mark. The operator assigns 
 - **Development baseline** — [`v0.3.0-pre-observability`](https://github.com/ymangt/SecureCom/tree/v0.3.0-pre-observability) marks the last tested app and backend before work on cross-device diagnostics. See the [changelog](CHANGELOG.md) for changes since that checkpoint.
 - **Requirements** — iOS or iPadOS 27 or later. Physical devices need a passcode, enrolled Face ID and Secure Enclave. The app checks eligibility before showing setup and again before registration.
 - **Testing** — Debug and Release calls passed on iOS 27.2 simulators using software keys. The unsigned device build compiled. Signed installation, Face ID, Secure Enclave signing, iPad behavior and two-way audio on physical iPhones still need verification.
+
+## Diagnostics for two-device calls
+
+A call can end cleanly on one phone while the other reports an audio failure. **SecureCom Diagnostics** is a native SwiftUI app for macOS that brings both phones’ logs and the Node.js backend log into one timeline. It lets you follow a tap through server verification, microphone publication and shutdown.
+
+In Test 0006, the report flagged a disconnect on iPhone B just after the backend accepted a normal hangup. The same phone then confirmed that audio had stopped. The warning gave us a specific sequence of events to investigate.
+
+![Diagnostics report for Test 0006 showing all three logs, the call timeline and a disconnect warning followed by confirmed audio shutdown](docs/images/diagnostics-0006.png)
+
+[Run a test](#cross-device-diagnostics) · [Explore a synthetic report](docs/diagnostic-report-example/Report.md) · [Read the evidence guide](docs/reviewer.md)
 
 ## How it works
 
@@ -171,6 +181,14 @@ Run the same command each time you want to rerun the test. A successful run prin
 
 **What the runner icon does.** `SecureComSmokeTests-Runner` lets XCTest control the regular SecureCom app. Xcode installs and launches the helper each run. Tapping its Home Screen icon directly can show a launch error because it needs an active XCTest session. The script removes the helper when it finishes and keeps the SecureCom app and both enrollments in place.
 
+## Cross-device diagnostics
+
+Build the Mac controller locally with `bash scripts/build-diagnostics-mac.sh`. Open `build/Current/SecureCom Diagnostics.app` and follow the [operator runbook](docs/diagnostics.md). **Start Backend** and **Stop Backend** control the call service independently. In Simulators, [Enrollment profile](docs/diagnostics.md#simulator-enrollment-profiles) selects both devices and their enrollment records while keeping the same project entry point and ports. The default pair uses `npm --prefix Backend start`. The second pair uses `SC_SIMULATOR_PROFILE=iphone17 npm --prefix Backend start`. Stop any Terminal instance first. Keep the project checkout available to the app. **Start Test** arms only this run and can launch the service automatically. **Stop Test** collects the sealed Debug files over pinned HTTPS and the backend file locally. It leaves the call and service running. Debug Trace retains the latest 40 entries separately. Diagnostics captures app events locally. It does not record call audio or send reports to an AI service.
+
+For a later local Codex analysis by test number, see [Reading a saved test](docs/diagnostics.md#reading-a-saved-test). Reports remain in `~/Library/Application Support/SecureCom Diagnostics/` on this Mac. Use the requested test’s saved report folder for analysis.
+
+Use [the synthetic example](docs/diagnostic-report-example/Report.md) and [reviewer guide](docs/reviewer.md) to read a revision offline. The recovery command remains `node scripts/diagnostics.mjs "$work/review" "$work"/input/*.ndjson`. See [experiments and simulator verification](docs/diagnostics-experiments.md) and [signed-device checks still outstanding](docs/diagnostics-hardware.md) before planning a hardware session.
+
 ## Provisioning and diagnostic data
 
 The test operator controls `approval-v2/setup-codes.json` under `Backend/private/` for simulators and `Backend/private/phones/` for phones. The service writes this file with owner-only permissions. Keep it out of source control, logs and screenshots. Share each code only with its intended tester. Keep the file private until both enrollments and any registration retries are confirmed, then retire it under the test environment’s retention policy. Enrollment replaces that user’s code hash with the public keys and session hash in `state.json`. Preserve that state for existing installations.
@@ -190,7 +208,7 @@ Use the verification result to distinguish successful and failed attempts. Compa
 
 ## Roadmap
 
-- Add diagnostics that let a tester reconstruct a call across both devices and the backend.
+- Validate diagnostic collection, presentation timing and overhead on two signed test devices.
 - Test signed builds on two physical iPhones. Verify Face ID cancellation, key continuity, microphone shutdown, audible speech in both directions and provider cleanup.
 - Use those measurements to decide where performance work will help.
 - Add end-to-end media encryption and define how participants establish and verify their media keys.

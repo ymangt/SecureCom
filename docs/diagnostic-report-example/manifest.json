@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "run": "0123456789abcdef0123456789abcdef",
+  "calibration": "Node monotonic bounds. Nonnegative path delay, 1 ms slack and assumed 200 ppm relative drift within 10 s. Independent epochs.",
+  "recording": "Observed frame PTS plus offset gives local ms. Residual relative to first mark per segment. No presentation guarantee.",
+  "units": "ms, Unix wall, SDK sampleUs in microseconds, bytes, cumulative RTP packets",
+  "sources": [
+    {
+      "source": "A",
+      "epoch": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "mode": "fixture",
+      "os": "1.0",
+      "count": 4,
+      "clean": true,
+      "sha256": "903a9903bad598d5c1f6ce180c6482ebdffa52d9f4c2f23530654854f3c52216"
+    },
+    {
+      "source": "B",
+      "epoch": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "mode": "fixture",
+      "os": "1.0",
+      "count": 6,
+      "clean": true,
+      "sha256": "aa71a71dfac95922d0e58780383fa1f2dd54bed8fcd7a46a088dac53e3e02ad0"
+    },
+    {
+      "source": "N",
+      "epoch": "cccccccccccccccccccccccccccccccc",
+      "build": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "mode": "fixture",
+      "os": "1.0",
+      "count": 14,
+      "clean": true,
+      "sha256": "536d70db813eca483c6d606eb9e3c1cd75ce92d2923c96294f712b4d749e2bae"
+    }
+  ],
+  "warnings": [
+    "A/aaaaaaaaaa/1 uncalibrated"
+  ],
+  "reportVersion": 2,
+  "analysisVersion": "2.0",
+  "revision": 1,
+  "parent": null,
+  "test": null,
+  "inventory": null,
+  "expected": [
+    "A",
+    "B",
+    "N"
+  ],
+  "osReports": [],
+  "configuration": {
+    "maximumMs": null,
+    "probes": null,
+    "queue": 128,
+    "highWaterBytes": 131072,
+    "eventCap": 30000
+  },
+  "provenance": {
+    "analyzerNode": "25.9.0",
+    "toolchain": "unavailable",
+    "dependencyVersions": "unavailable unless independently recorded"
+  },
+  "hashes": {
+    "A-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ndjson": "903a9903bad598d5c1f6ce180c6482ebdffa52d9f4c2f23530654854f3c52216",
+    "B-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ndjson": "aa71a71dfac95922d0e58780383fa1f2dd54bed8fcd7a46a088dac53e3e02ad0",
+    "N-cccccccccccccccccccccccccccccccc.ndjson": "536d70db813eca483c6d606eb9e3c1cd75ce92d2923c96294f712b4d749e2bae",
+    "reviewer.md": "6645bbb4fdc3091a1b3463b801c6aa4b6c4c09b5bd4d659b45be63e34e7018b2",
+    "summary.md": "350517708907fbccc297107d2d6a3af7c84a7efb64a20f525c7e590356b4b601",
+    "timeline.txt": "8d75f0199ec267de2d14299377e569db90a2bfb63dd68d84ceaed39d87a1a1da",
+    "analysis.json": "71720f5cd8823e8e33628fccee711e047fd2e5fcd8858d1fdc4ddb63f41dcf65",
+    "Report.md": "e94fe6f1dde381b5cef1f3c299e1001e49fe04322c530d4bdfd22665b5a9da22",
+    "Report.html": "91375961976734333be68ef8ba674add61655a9e0b86e1cd7e7516a77a761b4d"
+  },
+  "coverage": "partial",
+  "calls": 1,
+  "live": true
+}

@@ -1,17 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomInt, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { TokenVerifier } from 'livekit-server-sdk';
 import { createService } from './server.mjs';
+import { managed } from './managed.mjs';
+import { id, local, directory as secureDirectory } from '../DiagnosticsCollector/private.mjs';
 import { createMedia } from './media.mjs';
 
 async function fixture(t, overrides = {}, withoutECDSA) {
     const directory = mkdtempSync(join(tmpdir(), 'securecom-'));
-    const { server, shutdown, handle } = createService({ directory, ...overrides });
+    const { server, shutdown, handle, diagnosticState } = createService({ directory, ...overrides });
     t.after(async () => {
         await new Promise(resolve => server.close(resolve));
         rmSync(directory, { recursive: true, force: true });
@@ -55,7 +59,7 @@ async function fixture(t, overrides = {}, withoutECDSA) {
         registrations[user] = session;
     }
     return {
-        shutdown, handle,
+        shutdown, handle, url, registrations, diagnosticState,
         invoke: (user, route, body = {}, inspect) => request(route, body, registrations[user], inspect),
         approval: (user, challenge) => {
             const payload = Buffer.from(challenge.payload);
@@ -266,11 +270,14 @@ test('an unmatched approval expires and the next call requires fresh approvals',
 });
 
 test('room cleanup can finish after a new call starts', { timeout: 3_000 }, async t => {
+    const folder = mkdtempSync(join(tmpdir(),'sc-late-'));
+    t.after(() => rmSync(folder, { recursive:true, force:true }));
+    const log = capture(folder, randomID());
     const nextCallStarted = Promise.withResolvers();
     const closed = Promise.withResolvers();
     const cleanupCalls = [];
     const { invoke, approval } = await fixture(t, {
-        cleanupRetryDelay: 15,
+        diagnostics: log, cleanupRetryDelay: 15,
         media: {
             open: async () => {},
             issue: async () => ({ token: 'test-room-credential' }),
@@ -304,6 +311,11 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
     assert.equal(await closed.promise, callID);
     assert.deepEqual(cleanupCalls, [callID, callID]);
     assert.equal((await invoke('Mark', '/state')).roomClosurePending, undefined);
+    assert.ok(await log.close());
+    const records = readFileSync(log.file,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(records.filter(e => e.kind === 'cleanupResult').map(e => [e.call, e.attempt, e.reason]),
+        [[log.call(callID), 1, 'failed'],[log.call(callID), 2, 'confirmed']]);
+    assert.ok(records.findLast(e => e.kind === 'cleanupResult').seq > records.findLast(e => e.kind === 'created').seq);
     await assert.rejects(invoke('Mark', '/token', body), /no longer active/);
 });
 
@@ -463,4 +475,193 @@ test('shutdown expedites pending retries and stops waiting at the deadline', { t
     assert.equal(await service.shutdown(30), false);
     assert.equal(attempts, 2);
     assert.deepEqual(events.at(-1), { status: 'incomplete', pending: 1 });
+});
+
+import { capture, alias, randomID } from './diagnostics.mjs';
+import { exchanges, valid } from './evidence.mjs';
+
+test('offline evidence distinguishes returned and lost accepted approvals from rejection', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'sc-evidence-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const run = randomID(), node = capture(dir, run), phone = capture(dir, run, 'A');
+    const { invoke, approval, url, registrations } = await fixture(t, { diagnostics: node });
+    const secrets = [registrations.John, 'FAKE-CODE-DO-NOT-LOG'];
+    const cases = ['returned', 'lost', 'rejected'];
+    const truth = [];
+    while (cases.length) {
+        const [outcome] = cases.splice(randomInt(cases.length), 1);
+        const { callID } = await invoke('John', '/call');
+        const challenge = await invoke('John', '/challenge', { callID });
+        const proof = approval(outcome === 'rejected' ? 'Mark' : 'John', challenge);
+        secrets.push(callID, challenge.payload, challenge.challengeID, proof.mlDsaSignature, proof.ecdsaSignature);
+        const nonce = randomID(), context = { route: 'approve', req: alias(run, nonce), call: alias(run, callID) };
+        const start = performance.now();
+        phone.emit('send', context);
+        if (outcome === 'lost') await new Promise(resolve => setTimeout(resolve, 45));
+        const response = await fetch(url + '/approve', {
+            method: 'POST', headers: { authorization: 'Bearer ' + registrations.John,
+                'x-sc-observation': run + '.A.' + nonce },
+            body: JSON.stringify({ callID, ...proof, code: secrets[1] }),
+        });
+        // Drop at the transport adapter before the simulated consumer can see a response.
+        if (outcome === 'lost') {
+            await response.body.cancel();
+            phone.emit('transport', { ...context, reason: 'timeout' });
+        } else {
+            await response.json();
+            phone.emit('response', { ...context, status: response.status });
+        }
+        const elapsedMs = performance.now() - start;
+        const verified = (await invoke('Mark','/state')).results.John.mlDsa;
+        assert.equal(verified, outcome === 'rejected' ? 'invalid' : 'verified');
+        truth.push({ authority: verified === 'verified' ? 'accepted' : 'rejected',
+            client: outcome === 'lost' ? 'transport' : 'response', elapsedMs });
+        await invoke('Mark','/hangup', { callID });
+    }
+    assert.ok(await phone.close());
+    assert.ok(await node.close());
+    const raw = [phone.file,node.file].map(path => readFileSync(path, 'utf8')).join('');
+    for (const secret of secrets) assert.ok(!raw.includes(secret));
+    const events = raw.trim().split('\n').map(JSON.parse);
+    assert.ok(events.every(valid));
+    // The reviewer process receives only exported files. Keep fixture order, transport
+    // actions, independent timer and peer state in this process until scoring.
+    const review = (name, ...inputs) => {
+        const out = join(dir,name);
+        const run = spawnSync(process.execPath, [
+            fileURLToPath(new URL('../scripts/diagnostics.mjs',import.meta.url)), out, ...inputs,
+        ], { cwd:dir,env:{} });
+        assert.equal(run.status,2); // Deliberately missing phone B.
+        for (const path of ['analysis.json','summary.md','timeline.txt','manifest.json']) {
+            const data = readFileSync(join(out,path),'utf8');
+            for (const secret of secrets) assert.ok(!data.includes(secret));
+        }
+        return JSON.parse(readFileSync(join(out,'analysis.json'))).approvals;
+    };
+    const results = review('review',phone.file,node.file);
+    assert.equal(results.length,truth.length);
+    for (const [i, result] of results.entries()) {
+        assert.equal(result.authority,truth[i].authority);
+        assert.equal(result.client,truth[i].client);
+        assert.ok(Math.abs(result.elapsedMs-truth[i].elapsedMs)<5);
+        if (result.client === 'transport') assert.ok(result.elapsedMs >= 40);
+    }
+    assert.ok(review('withheld',phone.file).every(x => x.authority === 'unknown'));
+    assert.ok(!exchanges(events.filter(e => e.source !== 'N'))[0].linked);
+});
+
+import { merge } from '../scripts/diagnostics.mjs';
+
+test('offline calibration, custody, truncation, counter semantics and contradictions', () => {
+    const run = randomID();
+    const epoch = { A:randomID(), B:randomID(), N:randomID() };
+    function stream(source, rows) {
+        return rows.map(([ms,kind,fields],i) => JSON.stringify({
+            v:1, run, source, epoch:epoch[source], seq:i+1, ms, wall:1700000000000 + ms, kind, ...fields,
+        }) + '\n').join('');
+    }
+    const begin = [0,'begin',{build:'d'.repeat(64),os:'27.2',mode:'fixture'}];
+    const end = [3000,'end',{drops:0}];
+    const link = { route:'state', req:alias(run,randomID()) };
+    const server = { ...link, op:2, label:'A', link:'linked' };
+    const rows = [begin,[10,'send',link],[112,'response',{...link,status:200}],
+        [200,'permission',{op:1,attempt:0,reason:'started'}],[201,'permission',{op:1,reason:'success'}],
+        ...[[1,8],[1,8],[2,9],[2,2],[2,4]].map(([track,packets],i) =>
+            [300+i*450,'incoming',{track,packets,sampleUs:1e6+i*1e6,op:1}]),end];
+    const A = stream('A',rows), B = stream('B',[begin,end]);
+    const N = stream('N',[begin,[511,'receipt',server],[513,'reply',{...server,status:200}],
+        [514,'finish',{...server,status:200}],end]);
+    const merged = merge([A,N,B]);
+    assert.deepEqual(merged,merge([B,A,N]));
+    assert.ok(merged.analysis.samples[0].low < 500 && merged.analysis.samples[0].high > 500);
+    assert.match(merged.summary,/plateau/);
+    assert.match(merged.summary,/replacement/);
+    assert.match(merged.summary,/reset/);
+    assert.doesNotMatch(merged.summary,/incomplete permission/);
+    const damaged = merge([A.slice(0,-20),N]);
+    assert.match(damaged.summary,/truncated/);
+    assert.match(damaged.summary,/unclean/);
+    assert.match(damaged.summary,/missing source B/);
+    const jump = stream('A',[...rows.slice(0,-1),[2200,'scene',{reason:'background',wall:1700000009999}],
+        [33000,'scene',{reason:'active',seq:15}]]);
+    assert.match(merge([jump,N]).summary,/clock discontinuity/);
+    assert.match(merge([jump,N]).summary,/sequence gap/);
+    assert.ok(!merge([jump,N]).analysis.order.find(e => e.ref.endsWith('/15')).aligned);
+    const duplicate = stream('N',[begin,[520,'receipt',server],end]).replaceAll(epoch.N, randomID());
+    assert.equal(merge([A,N,duplicate]).analysis.samples.length,0);
+    const after = { route:'state',req:alias(run,randomID()) };
+    const later = { ...after,op:5,label:'A',link:'linked' };
+    const two = stream('A',[...rows.slice(0,-1),[2400,'send',after],[2410,'response',{...after,status:200}],end]);
+    const restarted = stream('N',[begin,[100,'receipt',later],[102,'reply',{...later,status:200}],
+        [103,'finish',{...later,status:200}],end]).replaceAll(epoch.N,randomID());
+    assert.match(merge([two,N,restarted]).summary,/conflicting clocks or restart/);
+    const skew = stream('N',[begin,[511,'receipt',server],[513,'reply',{...server,status:200}],
+        [514,'finish',{...server,status:200}],[2950,'receipt',later],[2951,'reply',{...later,status:200}],
+        [2952,'finish',{...later,status:200}],end]);
+    assert.match(merge([two,skew]).summary,/conflicting clocks/);
+    const drift = skew.replaceAll('170000000295','170000000290').replace('"ms":2950','"ms":2901.4').replace('"ms":2951','"ms":2902.4').replace('"ms":2952','"ms":2903.4');
+    const point = merge([two,drift]).analysis.order.find(e => e.ref.endsWith('/11') && e.ref.startsWith('A/'));
+    assert.ok(point.aligned.low <= 2900.4 && point.aligned.high >= 2900.4);
+    const markers = stream('A',[begin,[10,'marker',{mark:1}],[20,'marker',{mark:2}],end]);
+    const ref = 'A/'+epoch.A.slice(0,10)+'/';
+    const frames = [{ref:ref+'2',ptsMs:2,segment:1},{ref:ref+'3',ptsMs:14,segment:1}];
+    const annotated = merge([markers],{frames,notes:[{ref:ref+'3',code:'silent'}]});
+    assert.equal(annotated.analysis.offsets[1].residualMs,-2);
+    assert.match(annotated.summary,/operator reported silent/);
+    assert.equal(merge([A,N.replaceAll('"label":"A"','"label":"B"')]).analysis.samples.length,0);
+    assert.throws(() => merge([A,A]));
+    assert.throws(() => merge([A,B.replaceAll(run,randomID())]));
+    assert.throws(() => merge([A.replace('"seq":1','"secret":"FAKE-SECRET","seq":1')]));
+    assert.throws(() => merge([A.replace('"kind":"send"','"kind":"FAKE-SECRET"')]));
+    assert.throws(() => merge([A],[{ref:'FAKE-SECRET',segment:1,ptsMs:0}]));
+});
+
+test('bad correlation metadata cannot override enrollment or trigger capture failure', async t => {
+    const dir = mkdtempSync(join(tmpdir(),'sc-invalid-'));
+    t.after(() => rmSync(dir, { recursive:true,force:true }));
+    const log = capture(dir,randomID());
+    const {url,registrations} = await fixture(t,{diagnostics:log});
+    for (const value of ['FAKE-SECRET',randomID()+'.A.'+randomID(),log.run+'.B.'+randomID()]) {
+        const send = authorization => fetch(url+'/state', {method:'POST',headers:{authorization,'x-sc-observation':value}});
+        assert.equal((await send('Bearer '+registrations.John)).status,200);
+        assert.equal((await send('Bearer FAKE-SECRET')).status,401);
+    }
+    assert.ok(await log.close());
+    const raw = readFileSync(log.file,'utf8');
+    assert.doesNotMatch(raw,/FAKE-SECRET/);
+    assert.match(raw,/"link":"invalid"/);
+    assert.match(raw,/"link":"mismatch"/);
+    assert.match(merge([raw]).summary,/duplicate request link/);
+    assert.throws(() => capture(join(dir,'nonexistent'),randomID()));
+    const broken = capture(dir,randomID());
+    broken.emit('unknown', { untrusted:'FAKE-SECRET' });
+    assert.equal(await broken.close(),false);
+});
+
+test('managed capture and unauthenticated clock observations cannot advance approval expiry',async t=>{
+    const root=secureDirectory(mkdtempSync(join(tmpdir(),'sc-clock-')));
+    const socket=join(root,'approval.sock');
+    let clock=1000;
+    const diagnostics=managed(root,false,()=>({}));
+    t.after(async()=>{ await diagnostics.close(); rmSync(root,{recursive:true,force:true}); });
+    const {url,invoke,approval,registrations,diagnosticState}=await fixture(t,{now:()=>clock,approvalWindow:100,diagnostics});
+    const run=id(),launch=id();
+    const sample=(headers={})=>fetch(url+'/calibrate',{method:'POST',headers});
+    const auth={authorization:'Bearer '+registrations.John};
+    const {callID}=await invoke('John','/call');
+    const challenge=await invoke('John','/challenge',{callID});
+    await invoke('John','/approve',{callID,...approval('John',challenge)});
+    clock+=101;
+    assert.equal((await sample(auth)).status,404);
+    const {epoch}=await local(socket,{action:'start',run,launch,until:Date.now()+60000,attach:true});
+    assert.equal((await sample(auth)).status,404);
+    assert.equal((await sample({'x-sc-observation':run+'.A.'+id()})).status,204);
+    assert.equal(diagnosticState().running,true);
+    assert.equal((await local(socket,{action:'stop',run,launch})).closed,true);
+    assert.equal((await sample()).status,404);
+    assert.equal((await invoke('Mark','/state')).termination.reason,'approvalExpired');
+    const file=readFileSync(join(root,run,'node','N-'+epoch+'.ndjson'),'utf8');
+    assert.ok(!file.includes(registrations.John));
+    assert.deepEqual(file.trim().split('\n').map(x=>JSON.parse(x).kind),
+        ['begin','profile','onset','receipt','reply','finish','cutoff','end']);
 });

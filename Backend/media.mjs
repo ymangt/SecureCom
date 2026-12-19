@@ -25,17 +25,24 @@ export function createMedia({ url, apiKey, apiSecret, cloud = false, roomService
             });
             return { url, token: await access.toJwt() };
         },
-        async end(callID, identities) {
+        async end(callID, identities, report) {
             const room = roomName(callID);
             let removals = [];
             if (cloud) {
                 // A cutoff just after the current second also rejects tokens issued this second.
                 const cutoff = BigInt(Math.floor(Date.now() / 1000) + 1);
-                removals = await Promise.all(identities.map(identity =>
-                    outcome(() => rooms.removeParticipant(room, identity, { revokeTokenTs: cutoff }))));
+                removals = await Promise.all(identities.map(async (identity, index) => {
+                    report?.('remove', 'started', index);
+                    const result = await outcome(() => rooms.removeParticipant(room, identity, { revokeTokenTs: cutoff }));
+                    report?.('remove', result, index);
+                    return result;
+                }));
             }
             // A failed removal must never prevent deletion of the room.
-            return { removals, room: await outcome(() => rooms.deleteRoom(room)) };
+            report?.('delete', 'started');
+            const result = await outcome(() => rooms.deleteRoom(room));
+            report?.('delete', result);
+            return { removals, room: result };
         },
     };
 }

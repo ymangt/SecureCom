@@ -1,0 +1,489 @@
+import SwiftUI
+
+@main struct DiagnosticsApp: App {
+  @State private var session = Session()
+  var body: some Scene {
+    Window("SecureCom Diagnostics", id: "diagnostics") {
+      Workspace().environment(session)
+        .frame(minWidth: 910, minHeight: 620)
+    }.defaultSize(width: 1180, height: 800)
+  }
+}
+
+struct Workspace: View {
+  @Environment(Session.self) private var state
+  @State private var query = ""
+  var body: some View {
+    @Bindable var state = state
+    NavigationSplitView {
+      List(selection: $state.selection) {
+        Section("Test history") {
+          ForEach(
+            state.library.runs.filter {
+              query.isEmpty
+                || "\($0.number) \($0.description) \($0.run)".localizedCaseInsensitiveContains(
+                  query)
+            }
+          ) { run in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(run.label).bold()
+              Text(run.description.isEmpty ? run.mode.capitalized : run.description).lineLimit(2)
+              Text("\(run.status) · \(Date(ms:run.start).formatted())")
+              if let rev = run.latest { Text("\(rev.calls) \(rev.calls == 1 ? "call" : "calls") · revision \(rev.id)") }
+            }.font(.callout).padding(.vertical, 4).tag(run.id)
+          }
+        }
+      }
+      .searchable(text: $query, prompt: "Test number or note")
+      .navigationSplitViewColumnWidth(min: 225, ideal: 255)
+      .safeAreaInset(edge: .bottom) {
+        VStack {
+          Button("New Test", systemImage: "plus") {
+            state.selection = nil
+            state.external = nil
+          }.keyboardShortcut("n")
+          Button("Open Offline Revision…") {
+            if let url = state.selectFile(folder: true) {
+              state.selection = nil
+              state.external = url
+            }
+          }
+        }.padding()
+      }
+    } detail: {
+      if let run = state.selected {
+        RunView(run: run).id(run.run)
+      } else if let url = state.external {
+        ReportViewer(folder: url, run: nil).id(url)
+      } else {
+        Setup()
+      }
+    }
+    .task {
+      while !Task.isCancelled {
+        if !state.busy { await state.refresh() }
+        try? await Task.sleep(for: .seconds(3))
+      }
+    }
+    .safeAreaInset(edge: .bottom) {
+      if let message = state.error {
+        HStack {
+          Label(message, systemImage: "exclamationmark.triangle")
+          Spacer()
+          Button("Dismiss") { state.error = nil }
+        }.padding()
+      }
+    }
+    .sheet(
+      isPresented: Binding(get: { state.preview != nil }, set: { if !$0 { state.preview = nil } })
+    ) {
+      if let info = state.preview { Handoff(info: info) }
+    }
+  }
+}
+
+struct BackendButton: View {
+  @Environment(Session.self) private var session
+  @State private var requestedBoot: String?
+
+  var body: some View {
+    let library = session.library
+    Group {
+      if let progress = session.backendProgress {
+        HStack {
+          ProgressView().controlSize(.small)
+          Text(progress)
+        }
+      } else if library.serviceMode != nil {
+        Button("Stop Backend", systemImage: "stop.circle") {
+          requestedBoot = library.serviceBoot
+        }
+        .disabled(!library.ready || library.serviceBoot == nil)
+        .accessibilityIdentifier("stop-backend")
+        .help("Shut down the call service started by Diagnostics.")
+      } else {
+        Button("Start Backend", systemImage: "play.circle") { session.startBackend() }
+          .disabled(session.approval.isEmpty)
+          .accessibilityIdentifier("start-backend")
+          .help("Start call services without starting a test or opening either phone.")
+      }
+    }
+    .buttonStyle(.bordered)
+    .disabled(session.busy || library.pairs == nil)
+    .confirmationDialog(
+      library.serviceMode == "phone" ? "Stop the iPhone backend?" : "Stop the simulator backend?",
+      isPresented: Binding(get: { requestedBoot != nil }, set: { if !$0 { requestedBoot = nil } }),
+      titleVisibility: .visible, presenting: requestedBoot
+    ) { boot in
+      Button("Stop Backend", role: .destructive) { session.stopBackend(boot) }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text(
+        "This can interrupt calls. Hang up first. An open test continues with its backend recording ended early."
+      )
+    }
+  }
+}
+
+struct Setup: View {
+  @Environment(Session.self) private var session
+  var body: some View {
+    @Bindable var s = session
+    Form {
+      Section("New test") {
+        Picker("Environment", selection: $s.profile) {
+          Text("Simulators").tag("simulator")
+          Text("Signed iPhones").tag("phone")
+        }.pickerStyle(.segmented)
+        Text(
+          s.profile == "simulator"
+            ? "Choose two simulators. Start Test boots them if needed and opens each in Device Hub."
+            : "Choose two physical iPhones paired with Xcode, each with the signed Debug app installed."
+        )
+        .foregroundStyle(.secondary)
+        if !s.pairs.isEmpty {
+          Picker("Enrollment profile", selection: Binding(
+            get: { s.chosenPair?.id ?? "" }, set: { s.selectPair($0) }
+          )) {
+            ForEach(s.pairs) { pair in Text(pair.name).tag(pair.id) }
+            Text("Other simulators · default backend").tag("")
+          }
+          .accessibilityIdentifier("enrollment-profile")
+          if let pair = s.chosenPair {
+            if !s.pairAvailable {
+              Text("A saved simulator is unavailable. Refresh devices before starting.")
+                .foregroundStyle(.orange)
+            } else if !s.first.isEmpty && !s.second.isEmpty {
+              Text(s.first == pair.john ? "iPhone A · John     iPhone B · Mark" : "iPhone A · Mark     iPhone B · John")
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+        TextField("Private description", text: $s.note, prompt: Text("Optional, kept on this Mac"))
+        ForEach(["A", "B"], id: \.self) { label in
+          let key = label == "A" ? s.first : s.second
+          HStack {
+            Picker("iPhone " + label, selection: Binding(
+              get: { label == "A" ? s.first : s.second },
+              set: { s.selectDevice($0, firstSlot: label == "A") }
+            )) {
+              Text("Unavailable · expect later").tag("")
+              ForEach(s.devices) { d in
+                Text("\(d.label) · \(d.id.prefix(6))").tag(d.id)
+              }
+            }
+            if !key.isEmpty { Button("Check build") { s.check(key) } }
+          }
+          if let status = s.checked[key] { Text(status).font(.caption) }
+        }
+        Button("Refresh devices") { Task { await s.discover() } }
+        if s.profile == "simulator" && !s.arrangingAllowed {
+          Button("Allow window placement and closing…") { DeviceHub.requestAccess() }
+          Text("Windows open without permission. Allow SecureCom Diagnostics in Accessibility to arrange them side by side and close just this pair.").foregroundStyle(.secondary)
+        }
+      }
+      Section("Call backend") {
+        LabeledContent("Status", value: s.library.backendLabel)
+        if s.library.ready && !s.backendMatches {
+          Text("Hang up and click Stop Backend before starting the selected profile.")
+        }
+        if s.profile == "simulator" {
+          LabeledContent("Local audio server") {
+            Button(s.executable.isEmpty ? "Choose livekit-server…" : "Change livekit-server…") {
+              if let url = s.selectFile() { s.executable = url.path }
+            }
+          }
+          if !s.executable.isEmpty {
+            Text(s.executable).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+          }
+          LabeledContent("Approval address", value: s.approval)
+          Text(
+            "One local backend serves the selected pair. Switching profiles keeps both pairs enrolled. Stop any Terminal instance first."
+          )
+          .foregroundStyle(.secondary)
+        } else {
+          TextField(
+            "HTTPS approval address", text: $s.approval,
+            prompt: Text("https://your-test-host:8788"))
+          Text(
+            "Use the address configured in SecureCom. This Mac runs approvals. Audio uses the provider in your private phones configuration."
+          )
+          .foregroundStyle(.secondary)
+        }
+        if let build = s.library.serviceBuild {
+          LabeledContent("Backend build", value: String(build.prefix(16)))
+            .help("Identifies the version of the backend code.")
+        }
+        Button("Show private configuration folder") {
+          NSWorkspace.shared.open(URL(fileURLWithPath: s.library.root))
+        }.disabled(s.library.root.isEmpty)
+      }
+      Section("Private collection") {
+        if s.profile == "phone" {
+          Picker("Mac interface", selection: $s.host) {
+            Text("Select trusted network").tag("")
+            ForEach(s.addresses.filter { $0 != "127.0.0.1" }, id: \.self) { Text($0).tag($0) }
+          }
+          Text("Choose this Mac’s address on the network both phones can reach.")
+            .foregroundStyle(.secondary)
+        }
+        LabeledContent(
+          "Log destination",
+          value: s.host.isEmpty ? "Choose a Mac address" : "https://\(s.host):18444")
+        LabeledContent(
+          "Free space on Mac",
+          value: ByteCountFormatter.string(
+            fromByteCount: Int64(s.library.available), countStyle: .file))
+        Stepper("Maximum recording \(s.minutes) min", value: $s.minutes, in: 1...240)
+        Toggle("Launch together", isOn: $s.together)
+        Text(launchHelp).foregroundStyle(.secondary)
+        Toggle("Include isolated timing probes", isOn: $s.probes)
+        Text("Optional extra requests help compare clocks. Leave off for an ordinary call.")
+          .foregroundStyle(.secondary)
+        Text(
+          "During this test the Mac exchanges controls, health and timing data. Stop Test collects diagnostic logs here. Copies remain on the phones. No audio, video, credentials or automatic sharing."
+        )
+        if s.library.damaged > 0 { Text("\(s.library.damaged) library entries need recovery.") }
+      }
+    }
+    .formStyle(.grouped).navigationTitle("New test")
+    .safeAreaInset(edge: .bottom) {
+      HStack(spacing: 12) {
+        Text(s.library.backendLabel).foregroundStyle(.secondary)
+        Spacer()
+        BackendButton()
+        Button("Start Test", systemImage: "record.circle") { s.start() }
+          .buttonStyle(.borderedProminent).accessibilityIdentifier("start-test")
+          .disabled(
+            s.busy || s.library.pairs == nil || !s.pairAvailable || s.host.isEmpty || s.approval.isEmpty
+              || (!s.first.isEmpty && s.first == s.second) || s.library.available < 256_000_000
+              || (s.together && s.library.ready
+                && (!s.backendMatches || s.library.serviceRecording == true))
+          )
+      }.controlSize(.large).padding().background(.bar)
+    }
+    .onChange(of: s.profile) { _, mode in
+      s.first = ""
+      s.second = ""
+      s.devices = []
+      s.host = mode == "phone" ? "" : "127.0.0.1"
+      s.approval = mode == "phone" ? "" : s.simulatorAddress
+    }
+    .onChange(of: s.library.pairs) { _, _ in s.chooseInitialPair() }
+    .task(id: s.profile) { await s.discover() }
+  }
+
+  private var launchHelp: String {
+    if !session.together {
+      return "Start Test opens a session. Choose when to launch or attach each participant."
+    }
+    if session.library.serviceRecording == true {
+      return "The backend is already logging events for a test. Stop that test first or launch separately."
+    }
+    if session.library.ready && session.backendMatches {
+      return
+        "Start Test launches the selected apps and joins the running backend. Earlier activity is unavailable, so coverage will be partial."
+    }
+    return
+      "Start Test starts the backend and opens the selected apps. If SecureCom is already running, use Logs → Join test now on that phone."
+  }
+}
+
+struct RunView: View {
+  @Environment(Session.self) private var state
+  let run: Run
+  @State private var revision = 0
+  @State private var tab = 0
+  var body: some View {
+    let selected =
+      run.revisions.first { $0.revision == revision && $0.deleted != true } ?? run.latest
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        VStack(alignment: .leading) {
+          Text(run.numberLabel).font(.title2.bold()).help(run.label)
+          Text(run.status + " · " + (run.mode == "simulator" ? "Simulators" : "Signed iPhones")
+            + " · " + Date(ms: run.start).formatted()).foregroundStyle(.secondary)
+            .help(run.destination)
+        }
+        Spacer()
+        if state.busy { ProgressView().controlSize(.small) }
+        if state.library.serviceMode == run.mode {
+          BackendButton()
+        }
+        if run.stop == nil {
+          Button("Mark", systemImage: "flag") { state.perform("mark") }
+          Button("Stop Test", systemImage: "stop.fill") { state.perform("stop") }
+            .buttonStyle(.borderedProminent).accessibilityIdentifier("stop-test")
+        }
+      }
+      if run.stop == nil, run.simulators?.count == 2 {
+        HStack {
+          Text("Hang up first. Closing windows leaves simulators and the backend running.")
+            .font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button("Stop Test and Close Both Phones", systemImage: "macwindow.badge.minus") {
+            state.perform("stop", ["closeWindows": true])
+          }.accessibilityIdentifier("stop-close-phones")
+        }
+      }
+      if let ids = run.simulators, ids.count == 2 {
+        HStack {
+          Button("Show Both Phones") { Task { await state.manageWindows(ids, close: false) } }
+            .help("Reopen the two running simulators in Device Hub without starting a test.")
+          if !state.arrangingAllowed {
+            Button("Allow window placement and closing…") { DeviceHub.requestAccess() }
+              .help("Optional macOS Accessibility access to arrange and close this pair of Device Hub windows.")
+          } else if run.stop != nil && !state.library.runs.contains(where: {
+            $0.stop == nil && !Set($0.simulators ?? []).isDisjoint(with: ids)
+          }) {
+            Button("Close Both Phones") { Task { await state.manageWindows(ids, close: true) } }
+          }
+        }
+      }
+      if selected?.live == true {
+        Label("Call may still be active. Stop Test does not hang up.", systemImage: "mic.fill")
+          .bold()
+      }
+      if let error = run.collectorError {
+        Button("Collector \(error) · Retry") { state.perform("retry") }
+      }
+      if run.publishError == true {
+        Text("Report unavailable. Check storage, retained inputs and annotations.")
+      }
+      Picker("View", selection: $tab) {
+        Text("Participants").tag(0)
+        if selected != nil {
+          Text("Report").tag(1)
+          Text("Compare").tag(2)
+        }
+        Text("Saved files").tag(3)
+      }.pickerStyle(.segmented)
+      if tab == 0 {
+        Participants(run: run)
+      } else if tab == 3 {
+        Retention(run: run)
+      } else if let selected {
+        let revisions = run.revisions.filter { $0.deleted != true }
+        if revisions.count > 1 {
+          Picker("Report version", selection: $revision) {
+            ForEach(revisions) { rev in
+              Text("Version \(rev.id) · \(rev.coverage.capitalized)").tag(rev.id)
+            }
+          }
+        }
+        if tab == 1 {
+          ReportViewer(folder: run.url.appending(path: selected.out), run: run, rev: selected).id(
+            selected.id)
+        } else {
+          Comparison(run: run, rev: selected)
+        }
+      }
+    }.padding().disabled(state.busy)
+      .onAppear {
+        revision = run.latest?.revision ?? 0
+        tab = revision > 0 ? 1 : 0
+      }
+      .onChange(of: run.latest?.revision) { _, n in
+        revision = n ?? 0
+        tab = n == nil ? 0 : 1
+      }
+  }
+}
+
+struct Participants: View {
+  let run: Run
+  @Environment(Session.self) private var state
+  var body: some View {
+    Form {
+      if run.stop == nil {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+          Text(
+            "Elapsed \(Int(ctx.date.timeIntervalSince(Date(ms:run.start)))) s · maximum until \(Date(ms:run.until).formatted())"
+          )
+        }
+      }
+      Section("What gets logged") {
+        Text(run.label + " · " + run.destination).textSelection(.enabled).foregroundStyle(.secondary)
+        Text("SecureCom can log app events before setup is complete. Logs exclude setup codes, audio and video.")
+        if run.stop == nil {
+          Text("Use Stop Test on the Mac to collect logs automatically. Calls and the backend keep running.")
+        } else if run.retired == true {
+          Text("Private inputs were removed. Verification below refers to the original collection.")
+        } else if run.launches.contains(where: { $0.withheld == true && $0.receipt == nil && $0.failed != true }) {
+          Text("Stopping on a phone or reaching its time limit can keep its log local. To collect a saved copy, authorize recovery below, then approve the transfer in Logs on that phone.")
+        }
+      }
+      ForEach(["A", "N", "B"], id: \.self) { source in
+        Section(source == "N" ? "Backend" : "iPhone " + source) {
+          let visits = run.launches.filter { $0.source == source }
+          if visits.isEmpty { Text("No startup recorded") }
+          ForEach(visits) { l in
+            Text(l.state(run.stop != nil)).font(.headline)
+            if visits.count > 1 { Text("Requested \(Date(ms: l.at).formatted())") }
+            if let error = l.error {
+              Label(error.replacingOccurrences(of: "-", with: " ").capitalized, systemImage: "exclamationmark.triangle")
+            }
+            if source != "N", l.attach == true, l.contact == nil, run.stop == nil {
+              Text("Already open. In SecureCom, choose Logs → Join test now.")
+                .foregroundStyle(.orange)
+            }
+            if let n = l.drops, n > 0 { Text("\(n) events lost") }
+            if let n = l.seq, n >= 27000, l.receipt == nil, run.stop == nil {
+              Text("\(max(0,30000-n)) events remaining at last contact").foregroundStyle(.orange)
+            }
+            DisclosureGroup("Technical details") {
+              Text("Log ID \(l.epoch?.prefix(10) ?? "unknown") · Build \(l.build?.prefix(12) ?? "unknown")")
+              Text("Last contact \(l.contact.map { Date(ms: $0).formatted() } ?? "unknown")")
+              if let r = l.receipt {
+                Text("\(r.count) events · \(r.bytes) bytes · Last sequence \(r.seq)"
+                     + (r.loss ? " · Loss detected" : ""))
+              } else if let n = l.seq {
+                Text("\(max(0,30000-n)) events remaining at last contact")
+              }
+            }
+            if l.receipt == nil && run.stop != nil && run.retired != true {
+              HStack {
+                Button("Authorize recovery") { state.perform("recover", ["launch": l.launch]) }
+                Button("Import saved log…") { state.load("import", ["launch": l.launch]) }
+              }
+            }
+          }
+          if run.stop == nil, run.unassigned?.contains(source) == true {
+            Menu("Assign " + source) {
+              ForEach(state.devices) { device in
+                Button(device.name + " · " + device.status) {
+                  state.perform("assign", ["key": device.id, "source": source])
+                }
+              }
+            }
+            Button("Refresh devices") {
+              state.profile = run.mode
+              Task { await state.discover() }
+            }
+          } else if run.stop == nil && source == "N" {
+            if !state.library.ready {
+              Button("Start Backend and Log Events") { state.perform("launch", ["source": "N"]) }
+            } else if state.library.serviceMode != run.mode
+              || (run.mode == "simulator" && (run.enrollment ?? "default") != (state.library.serviceEnrollment ?? "default")) {
+              Text("A different profile is running. Stop its backend before attaching.")
+            } else if state.library.serviceRecording != true {
+              Button("Attach Backend") { state.perform("launch", ["source": "N", "attach": true]) }
+            }
+          } else if run.stop == nil {
+            HStack {
+              Button("Launch " + source) { state.perform("launch", ["source": source]) }
+              Button("Attach " + source) {
+                state.perform("launch", ["source": source, "attach": true])
+              }
+            }
+          }
+        }
+      }
+      ControlHistory(run: run)
+      DisclosureGroup("Test capacity") {
+        Text("\(64_000_000-run.bytes-1) input bytes remaining · \(64-run.launches.count) launch slots")
+      }
+    }.formStyle(.grouped)
+  }
+}
+#Preview("New test") { Setup().environment(Session()).frame(width: 780, height: 760) }
