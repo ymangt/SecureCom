@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="428" height="624" viewBox="0 0 428 624" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, sans-serif" text-anchor="middle" font-size="16" fill="#F4F8FF">
+  <title id="title">From signed approvals to live audio</title>
+  <desc id="desc">John and Mark sign their challenges. The backend checks both ML-DSA-65 signatures. A missing or invalid approval keeps the room locked. A restored session requires Join Audio. If microphone permission is denied, the microphone stays off. Otherwise the backend rechecks access before issuing a token to join LiveKit and publish audio.</desc>
+  <rect width="428" height="624" rx="16" fill="#0D1829"/>
+  <g fill="#14243A">
+    <rect x="16" y="18" width="190" height="62" rx="9"/>
+    <rect x="222" y="18" width="190" height="62" rx="9"/>
+    <rect x="16" y="108" width="396" height="62" rx="9"/>
+    <rect x="16" y="373" width="190" height="60" rx="9"/>
+    <rect x="16" y="472" width="396" height="60" rx="9"/>
+  </g>
+  <g fill="none" stroke="#8CC2FF" stroke-width="2">
+    <path d="M111 80V103 M317 80V103 M111 170V214 M317 170V214 M111 270V368 M111 433V467 M214 532V555"/>
+    <path d="M206 244H214V279H317V290 M317 345V357H180V368 M206 403H246"/>
+  </g>
+  <path fill="#8CC2FF" d="M105 100h12l-6 8z M311 100h12l-6 8z M105 211h12l-6 8z M311 211h12l-6 8z M105 365h12l-6 8z M174 365h12l-6 8z M105 464h12l-6 8z M208 552h12l-6 8z M311 287h12l-6 8z M243 397v12l8-6z"/>
+  <g font-weight="600">
+    <text x="111" y="45">John signs</text>
+    <text x="317" y="45">Mark signs</text>
+    <text x="214" y="134">Backend verifies both</text>
+    <text x="214" y="155">ML-DSA-65 signatures</text>
+    <text x="111" y="399">Check microphone</text>
+    <text x="111" y="420">permission</text>
+    <text x="214" y="498">Backend rechecks room access</text>
+    <text x="214" y="519">and issues a token</text>
+  </g>
+  <g fill="#B8C9DE">
+    <text x="111" y="65">his challenge</text>
+    <text x="317" y="65">his challenge</text>
+  </g>
+  <rect x="16" y="219" width="190" height="51" rx="9" fill="#123936"/>
+  <rect x="16" y="560" width="396" height="46" rx="9" fill="#123936"/>
+  <g fill="#55E3CE" font-weight="600">
+    <text x="111" y="250">Room unlocked</text>
+    <text x="214" y="589">Join LiveKit and publish audio</text>
+  </g>
+  <rect x="222" y="219" width="190" height="51" rx="9" fill="#3B2B24"/>
+  <rect x="222" y="295" width="190" height="50" rx="9" fill="#233F61"/>
+  <rect x="251" y="373" width="161" height="60" rx="9" fill="#3B2B24"/>
+  <g fill="#FDB978" font-weight="600">
+    <text x="317" y="250">Room stays locked</text>
+    <text x="331" y="399">Denied</text>
+    <text x="331" y="420">Mic stays off</text>
+  </g>
+  <g font-size="15" font-weight="500">
+    <text x="100" y="199" text-anchor="end" fill="#55E3CE">Both valid</text>
+    <text x="307" y="199" text-anchor="end" fill="#FDB978">Missing or invalid</text>
+    <text x="101" y="315" text-anchor="end" fill="#B8C9DE">Same</text>
+    <text x="101" y="334" text-anchor="end" fill="#B8C9DE">session</text>
+    <text x="317" y="315" fill="#B8C9DE">After relaunch</text>
+    <text x="317" y="335" font-weight="600">Tap Join Audio</text>
+    <text x="123" y="457" text-anchor="start" fill="#55E3CE">Allowed</text>
+  </g>
+</svg>

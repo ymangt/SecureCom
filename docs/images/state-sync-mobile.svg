@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="856" viewBox="0 0 400 856" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, sans-serif" text-anchor="middle" font-size="16" fill="#F4F8FF">
+  <title id="title">How call state reaches the other phone</title>
+  <desc id="desc">Previously an approval could wait until the next poll. Now the backend answers an authenticated change request when the version changes. Only a fresh state read can authorize joining.</desc>
+  <rect width="400" height="856" rx="16" fill="#0D1829"/>
+  <text x="378" y="30" text-anchor="end" fill="#B8C9DE" font-size="13" letter-spacing="1" font-weight="600">CALL SYNCHRONIZATION</text>
+  <text x="20" y="65" text-anchor="start" font-size="21" font-weight="700">How the other phone gets updates</text>
+  <g id="poll">
+    <rect x="12" y="85" width="376" height="314" rx="12" fill="#14243A"/>
+    <text x="30" y="116" text-anchor="start" font-size="19" font-weight="700" fill="#FDB978">Before   /   Poll every second</text>
+    <path d="M30 131H370" stroke="#32455E"/>
+    <g font-weight="600">
+      <text x="68" y="158">Peer iPhone</text>
+      <text x="332" y="158">Backend</text>
+    </g>
+    <path d="M68 169V381 M332 169V381" stroke="#536E8E" stroke-width="2"/>
+    <g stroke="#FDB978" stroke-width="2">
+      <path d="M68 202H326 M68 338H326"/>
+      <path d="M332 239H74 M332 375H74" stroke-dasharray="6 4"/>
+      <path d="M68 249V317" stroke-width="4"/>
+    </g>
+    <path fill="#FDB978" d="M332 202l-10 -5v10z M68 239l10 -5v10z M332 338l-10 -5v10z M68 375l10 -5v10z"/>
+    <text x="200" y="193">POST /state</text>
+    <text x="200" y="230">Still locked</text>
+    <rect x="185" y="251" width="166" height="30" rx="7" fill="#233F61"/>
+    <text x="254" y="271" fill="#8CC2FF" font-weight="600">Access granted</text>
+    <circle cx="332" cy="266" r="4" fill="#8CC2FF"/>
+    <text x="81" y="302" text-anchor="start" fill="#FDB978">Wait for the next poll</text>
+    <text x="200" y="329">POST /state</text>
+    <text x="200" y="366">Current state · granted</text>
+  </g>
+  <g id="wait">
+    <rect x="12" y="411" width="376" height="347" rx="12" fill="#14243A"/>
+    <text x="30" y="442" text-anchor="start" font-size="19" font-weight="700" fill="#55E3CE">After   /   Wait for a change</text>
+    <path d="M30 457H370" stroke="#32455E"/>
+    <g font-weight="600">
+      <text x="68" y="484">Peer iPhone</text>
+      <text x="332" y="484">Backend</text>
+    </g>
+    <path d="M68 495V740 M332 495V740" stroke="#536E8E" stroke-width="2"/>
+    <g stroke="#55E3CE" stroke-width="2">
+      <path d="M68 528H326 M68 697H326"/>
+      <path d="M332 660H74 M332 734H74" stroke-dasharray="6 4"/>
+    </g>
+    <path fill="#55E3CE" d="M332 528l-10 -5v10z M68 660l10 -5v10z M332 697l-10 -5v10z M68 734l10 -5v10z"/>
+    <text x="200" y="519">POST /changes with version</text>
+    <text x="81" y="560" text-anchor="start" fill="#55E3CE">Request stays open</text>
+    <rect x="185" y="578" width="166" height="30" rx="7" fill="#233F61"/>
+    <text x="254" y="598" fill="#8CC2FF" font-weight="600">Access granted</text>
+    <circle cx="332" cy="593" r="4" fill="#8CC2FF"/>
+    <text x="200" y="651">204 · state changed</text>
+    <text x="200" y="688">POST /state</text>
+    <text x="200" y="725">Current state · granted</text>
+  </g>
+  <g text-anchor="start">
+    <text x="21" y="787" font-weight="600">Joining still requires a fresh grant.</text>
+    <text x="21" y="813" fill="#B8C9DE">A heartbeat checks every seven seconds.</text>
+    <text x="21" y="835" fill="#B8C9DE">The fallback polls once a second.</text>
+  </g>
+</svg>

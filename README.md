@@ -4,11 +4,13 @@ SecureCom is a SwiftUI prototype for two-person audio calls. **Both participants
 
 [How it works](#how-it-works) · [Diagnostics](#diagnostics-for-two-device-calls) · [Performance](#performance-engineering) · [Run locally](#run-locally) · [Verification](#verification) · [Changelog](CHANGELOG.md)
 
-| Waiting for John | Both approved | Mark hung up |
-| :---: | :---: | :---: |
-| ![Mark has approved. John’s microphone is off and the room is locked.](docs/images/iphone-incoming.png) | ![Both approvals verified. John’s microphone is on and he is receiving audio.](docs/images/iphone-live.png) | ![Mark ended the call. Both approvals are revoked and the room is locked again.](docs/images/iphone-ended.png) |
+<p align="center">
+  <img src="docs/images/iphone-incoming.png" width="248" alt="Mark has approved. John’s microphone is off and the room is locked.">
+  <img src="docs/images/iphone-live.png" width="248" alt="Both approvals verified. John’s microphone is on and he is receiving audio.">
+  <img src="docs/images/iphone-ended.png" width="248" alt="Mark ended the call. Both approvals are revoked and the room is locked again.">
+</p>
 
-John’s view of one call with Mark, captured with the Release build on an iPhone 17 Pro Max simulator running iOS 27.2.
+John receives a call from Mark, approves it and sees access revoked when Mark hangs up. These screenshots show the Release build on an iPhone 17 Pro Max simulator running iOS 27.2.
 
 ## Motivation
 
@@ -26,19 +28,9 @@ The app targets iOS and iPadOS 27 or later. Simulators use software keys. The un
 
 Once enrolled, either participant can start a call. Each taps **Approve** to sign a single-use challenge for that call. The first verified approval starts a 60-second window for the second. Each challenge also has its own 60-second expiry.
 
-```mermaid
-flowchart TD
-    John["John signs his challenge"] --> Verify["Backend verifies both ML-DSA-65 signatures"]
-    Mark["Mark signs his challenge"] --> Verify
-    Verify -->|Missing or invalid| Locked["Room stays locked"]
-    Verify -->|Both valid| Access["Room access granted"]
-    Access -->|Approved this session| Mic["Check microphone permission"]
-    Access -->|After relaunch| Join["Tap Join Audio"]
-    Join --> Mic
-    Mic -->|Denied| Off["Microphone stays off"]
-    Mic -->|Allowed| Token["Backend rechecks access and issues a room token"]
-    Token --> Audio["Join LiveKit and publish microphone audio"]
-```
+<p align="center">
+  <img src="docs/images/call-flow.svg" alt="Both signatures must verify to unlock the room. After a relaunch, tap Join Audio. Without microphone permission the mic stays off. With permission the backend rechecks access before issuing a LiveKit token.">
+</p>
 
 If you approve and stay in the app, audio can start as soon as the other person approves. Reopening an approved call requires a deliberate **Join Audio** tap. **Live** means the local microphone is published and the app has seen recent incoming packet progress. Only a listening test can confirm what someone actually hears.
 
@@ -82,13 +74,23 @@ In Tests 0004–0006, the backend had already granted access, yet the other phon
 
 Originally, each phone checked for updates once a second. An approval arriving just after a check had to wait for the next poll. Now the phone keeps an authenticated `POST /changes` request open with the last version it saw. If the version has already changed, the server responds immediately. The phone fetches `/state` to learn what happened.
 
-![Sequence diagram comparing one-second polling with an authenticated change wait followed by a fresh state read. A seven-second heartbeat and one-second polling fallback keep the phone synchronized.](docs/images/state-sync.svg)
+<p align="center">
+  <picture>
+    <source media="(max-width: 1011px)" srcset="docs/images/state-sync-mobile.svg">
+    <img src="docs/images/state-sync.svg" alt="Sequence diagram comparing one-second polling with an authenticated change wait followed by a fresh state read. A seven-second heartbeat and one-second polling fallback keep the phone synchronized.">
+  </picture>
+</p>
 
-Diagnostics guided nine changes across synchronization, audio startup, shutdown and event collection. Tests 0007–0009 repeated the same three scenarios with the same simulator pairs, callers and approval order. The same participant hung up in each matched pair.
+Diagnostics guided nine changes across synchronization, audio startup, shutdown and event collection. The comparison pairs Tests 0004–0006 (before) with Tests 0007–0009 (after). Each rerun kept the same simulators, caller, approval order and person hanging up.
 
-![Paired simulator results for Tests 0004 through 0009. Each rerun reduced approval delay, revocation delay and time to confirm remote microphone shutdown.](docs/images/call-performance.svg)
+<p align="center">
+  <picture>
+    <source media="(max-width: 1011px)" srcset="docs/images/call-performance-mobile.svg">
+    <img src="docs/images/call-performance.svg" alt="Paired simulator results for Tests 0004 through 0009. Each rerun reduced approval delay, revocation delay and time to confirm remote microphone shutdown.">
+  </picture>
+</p>
 
-| Measurement | Before · Tests 0004–0006 | After · Tests 0007–0009 |
+| Measurement | Before | After |
 | --- | ---: | ---: |
 | Final approval to peer state update | 827–937 ms | 0–7 ms |
 | Revocation to peer state update | 620–784 ms | 2–9 ms |
@@ -116,10 +118,7 @@ npm --prefix Backend ci
 
 ### With the Mac controller
 
-```sh
-bash scripts/build-diagnostics-mac.sh
-open "build/Current/SecureCom Diagnostics.app"
-```
+Run `bash scripts/build-diagnostics-mac.sh`, then open `build/Current/SecureCom Diagnostics.app`. See [Mac setup](docs/simulator-setup.md#securecom-diagnostics) for prerequisites and both Terminal commands.
 
 1. Open **New Test → Simulators** and select the enrollment profile. For a fresh pair, use **Start Backend** and follow the [installation and enrollment steps](docs/simulator-setup.md#install-securecom-and-make-a-call). Keep existing enrollments and update both Debug apps in place.
 2. Select the two simulators and click **Start Test** with **Launch together** enabled. Diagnostics starts or reuses its backend and presents the phones in separate Device Hub windows. Join the invitation on any already-open app. Check **Participants** for all three logs.
@@ -129,10 +128,18 @@ open "build/Current/SecureCom Diagnostics.app"
 
 For a manual call, start the same backend directly. Use one command for the selected pair and leave that Terminal tab open.
 
-| Enrollment profile | Command |
-| --- | --- |
-| Default | `npm --prefix Backend start` |
-| Example second pair | `SC_SIMULATOR_PROFILE=iphone17 npm --prefix Backend start` |
+**Default pair**
+
+```sh
+npm --prefix Backend start
+```
+
+**Second pair** (`iphone17` profile)
+
+```sh
+SC_SIMULATOR_PROFILE=iphone17 \
+npm --prefix Backend start
+```
 
 Both profiles share the same ports and keep separate enrollment records. Stop the running service before switching profiles or launchers. [Set up both simulators, find the correct codes and troubleshoot enrollment](docs/simulator-setup.md).
 
