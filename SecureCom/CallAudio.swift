@@ -8,6 +8,8 @@ nonisolated struct AudioAccess: Decodable {
     let token: String
 }
 
+private struct AudioDisconnected: Error {}
+
 struct AudioFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -23,6 +25,9 @@ struct AudioActivity {
     private(set) var receivedPackets: UInt64 = 0
     private(set) var isLive = false
     private var peerTrack: ObjectIdentifier?
+    private var previousCount: UInt64?
+    private var previousStamp: Double?
+    private(set) var progressed = false
     private var lastProgress: ContinuousClock.Instant?
 
     init(attempt: AudioAttempt, status: String = "Checking microphone permission…", canRetry: Bool = false) {
@@ -35,16 +40,30 @@ struct AudioActivity {
         self = AudioActivity(attempt: attempt, status: "Reconnecting audio…")
     }
 
-    mutating func sample(microphone: Bool, track: ObjectIdentifier?, packets: UInt64,
-                         now: ContinuousClock.Instant = .now) {
+    mutating func sample(microphone: Bool, track: ObjectIdentifier?, packets: UInt64?,
+                         stamp: Double? = nil, now: ContinuousClock.Instant = .now) {
         monitoring = true
-        if track == nil || track != peerTrack || packets < receivedPackets {
+        progressed = false
+        if track == nil || track != peerTrack || packets == nil {
             lastProgress = nil
-        } else if packets > receivedPackets {
-            lastProgress = now
+            previousCount = nil
+            previousStamp = nil
+            receivedPackets = 0
         }
         peerTrack = track
-        receivedPackets = track == nil ? 0 : packets
+        let fresh = previousStamp.map { previous in stamp.map { $0 > previous } ?? false } ?? true
+        if track != nil, let packets, fresh {
+            if let previousCount {
+                if packets < previousCount { lastProgress = nil }
+                if packets > previousCount {
+                    lastProgress = now
+                    progressed = true
+                }
+            }
+            previousStamp = stamp
+            previousCount = packets
+            receivedPackets = packets
+        }
         microphonePublished = microphone
         // Allow several one-second SDK statistics intervals before aging out.
         let receiving = lastProgress.map { $0.duration(to: now) < .seconds(4) } ?? false
@@ -60,7 +79,7 @@ struct AudioActivity {
 }
 
 enum AudioRoomSample {
-    case connected(microphone: Bool, track: ObjectIdentifier?, packets: UInt64)
+    case connected(microphone: Bool, track: ObjectIdentifier?, packets: UInt64?, stamp: Double? = nil)
     case reconnecting, disconnected
 }
 
@@ -70,6 +89,7 @@ protocol AudioRoom: AnyObject {
     func connect(_ credentials: AudioAccess) async throws
     func publish() async throws
     var sample: AudioRoomSample { get }
+    var signals: RoomSignals { get }
     func suspendCapture() async
     func disconnect() async -> Bool
 }
@@ -78,6 +98,11 @@ protocol AudioRoom: AnyObject {
 // main actor, including a stop that arrives while input is being enabled.
 private actor CallAudioEngine {
     static let shared = CallAudioEngine()
+
+    func prepare() {
+        LiveKitSDK.prepare()
+        AudioManager.prepare()
+    }
 
     func enable() throws {
         try Task.checkCancellation()
@@ -107,8 +132,32 @@ private actor CallAudioEngine {
     }
 }
 
+// Delegate callbacks only wake the owner. Re-read the current SDK state on
+// the main actor, coalescing bursts and retaining a timer for missed updates.
+nonisolated final class RoomSignals: NSObject, RoomDelegate, TrackDelegate, Sendable {
+    let events = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    func wake() { events.continuation.yield(()) }
+
+    func track(_ track: Track, didUpdateStatistics: TrackStatistics, simulcastStatistics: [VideoCodec: TrackStatistics]) {
+        wake()
+    }
+
+    func room(_ room: Room, didUpdateConnectionState connectionState: ConnectionState, from oldConnectionState: ConnectionState) {
+        wake()
+    }
+    func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+        wake()
+    }
+}
+
 private final class LiveKitAudioRoom: AudioRoom {
-    private let room = Room(roomOptions: RoomOptions(reportRemoteTrackStatistics: true))
+    let signals = RoomSignals()
+    private let room: Room
+
+    init() {
+        room = Room(delegate: signals, roomOptions: RoomOptions(reportRemoteTrackStatistics: true))
+    }
+    private weak var observed: Track?
     private var requestedInput = false
     #if DEBUG
     // Weak identity prevents address reuse from joining unrelated track histories.
@@ -145,16 +194,23 @@ private final class LiveKitAudioRoom: AudioRoom {
         case .connected:
             let track = room.remoteParticipants.values.flatMap(\.audioTracks)
                 .first { $0.source == .microphone && !$0.isMuted && $0.track != nil }?.track
+            if track !== observed {
+                observed?.remove(delegate: signals)
+                observed = track
+                track?.add(delegate: signals)
+            }
             let inbound = track?.statistics?.inboundRtpStream ?? []
+            let counts = inbound.compactMap(\.packetsReceived)
+            let stamp = inbound.map(\.timestamp).filter(\.isFinite).min()
+            let packets = counts.isEmpty || counts.count != inbound.count || stamp == nil ? nil : counts.reduce(0, &+)
             #if DEBUG
             if let log = Diagnostics.current, !log.closing {
                 if track !== incoming { incomingNumber += 1; incoming = track }
                 log.record(.incoming) {
                     $0.track = track == nil ? nil : incomingNumber
                     $0.streams = inbound.count
-                    let counts = inbound.compactMap(\.packetsReceived)
-                    $0.packets = counts.isEmpty || counts.count != inbound.count ? nil : counts.reduce(0, &+)
-                    $0.sampleUs = inbound.map(\.timestamp).filter(\.isFinite).min()
+                    $0.packets = packets
+                    $0.sampleUs = stamp
                 }
                 let local = room.localParticipant.audioTracks.first { $0.source == .microphone }?.track
                 if local !== outgoing { outgoingNumber += 1; outgoing = local }
@@ -170,7 +226,7 @@ private final class LiveKitAudioRoom: AudioRoom {
             #endif
             return .connected(microphone: room.localParticipant.isMicrophoneEnabled(),
                               track: track.map(ObjectIdentifier.init),
-                              packets: inbound.compactMap(\.packetsReceived).reduce(0, +))
+                              packets: packets, stamp: stamp)
         case .reconnecting, .connecting: return .reconnecting
         case .disconnected, .disconnecting: return .disconnected
         @unknown default: return .disconnected
@@ -235,6 +291,27 @@ final class CallAudio: CallAudioClient {
     private var worker: Task<Void, Never>?
     private var cleanup: Task<Void, Never>?
     private var owner = 0
+    private var interrupted = false
+    private var prepared = false
+
+    // Warm the SDK's shared objects once while approvals are pending. This
+    // doesn't create a room, request a token, enable input or start capture.
+    func prepare() {
+        guard !prepared, room == nil, cleanup == nil else { return }
+        prepared = true
+        Task {
+            #if DEBUG
+            let logging = Diagnostics.current
+            logging?.record(.prepare, .started)
+            #endif
+            await CallAudioEngine.shared.prepare()
+            #if DEBUG
+            logging?.record(.prepare, .success)
+            #endif
+        }
+    }
+
+    var checkDisconnect: ((AudioAttempt) async -> Bool)?
 
     init(makeRoom: @escaping @MainActor () -> any AudioRoom = { LiveKitAudioRoom() }) {
         self.makeRoom = makeRoom
@@ -265,7 +342,14 @@ final class CallAudio: CallAudioClient {
             return
         }
 
+        interrupted = false
+        #if DEBUG
+        Diagnostics.current?.record(.roomInit, .started, call: attempt.callID)
+        #endif
         let current = makeRoom()
+        #if DEBUG
+        Diagnostics.current?.record(.roomInit, .success, call: attempt.callID)
+        #endif
         room = current
         #if DEBUG
         traceAttempt = attempt
@@ -283,7 +367,18 @@ final class CallAudio: CallAudioClient {
                 if self.owner == generation { self.stop() }
             }
         }
-        if generation == owner { tearDown() }
+        guard generation == owner else { return }
+        tearDown()
+        // Room closure can precede the other phone's hangup reaching /state.
+        // Start stopping input first. Never restart a disconnected room automatically.
+        guard interrupted, !Task.isCancelled else { return }
+        let stillActive = await checkDisconnect?(attempt) ?? true
+        guard generation == owner, stillActive, !Task.isCancelled else { return }
+        activity = AudioActivity(attempt: attempt, status: "Audio disconnected. Try again.", canRetry: true)
+        #if DEBUG
+        Diagnostics.current?.record(.failed, .interrupted, call: attempt.callID)
+        record("Audio disconnected during an active call", step: .incomingAudio)
+        #endif
     }
 
     func stop() {
@@ -307,7 +402,9 @@ final class CallAudio: CallAudioClient {
             let attempt = traceAttempt
             let stopped = await Diagnostics.$owningEpoch.withValue(mediaEpoch) {
                 await Diagnostics.$operation.withValue(mediaOperation) {
+                    Diagnostics.current?.record(.stopInput, .started, call: attempt?.callID)
                     await current.suspendCapture()
+                    Diagnostics.current?.record(.stopInput, .completedSuspension, call: attempt?.callID)
                     Diagnostics.current?.record(.suspend, .completedSuspension, call: attempt?.callID)
                     Diagnostics.current?.record(.worker, .waiting, call: attempt?.callID)
                     await finishing?.value
@@ -412,6 +509,10 @@ final class CallAudio: CallAudioClient {
                 throw AudioFailure(message: "Microphone couldn’t start. Try audio again.")
             }
             try await monitor(current, attempt: attempt, started: started)
+        } catch is AudioDisconnected {
+            guard !Task.isCancelled else { return }
+            interrupted = true
+            activity = AudioActivity(attempt: attempt, status: "Checking call status…")
         } catch {
             #if DEBUG
             Diagnostics.current?.record(Task.isCancelled ? .discarded : .failed, Task.isCancelled ? .canceled : Diagnostics.error(error), call: attempt.callID)
@@ -429,11 +530,22 @@ final class CallAudio: CallAudioClient {
         #if DEBUG
         var reconnecting = false
         var sawPeerAudio = false
+        var sawProgress = false
         #endif
-        while room === current {
+        let signals = current.signals
+        let timer = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(450))
+                signals.wake()
+            }
+        }
+        defer { timer.cancel() }
+        signals.wake()
+        for await _ in signals.events.stream {
+            guard room === current else { return }
             try Task.checkCancellation()
             switch current.sample {
-            case .connected(let microphone, let track, let packets):
+            case .connected(let microphone, let track, let packets, let stamp):
                 #if DEBUG
                 if reconnecting {
                     Diagnostics.current?.record(.reconnect, .success, call: attempt.callID)
@@ -441,16 +553,26 @@ final class CallAudio: CallAudioClient {
                     reconnecting = false
                 }
                 #endif
-                activity?.sample(microphone: microphone, track: track, packets: packets)
-                if packets > 0 && establishedCallID != attempt.callID { establishedCallID = attempt.callID }
+                activity?.sample(microphone: microphone, track: track, packets: packets, stamp: stamp)
+                if (packets ?? 0) > 0 && establishedCallID != attempt.callID { establishedCallID = attempt.callID }
                 #if DEBUG
                 Diagnostics.current?.record(.sample, .connected, call: attempt.callID) {
                     $0.attempt = attempt.retry
                     $0.packets = packets
+                    $0.sampleUs = stamp
+                    $0.fresh = activity?.progressed
                     $0.live = activity?.isLive
                     $0.mic = microphone
                 }
-                if !sawPeerAudio && packets > 0 {
+                if !sawProgress && activity?.progressed == true {
+                    sawProgress = true
+                    Diagnostics.current?.record(.firstProgress, .confirmed, call: attempt.callID) {
+                        $0.packets = packets
+                        $0.sampleUs = stamp
+                        $0.live = activity?.isLive
+                    }
+                }
+                if !sawPeerAudio && (packets ?? 0) > 0 {
                     record("Received peer audio packets", step: .incomingAudio)
                     record("Audio startup to first observed peer packets · \(started.duration(to: .now).traceMilliseconds) ms")
                     sawPeerAudio = true
@@ -468,11 +590,9 @@ final class CallAudio: CallAudioClient {
             case .disconnected:
                 #if DEBUG
                 Diagnostics.current?.record(.disconnected, call: attempt.callID)
-                record("LiveKit connection lost", step: .incomingAudio)
                 #endif
-                throw AudioFailure(message: "Audio disconnected. Try again.")
+                throw AudioDisconnected()
             }
-            try await Task.sleep(for: .milliseconds(450))
         }
     }
 }

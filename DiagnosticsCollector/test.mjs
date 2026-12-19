@@ -368,7 +368,9 @@ test('Device Hub discovery labels each iPhone runtime and boots only selected, s
     const a='00000000-0000-0000-0000-000000000012', b='00000000-0000-0000-0000-000000000013';
     const phone={name:'iPhone 17 Pro Max A',deviceTypeIdentifier:'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max'};
     const commands=[];
+    let inventories=0;
     const launcher=new Launcher(folder(t),async(...args)=>{
+        if (args[1]==='list') inventories++;
         if (args[1]==='list') return JSON.stringify({devices:{'com.apple.CoreSimulator.SimRuntime.iOS-27-2':[
             {...phone,udid:a,state:'Shutdown'}, {...phone,name:'iPhone 17 Pro Max B',udid:b,state:'Booted'},
             {name:'iPad',udid:'00000000-0000-0000-0000-000000000014',deviceTypeIdentifier:'com.apple.CoreSimulator.SimDeviceType.iPad'}
@@ -377,8 +379,12 @@ test('Device Hub discovery labels each iPhone runtime and boots only selected, s
     });
     const rows=await launcher.devices('simulator');
     assert.deepEqual(rows.map(d=>[d.id,d.os]),[[a,'27.2'],[b,'27.2']]);
-    await launcher.boot(a);
-    await launcher.boot(b);
+    const [cold,ready]=await Promise.all([launcher.boot(a),launcher.boot(b)]);
+    assert.equal(cold,undefined);
+    assert.equal(ready.id,b);
+    assert.equal(inventories,2);
+    await launcher.devices('simulator');
+    assert.equal(inventories,3);
     await assert.rejects(launcher.boot('booted'),/select-device/);
     assert.deepEqual(commands,[['simctl','bootstatus',a,'-b']]);
 });
@@ -410,6 +416,10 @@ test('Device Hub launch waits for backend and offers attach for already running 
     assert.equal(calls[0],'backend');
     assert.deepEqual(calls.slice(-2),[['first','foreground'],['second','launch']]);
     assert.equal(run.launches.find(l=>l.source==='A').attach,true);
+    for (const l of run.launches.filter(l=>l.source!=='N')) {
+        const [stage]=l.timings;
+        assert.ok(stage.bootReadyMs<=stage.checkedMs && stage.checkedMs<=stage.launchMs);
+    }
     assert.deepEqual(c.snapshot(null).runs[0].simulators,['first','second']);
 });
 

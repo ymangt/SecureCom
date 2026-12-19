@@ -76,6 +76,7 @@ nonisolated struct CallState: Decodable {
     var roomAccess = false
     var roomClosurePending: Bool?
     var participantRemovalPending: Bool?
+    var changeVersion: String?
     #if DEBUG
     // Local correlation is never decoded from the server.
     var observationID: String?
@@ -214,6 +215,11 @@ final class CallModel {
         #endif
         self.enrollment = enrollment
         checkInstallation()
+        (self.audio as? CallAudio)?.checkDisconnect = { [weak self] attempt in
+            guard let self, self.audioAttempt == attempt else { return false }
+            if !self.busy { await self.refresh() }
+            return self.audioAttempt == attempt
+        }
         #if DEBUG
         self.audio.trace = { [weak self] attempt, detail, step in
             guard let self, state.callID == attempt.callID, audioRetry == attempt.retry else { return }
@@ -743,9 +749,56 @@ final class CallModel {
         try Task.checkCancellation()
     }
 
+    // This endpoint never returns call state. A wakeup is a reason to fetch
+    // /state, not a grant. Older servers simply omit the version header.
+    private func waitForChange(_ version: String) async throws {
+        guard let enrollment else { throw CancellationError() }
+        var request = URLRequest(url: enrollment.server.appending(path: "changes"), timeoutInterval: 9)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(enrollment.session)", forHTTPHeaderField: "Authorization")
+        request.setValue(version, forHTTPHeaderField: "X-SC-Version")
+        #if DEBUG
+        let logging = Diagnostics.current
+        logging?.record(.watch, .started, call: state.callID)
+        #endif
+        do {
+            let (_, reply) = try await requestData(request)
+            guard let response = reply as? HTTPURLResponse, response.statusCode == 204 else {
+                throw URLError(.badServerResponse)
+            }
+            #if DEBUG
+            let heartbeat = response.value(forHTTPHeaderField: "X-SC-Wake") == "heartbeat"
+            logging?.record(.watch, heartbeat ? .heartbeat : .change, call: state.callID)
+            #endif
+        } catch {
+            #if DEBUG
+            logging?.record(.watch, Task.isCancelled ? .canceled : Diagnostics.error(error))
+            #endif
+            throw error
+        }
+    }
+
     func poll(_ id: Int) async {
+        var reconcile = true
         while !Task.isCancelled && pollID == id {
-            if needsForegroundCheck || !busy { await refresh() }
+            if needsForegroundCheck || (reconcile && !busy) { await refresh() }
+            reconcile = true
+            guard !Task.isCancelled, pollID == id else { return }
+            if let version = state.changeVersion, hasCurrentState {
+                do {
+                    try await waitForChange(version)
+                    // An action can already have delivered the matching snapshot.
+                    // Re-arm with its version. Any intervening change immediately
+                    // wakes the next wait, including changes during this handoff.
+                    while busy && !needsForegroundCheck && pollID == id {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                    reconcile = !hasCurrentState || state.changeVersion == version
+                    continue
+                } catch {
+                    if Task.isCancelled || pollID != id { return }
+                }
+            }
             #if DEBUG
             Diagnostics.current?.record(.wait, .poll) { $0.count = id }
             #endif
@@ -874,6 +927,9 @@ final class CallModel {
             audioIntentCallID = nil
         }
         if let previousAttempt, previousAttempt != audioAttempt { audio.stop() }
+        if active && !updated.roomAccess && !awaitingEndConfirmation {
+            (audio as? CallAudio)?.prepare()
+        }
         hasReceivedState = true
         if connectionIssue != nil {
             recordTrace(.device, "Approval service connection restored")
@@ -1083,13 +1139,19 @@ final class CallModel {
             throw (try? JSONDecoder().decode(ServiceError.self, from: data))
                 ?? ServiceError(error: "The approval service did not accept the request.")
         }
-        let value: Value
+        var value: Value
         do { value = try JSONDecoder().decode(Value.self, from: data) }
         catch {
             #if DEBUG
             stamp(.failed, .decode)
             #endif
             throw error
+        }
+        if var snapshot = value as? CallState,
+           let version = response.value(forHTTPHeaderField: "X-SC-Version"),
+           UUID(uuidString: version) != nil {
+            snapshot.changeVersion = version
+            if let updated = snapshot as? Value { value = updated }
         }
         #if DEBUG
         stamp(.decoded, result: value as? CallState)

@@ -2,7 +2,7 @@
 
 SecureCom is a SwiftUI prototype for two-person audio calls. The Node.js backend keeps the LiveKit room locked until both enrolled devices approve the same call with ML-DSA-65 signatures. Each screen shows whose approval is still needed and whether the local microphone is on.
 
-[Diagnostics](#diagnostics-for-two-device-calls) · [Run locally](#run-locally) · [Verification](#verification) · [Changelog](CHANGELOG.md) · [Versioning](CHANGELOG.md#versioning)
+[Performance](#performance-engineering) · [Diagnostics](#diagnostics-for-two-device-calls) · [Run locally](#run-locally) · [Verification](#verification) · [Changelog](CHANGELOG.md) · [Versioning](CHANGELOG.md#versioning)
 
 ## Motivation
 
@@ -16,13 +16,51 @@ The prototype supports two test identities, John and Mark. The operator assigns 
 - **Requirements** — iOS or iPadOS 27 or later. Physical devices need a passcode, enrolled Face ID and Secure Enclave. The app checks eligibility before showing setup and again before registration.
 - **Testing** — Debug and Release calls passed on iOS 27.2 simulators using software keys. The unsigned device build compiled. Signed installation, Face ID, Secure Enclave signing, iPad behavior and two-way audio on physical iPhones still need verification.
 
+## Performance engineering
+
+The first three simulator calls showed a delay of **827–937 ms** between the backend granting access and the other phone applying that decision. After nine changes guided by SecureCom Diagnostics, the same three scenarios measured **0–7 ms**.
+
+That’s **over 99% less delay** in each pair, with **63% fewer synchronization requests per second** overall. This measures how quickly the other phone learns of approval. Human response time and audio startup are separate intervals.
+
+![Paired simulator results for Tests 0004 through 0009. Each rerun reduced approval delay, revocation delay and time to confirm remote microphone shutdown.](docs/images/call-performance.svg)
+
+| Measurement | Before · Tests 0004–0006 | After · Tests 0007–0009 |
+| --- | ---: | ---: |
+| Final approval to peer state update | 827–937 ms | 0–7 ms |
+| Revocation to peer state update | 620–784 ms | 2–9 ms |
+| Revocation to confirmed peer microphone stop | 271–585 ms | 96–184 ms |
+| Routine state reads per second | 1.92 | 0.32 |
+| Synchronization requests per second, including change waits | 1.92 | 0.72 |
+| Normal hangups flagged as audio failures | 3 of 3 | 0 of 3 |
+
+The ranges include clock uncertainty. A lower bound of zero reflects the limits of clock alignment. Request rates cover both phones and account for different test lengths.
+
+**Local shutdown was less consistent.** In Test 0008, the phone that initiated the hangup took 189 ms to confirm its microphone stopped, up from 71 ms. About 185 ms elapsed during input suspension. Physical iPhone validation is still pending.
+
+[Read the investigation, all nine changes and the limits of the experiment](docs/diagnostics-performance-followup.md)
+
+### How phones learn about a change
+
+A grant could arrive just after a phone checked the server, leaving it waiting almost a second for the next poll. Now the phone keeps an authenticated `POST /changes` request open with the last version it saw. If the version has already changed, the server responds immediately. The phone fetches `/state` to learn what happened.
+
+![Sequence diagram comparing one-second polling with an authenticated change wait followed by a fresh state read. A seven-second heartbeat and one-second polling fallback keep the phone synchronized.](docs/images/state-sync.svg)
+
 ## Diagnostics for two-device calls
 
-A call can end cleanly on one phone while the other reports an audio failure. **SecureCom Diagnostics** is a native SwiftUI app for macOS that brings both phones’ logs and the Node.js backend log into one timeline. It lets you follow a tap through server verification, microphone publication and shutdown.
+**SecureCom Diagnostics** is a native SwiftUI app for macOS. It collects events from both iPhones and the Node.js backend. The report lets you follow a tap through server verification, microphone publication and shutdown.
 
-In Test 0006, the report flagged a disconnect on iPhone B just after the backend accepted a normal hangup. The same phone then confirmed that audio had stopped. The warning gave us a specific sequence of events to investigate.
+[The original Test 0006 report](docs/images/diagnostics-0006.png) flagged a disconnect on iPhone B just after a normal hangup. The phone then confirmed that audio had stopped. In Test 0009, the same pair repeated the call with the same person hanging up. The warning disappeared.
 
-![Diagnostics report for Test 0006 showing all three logs, the call timeline and a disconnect warning followed by confirmed audio shutdown](docs/images/diagnostics-0006.png)
+![SecureCom Diagnostics showing Test 0009, all three logs and the sequence from starting the call to hanging up](docs/images/diagnostics-0009.png)
+
+<details>
+<summary>Compare Tests 0006 and 0009 side by side</summary>
+
+![The native Compare view shows one warning in Test 0006 and none in Test 0009. Both calls ended by hangup.](docs/images/diagnostics-compare.png)
+
+**Wait for access** includes the participants’ time to approve. The performance chart measures the much shorter interval after the backend grants access.
+
+</details>
 
 [Run a test](#cross-device-diagnostics) · [Explore a synthetic report](docs/diagnostic-report-example/Report.md) · [Read the evidence guide](docs/reviewer.md)
 
@@ -44,7 +82,7 @@ flowchart TD
     Token --> Audio["Join LiveKit and publish microphone audio"]
 ```
 
-1. **Enroll once.** Each installation sends its setup code, ML-DSA-65 public key and, when available, P-256 public key to the backend. Private keys stay on the device.
+1. **Enroll once.** Each installation sends its setup code, ML-DSA-65 public key and, when available, P-256 public key to the backend. Private keys stay on the device. Once enrolled, you can choose **Enable Microphone** before a call. This asks for permission without starting audio. You can also wait until your first approved call.
 2. **Approve the call.** Either participant can start the call. Tapping **Approve** requests a single-use challenge tied to the participant and call. On a physical iPhone, each new approval requires Face ID, even if the phone is already unlocked. The app rechecks the call after authentication and before signing. The simulator skips Face ID.
 3. **Meet both deadlines.** Each challenge expires 60 seconds after issue. The first verified ML-DSA-65 approval starts a separate 60-second window for the other participant, whose approval must arrive before both deadlines. If that window expires, start a new call. Both screens show the required ML-DSA-65 result and the optional P-256 ECDSA result. ECDSA alone can never unlock the room.
 4. **Join audio.** Approving in this session lets audio start when both approvals pass. If you quit and reopen the app during an approved call, tap **Join Audio** to return. Until then the app requests no room token and leaves the microphone off. An ordinary reconnect in the same session retains your choice.
@@ -52,13 +90,13 @@ flowchart TD
 
 ### Reading the call screen
 
-**Live** means the local microphone is published and incoming packets have advanced on the current peer track within four seconds. A quiet or stalled stream can show a waiting state while the microphone is still on. Packet counts cannot confirm what the other person hears.
+**Live** means the local microphone is published and two distinct SDK readings showed packet progress on the current peer track within the last four seconds. The first packet count establishes a baseline. A quiet or stalled stream can show a waiting state while the microphone is still on. Packet counts cannot confirm what the other person hears.
 
 **Stopping microphone…** means local shutdown is in progress. SecureCom checks the LiveKit audio engine and local publication before reporting the microphone off. If that check fails, **Retry microphone stop** repeats local cleanup. A new audio session waits for cleanup.
 
 If the approval service becomes unreachable, the app marks previous results as out of date and retries automatically. Before the first successful check, call status is unknown. If the server has yet to confirm a hang-up, retry ending the call. Both clients show **Call approvals revoked** and **Room access · Locked** once they learn that the call ended.
 
-All windows share one call session. SecureCom pauses approval polling while inactive and refreshes on return. A system permission prompt can interrupt the app without ending the call. Backgrounding cancels an unfinished approval before submission and clears a pending microphone join. Submitted requests can still complete on the server. Established audio can continue if iOS permits. A confirmed remote end stops it.
+All windows share one call session. While active, the app waits for an authenticated change notification and fetches fresh state on a change or after seven seconds. Only the state response can authorize a join. Older servers and failed waits use a one-second polling fallback. The app pauses these checks while inactive and refreshes on return. A system permission prompt can interrupt the app without ending the call. Backgrounding cancels an unfinished approval before submission and clears a pending microphone join. Submitted requests can still complete on the server. Established audio can continue if iOS permits. A confirmed remote end stops it.
 
 ## Security design
 

@@ -11,12 +11,13 @@ nonisolated enum RunEventKind: String, Codable {
     case begin, end, onset, cutoff, marker, challenge, signatureBytes, scene, unlock, installation, eligibility, storage, binding, restoredEnd
     case tap, intent, refused, operation, completed, failed, discarded, cancel, wait, resume, skipped
     case send, response, transport, decoded, applied, stale, render, face, key, signature, revalidate
+    case watch, readiness, prepare, roomInit, firstProgress, stopInput
     case audioIntent, permission, connect, input, publish, sample, incoming, outgoing, reconnect, disconnected
     case suspend, worker, disconnect, engine, stopped, routeChange, interruption, path
 }
 
 nonisolated enum Cause: String, Codable {
-    case attached, remote, expired, privacy
+    case attached, remote, expired, privacy, change, heartbeat, interrupted
     case register, start, approve, end, retry, retryStop, join, poll, foreground, background, inactive, active
     case invalidBinding, storage, keyUnavailable, unsupportedDevice, faceIDRequired, lockedOut, passcodeRequired
     case biometryUnavailable, canceled, generation, revision, busy, unavailable, denied, stale, timeout, offline

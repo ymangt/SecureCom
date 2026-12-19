@@ -1,4 +1,50 @@
 import SwiftUI
+import AVFAudio
+
+private struct MicrophoneReadiness: View {
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+    @State private var permission = AVAudioApplication.shared.recordPermission
+    @State private var requesting = false
+
+    var body: some View {
+        Group {
+            if permission != .granted {
+                Section {
+                    if permission == .denied {
+                        Button("Open Microphone Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                    } else {
+                        Button("Enable Microphone") {
+                            requesting = true
+                            Task {
+                                #if DEBUG
+                                let logging = Diagnostics.current
+                                logging?.record(.readiness, .started)
+                                #endif
+                                _ = await AVAudioApplication.requestRecordPermission()
+                                permission = AVAudioApplication.shared.recordPermission
+                                #if DEBUG
+                                logging?.record(.readiness, permission == .granted ? .success : .denied)
+                                #endif
+                                requesting = false
+                            }
+                        }
+                        .disabled(requesting)
+                        .accessibilityIdentifier("prepare-microphone")
+                    }
+                } footer: {
+                    Text("Allow microphone access now to avoid a prompt during your first call. Your microphone stays off until you both approve.")
+                }
+            }
+        }
+        .onChange(of: phase) {
+            if phase == .active { permission = AVAudioApplication.shared.recordPermission }
+        }
+    }
+}
+
 
 struct ContentView: View {
     let model: CallModel
@@ -33,6 +79,7 @@ struct ContentView: View {
                 #endif
                 if let enrollment = model.enrollment {
                     callSections(enrollment)
+                    if !model.active && !model.busy { MicrophoneReadiness() }
                 } else if let issue = model.installationIssue {
                     Section("Installation unavailable") {
                         Label(issue.localizedDescription, systemImage: "exclamationmark.triangle")

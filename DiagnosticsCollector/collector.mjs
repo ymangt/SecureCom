@@ -189,6 +189,7 @@ export function collector(lib, tls, destination, hooks={}) {
                     && (!l.build || l.build===m.build) && Number.isSafeInteger(m.seq) && m.seq>=0
                     && Number.isSafeInteger(m.drops) && m.drops>=0 && m.mode===r.profile.mode);
                 const first=!l.build;
+                if (first && l.timings?.length) l.timings.at(-1).recordingAt=Date.now();
                 Object.assign(l,{build:m.build,seq:m.seq,drops:m.drops});
                 lib.save(r,l,first?'recording':undefined);
                 if (first || r.stop || m.mark!==r.mark && r.mark) return reply();

@@ -27,7 +27,10 @@ export class Launcher {
     }
     async devices(mode) {
         if (mode==='simulator') {
-            const {devices}=JSON.parse(await this.run('simctl','list','devices','available','--json'));
+            // Share only an in-flight inventory. Never cache a pre-boot result.
+            this.inventory ??= this.run('simctl','list','devices','available','--json')
+                .finally(()=>{ this.inventory=undefined; });
+            const {devices}=JSON.parse(await this.inventory);
             return Object.entries(devices).filter(([runtime])=>runtime.includes('iOS-')).flatMap(([runtime,values])=>
                 values.filter(d=>uuid.test(d.udid) && d.deviceTypeIdentifier?.includes('.iPhone-')).map(d=>({
                     id:d.udid,name:d.name,status:d.state,os:runtime.split('iOS-').at(-1).replaceAll('-','.')
@@ -47,17 +50,22 @@ export class Launcher {
         requireOK(device,'waiting-for-device');
         if (device.status!=='Booted') {
             await this.run('simctl','bootstatus',key,'-b').catch(()=>requireOK(false,'simulator-boot-failed'));
+            return;
         }
+        return device;
     }
-    async check(mode,key) {
+    async check(mode,key,booted) {
         requireOK(uuid.test(key),'select-device');
-        const d=(await this.devices(mode)).find(d=>d.id===key);
+        const d=mode==='simulator' && booted?.id===key ? booted :
+            (await this.devices(mode)).find(d=>d.id===key);
         requireOK(d && ['Booted','Paired'].includes(d.status),'waiting-for-device');
         if (mode==='simulator') {
-            const app=await this.run('simctl','get_app_container',key,bundle,'app');
+            const [app,tasks]=await Promise.all([
+                this.run('simctl','get_app_container',key,bundle,'app'),
+                this.run('simctl','spawn',key,'launchctl','list')
+            ]);
             const bin=join(app,'SecureCom.debug.dylib');
             requireOK(existsSync(bin),'install-debug');
-            const tasks=await this.run('simctl','spawn',key,'launchctl','list');
             return {build:digest(readFileSync(bin)),running:tasks.split('\n').some(line=>/^\d+\s/.test(line) && line.includes(bundle+'['))};
         }
         const apps=await this.device('device','info','apps','--device',key)
@@ -76,13 +84,14 @@ export class Launcher {
         return {version:String(app.bundleVersion??'unknown'),running:paths.some(path=>typeof path==='string' &&
             path.endsWith('/SecureCom.app/SecureCom'))};
     }
-    async provision(mode,key,ticket,action,authorized=()=>true) {
-        const info=await this.check(mode,key);
+    async provision(mode,key,ticket,action,authorized=()=>true,checked) {
+        const info=mode==='simulator' && checked?.key===key ? checked.info : await this.check(mode,key);
         requireOK(authorized(),'authorization-ended');
         const file='sc-'+ticket.launch+'.json';
         requireOK(action!=='launch' || !info.running,'already-running-use-attach');
         if (mode==='simulator') {
             const data=await this.run('simctl','get_app_container',key,bundle,'data');
+            requireOK(authorized(),'authorization-ended');
             const tmp=join(data,'tmp');
             requireOK(lstatSync(tmp).isDirectory());
             atomic(join(tmp,file),JSON.stringify(ticket));

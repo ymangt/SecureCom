@@ -665,3 +665,56 @@ test('managed capture and unauthenticated clock observations cannot advance appr
     assert.deepEqual(file.trim().split('\n').map(x=>JSON.parse(x).kind),
         ['begin','profile','onset','receipt','reply','finish','cutoff','end']);
 });
+
+test('authenticated change waits wake across creation, approvals, hangup and shutdown', async t => {
+    const { url, invoke, approval, registrations, shutdown } = await fixture(t);
+    let version;
+    async function read() {
+        const state = await invoke('Mark', '/state', {}, h => { version = h.get('x-sc-version'); });
+        assert.ok(version);
+        return state;
+    }
+    const wait = async (value = version, user = 'Mark') => {
+        const response = await fetch(url+'/changes', {method:'POST', headers:{
+            Authorization:'Bearer '+registrations[user], 'X-SC-Version':value
+        }, signal:AbortSignal.timeout(2500)});
+        assert.equal(await response.text(), '');
+        return response.status;
+    };
+    assert.equal((await read()).roomAccess, false);
+    assert.equal(await wait(version,'none'), 401);
+    const initial = version;
+    const ready = wait();
+    const { callID } = await invoke('John','/call');
+    assert.equal(await ready, 204);
+    assert.equal(await wait(initial), 204);
+    for (const person of ['John','Mark']) {
+        assert.equal((await read()).roomAccess,false);
+        const wake = wait();
+        const challenge = await invoke(person,'/challenge',{ callID });
+        await invoke(person,'/approve',{callID, ...approval(person,challenge)});
+        assert.equal(await wake,204);
+    }
+    assert.equal((await read()).roomAccess,true);
+    const ended = wait();
+    await invoke('John','/hangup',{callID});
+    assert.equal(await ended,204);
+    assert.equal((await read()).ended,true);
+    const finish = wait();
+    await new Promise(resolve => setTimeout(resolve,50));
+    await shutdown();
+    assert.equal(await finish,503);
+});
+
+test('approval deadline wakes the other participant with authoritative expiry', async t => {
+    const { url, invoke, approval, registrations } = await fixture(t,{approvalWindow:150});
+    const { callID } = await invoke('John','/call');
+    const challenge = await invoke('John','/challenge',{callID});
+    let version;
+    await invoke('John','/approve',{callID,...approval('John',challenge)},h=>{version=h.get('x-sc-version');});
+    const result = await fetch(url+'/changes',{method:'POST',headers:{
+        Authorization:'Bearer '+registrations.Mark, 'X-SC-Version':version
+    },signal:AbortSignal.timeout(2000)});
+    assert.equal(result.status,204);
+    assert.equal((await invoke('Mark','/state')).termination.reason,'approvalExpired');
+});

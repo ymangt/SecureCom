@@ -1,5 +1,7 @@
 # Reconstructing a SecureCom test
 
+See the [simulator comparison for Tests 0004–0009](diagnostics-performance-followup.md) for measured latency, request counts and limitations.
+
 | Question | Minimum observations | Independent check | Limit |
 |---|---|---|---|
 | Was the installation usable? | Eligibility, storage, submitted slot, bind/retry and save | Reopen and challenge | Key continuity needs hardware |

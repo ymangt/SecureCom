@@ -169,6 +169,14 @@ function describe(result,context) {
         return index(x)-index(y);
     });
     if (all.length) audio.push('A rising count on one track supports packet progress. Speech, the last audible sample and system microphone indicator require independent checks. Room deletion cannot prove old-token rejection.');
+    for (const source of ['A','B']) {
+        const watches=all.filter(e=>e.source===source && e.kind==='watch');
+        if (!watches.length) continue;
+        const count=reason=>watches.filter(e=>e.reason===reason).length;
+        const reads=all.filter(e=>e.source===source && e.kind==='send' && e.route==='state' && !e.op).length;
+        time.push(label(source)+' · '+reads+' routine state reads · '+count('started')+' change waits started · '+
+            count('change')+' change notifications · '+count('heartbeat')+' periodic checks. A wait can span capture boundaries.');
+    }
     const polls=a.delays.filter(x=>x.stage==='poll wait to next state request');
     for (const source of ['A','B']) {
         const waits=polls.filter(x=>x.start.startsWith(source+'/')).sort((a,b)=>a.elapsedMs-b.elapsedMs);
@@ -194,7 +202,7 @@ function describe(result,context) {
     if (!clean) next.push('Reconcile missing launches and local files. Recover the original epoch and compare the next revision before attributing silence to a crash.');
     if (issues.length) next.push('Inspect '+issues[0].split(' ')[0]+' and its request or operation. Repeat with a delay at one boundary. Compare the backend decision and subsequent polling.');
     const slowest=a.effects.slice().sort((a,b)=>b.high-a.high)[0];
-    if (slowest) next.push('Check '+slowest.decision+' → '+slowest.applied+'. Compare the preceding poll wait with server handling. A short wait would argue against polling as the explanation.');
+    if (slowest) next.push('Check '+slowest.decision+' → '+slowest.applied+'. Compare the preceding notification or poll wait with server handling.');
     refs.push('A and B identify phones, N the backend. Each reference adds a recording epoch prefix and sequence. PTS means presentation timestamp. See reviewer.md for the full guide.');
     for (const section of sections) if (!section.lines.length) section.lines.push('Unavailable or not exercised.');
     a.sections=sections;

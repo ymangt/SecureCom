@@ -687,6 +687,21 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testMissingOrRepeatedSDKSampleCannotEstablishLive() {
+        var activity = AudioActivity(attempt: AudioAttempt(callID: "one", retry: 0))
+        let track = ObjectIdentifier(self)
+        activity.sample(microphone: true, track: track, packets: nil)
+        activity.sample(microphone: true, track: track, packets: 21, stamp: 100)
+        XCTAssertFalse(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: 22, stamp: 100)
+        XCTAssertFalse(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: 25, stamp: 101)
+        XCTAssertTrue(activity.isLive)
+        activity.sample(microphone: true, track: track, packets: nil)
+        XCTAssertFalse(activity.isLive)
+    }
+
+    @MainActor
     func testLiveRequiresRecentProgressOnTheSameTrackAndLocalPublication() {
         let track = ObjectIdentifier(self)
         let replacement = ObjectIdentifier(AudioClientSpy.self)
@@ -822,6 +837,46 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(requests.first, requests.last)
         XCTAssertEqual(model.enrollment?.person, .john)
         XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testLegacyServerAndFailedWaitBothFallBackToStateReads() async throws {
+        for legacy in [true, false] {
+            let fixture = try CallFixture()
+            defer { fixture.clear() }
+            let backend = fixture.backend
+            backend.version = legacy ? nil : UUID().uuidString
+            backend.failWatch = true
+            backend.beforeStateResponse = { backend.ended = true }
+            let model = fixture.model
+            model.sceneChanged(.active)
+            let id = try XCTUnwrap(model.pollID)
+            let task = Task { await model.poll(id) }
+            defer { task.cancel() }
+            try await waitUntil { model.state.ended }
+            task.cancel()
+            await task.value
+            XCTAssertEqual(backend.stateRequests, 2)
+            XCTAssertEqual(backend.watches > 0, !legacy)
+        }
+    }
+
+    @MainActor
+    func testChangeNotificationReconcilesAndCancellationStopsWatching() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        fixture.backend.version = UUID().uuidString
+        let model = fixture.model
+        model.sceneChanged(.active)
+        let id = try XCTUnwrap(model.pollID)
+        let task = Task { await model.poll(id) }
+        defer { task.cancel() }
+        try await waitUntil { fixture.backend.watches == 2 }
+        XCTAssertEqual(fixture.backend.stateRequests, 2)
+        XCTAssertTrue(model.state.ended)
+        task.cancel()
+        await task.value
+        XCTAssertEqual(fixture.backend.watches, 2)
     }
 
     @MainActor
@@ -1229,6 +1284,31 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRoomClosureStopsInputAndOnlyOffersRetryForAnActiveCall() async throws {
+        for ended in [true, false] {
+            let room = AudioRoomStub()
+            let audio = CallAudio { room }
+            let fixture = try CallFixture(client: audio)
+            defer { fixture.clear() }
+            let model = fixture.model
+            await model.refresh()
+            model.joinAudio()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            let join = Task { await model.runAudio(attempt) }
+            try await waitUntil { room.capturing }
+            fixture.backend.ended = ended
+            room.closed = true
+            room.signals.wake()
+            await join.value
+            try await waitUntil { audio.stopState == nil }
+            XCTAssertFalse(room.capturing)
+            XCTAssertEqual(room.disconnects, 1)
+            XCTAssertEqual(model.currentAudio?.canRetry == true, !ended)
+            XCTAssertEqual(model.active, !ended)
+        }
+    }
+
+    @MainActor
     func testMicrophoneStopsBeforeHangUpResponse() async throws {
         let room = AudioRoomStub()
         let audio = CallAudio { room }
@@ -1463,6 +1543,9 @@ private final class IdentityStub: CallIdentity {
 
 @MainActor
 private final class ApprovalServiceStub {
+    var version: String?
+    var watches = 0
+    var failWatch = false
     var beforeRegistrationResponse: (() async -> Void)?
     var loseRegistrationResponse = false
     private(set) var registrations: [[String: String]] = []
@@ -1496,6 +1579,16 @@ private final class ApprovalServiceStub {
         let body: [String: Any]
         var status = 200
         switch url.lastPathComponent {
+        case "changes":
+            watches += 1
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-SC-Version"), version)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-enrollment")
+            if failWatch { throw URLError(.cannotConnectToHost) }
+            if watches > 1 { try await Task.sleep(for: .seconds(30)) }
+            version = UUID().uuidString
+            ended = true
+            body = [:]
+            status = 204
         case "call":
             startRequests += 1
             callID = "started-call"
@@ -1552,7 +1645,7 @@ private final class ApprovalServiceStub {
             XCTFail("Unexpected approval service request")
             throw URLError(.unsupportedURL)
         }
-        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: version.map { ["X-SC-Version": $0] }))
         return (try JSONSerialization.data(withJSONObject: body), response)
     }
 
@@ -1638,8 +1731,11 @@ private final class AudioRoomStub: AudioRoom {
         if failPublish { throw AudioFailure(message: "Publication failed") }
     }
 
+    let signals = RoomSignals()
+    var closed = false
     var sample: AudioRoomSample {
-        .connected(microphone: capturing, track: ObjectIdentifier(self), packets: 10)
+        if closed { return .disconnected }
+        return .connected(microphone: capturing, track: ObjectIdentifier(self), packets: 10)
     }
 
     func suspendCapture() async {

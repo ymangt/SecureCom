@@ -14,6 +14,8 @@
 
 | Open check | What to compare against the evidence |
 |---|---|
+| Microphone readiness | On a fresh enrolled test phone check **Enable Microphone**, denial and Settings recovery, then repeat with permission deferred until approval. Verify no capture during SDK preparation, including on a canceled call. |
+| Notification recovery | Compare change waits over the private network with the polling fallback. Check reconnect after an outage, foreground refresh, normal hangup versus unexpected room loss, actual mic indicators, and local input suspension outliers. |
 | Two successful calls ending from opposite sides | Fresh Face ID, both signature results, separate grants, harmless phrases in separate rooms, actual bidirectional speech, indicator onset and clearance, packet progress, both local stops and cleanup |
 | Withdrawals and races | Reverse roles, cancel before the peer, cross a simultaneous approval, end during Face ID or microphone permission, compare late completions and suppression of obsolete work |
 | Identity and deadlines | Secure Enclave, locked and damaged storage, pending binding after restart, biometric denial, interruption and lockout, optional-key failure, challenge expiry, first approval deadline, token lifetime and enforcement time |

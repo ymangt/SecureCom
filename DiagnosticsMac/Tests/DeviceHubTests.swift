@@ -53,6 +53,7 @@ final class DeviceHubTests: XCTestCase {
     } else {
       session.note = "In-place update • simulator call verification"
     }
+    if let note = env["SC_HUB_NOTE"] { session.note = note }
     session.minutes = 6
     let setup = NSHostingView(rootView: Setup().environment(session))
     setup.frame = CGRect(x: 0, y: 0, width: 950, height: 820)

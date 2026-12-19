@@ -71,6 +71,68 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     }
 
     let call;
+
+    // The cursor is only an invalidation hint. State, including permission to
+    // publish, always comes from a separate authenticated snapshot.
+    let cursor = randomUUID();
+    const versions = new WeakMap();
+    const watchers = new Map();
+    function invalidate() {
+        cursor = randomUUID();
+        for (const finish of [...watchers.values()]) finish(204);
+    }
+    function authenticate(authorization) {
+        const token = typeof authorization === 'string' ? /^Bearer ([\w-]+)$/.exec(authorization)?.[1] : undefined;
+        if (!token) return;
+        const fingerprint = hash(token);
+        return participants.find(person => {
+            const enrolled = state.users[person];
+            return enrolled.mlDsaPublicKey && enrolled.sessionHash === fingerprint;
+        });
+    }
+    function watch(req, res) {
+        // One bounded wait per installation. No credentials in the URL or payload.
+        const user = authenticate(req.headers.authorization);
+        if (stopping || !user || req.method !== 'POST' || req.headers['transfer-encoding']
+            || Number(req.headers['content-length'] ?? 0) !== 0) {
+            res.writeHead(stopping ? 503 : !user ? 401 : 400).end();
+            return;
+        }
+        if (req.headers['x-sc-version'] !== cursor) {
+            res.writeHead(204, {'X-SC-Wake':'change'}).end();
+            return;
+        }
+        watchers.get(user)?.(409);
+        const finish = (status, wake='change') => {
+            clearTimeout(timer);
+            watchers.delete(user);
+            res.off('close', closed);
+            if (status && !res.destroyed) res.writeHead(status,status===204 ? {'X-SC-Wake':wake} : {}).end();
+        };
+        const closed = () => finish(0);
+        const timer = setTimeout(() => finish(204,'heartbeat'), 7000);
+        timer.unref();
+        watchers.set(user, finish);
+        res.once('close', closed);
+    }
+
+    // Wake waiters at the earliest deadline. The ordinary request handler
+    // still enforces expiry, including when there are no connected clients.
+    let expiry;
+    function rescheduleExpiry() {
+        clearTimeout(expiry);
+        if (stopping || !call || call.ended || approvedByBoth(call)) return;
+        const deadlines = Object.values(call.challenges).filter(c => !c.used).map(c => c.expires);
+        if (call.approvalDeadline != null) deadlines.push(call.approvalDeadline);
+        const time = now();
+        const next = Math.min(...deadlines.filter(d => d > time));
+        if (!Number.isFinite(next)) return;
+        expiry = setTimeout(() => {
+            invalidate();
+            rescheduleExpiry();
+        }, next - time);
+        expiry.unref();
+    }
     const slot = user => user === 'John' ? 1 : 2;
     const owner = current => diagnostics?.call(current.id);
     function mediaEvent(current, kind, fields = {}) {
@@ -86,11 +148,20 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             && now() >= current.approvalDeadline && !approvedByBoth(current)) {
             current.ended = true;
             current.termination = { reason: 'approvalExpired' };
+            invalidate();
+            rescheduleExpiry();
             event?.('revoked', { call: owner(current), termination: 'approvalExpired' });
         }
     }
 
     function view(current = call) {
+        const result = snapshot(current);
+        // Associate the version at read time, before the async response can race a mutation.
+        versions.set(result, cursor);
+        return result;
+    }
+
+    function snapshot(current) {
         if (!current) return { results: {}, roomAccess: false, ended: false };
         const results = { ...current.results };
         if (!current.ended) {
@@ -159,6 +230,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                 reason: room, removal: Boolean(current.removalTargets?.length), closure: !current.roomClosed,
                 count: current.removalTargets?.length ?? 0, retryMs: complete || timedOut ? 0 : retryMs,
             });
+            if (current === call) invalidate();
             if (timedOut) return false;
             if (complete) {
                 pending.delete(current);
@@ -188,6 +260,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     function shutdown(timeoutMs = 12_000) {
         if (shutdownTask) return shutdownTask;
         stopping = true;
+        clearTimeout(expiry);
+        for (const finish of [...watchers.values()]) finish(503);
         diagnostics?.emit('shutdown', { count: pending.size, durationMs: timeoutMs });
         server.close();
         if (call) {
@@ -231,6 +305,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             current.termination = { by: user, reason };
             current.ended = true;
             event?.('revoked', { call: owner(current), termination: reason });
+            invalidate();
+            rescheduleExpiry();
         }
         if (media && current.mediaRequested) {
             // A slow provider cannot hold the client past its request budget.
@@ -285,11 +361,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         if (stopping) fail(503, 'Service shutting down');
         if (route === '/calibrate') fail(404, 'Unknown endpoint');
         if (route === '/register') return register(body, event);
-        const token = typeof authorization === 'string' ? /^Bearer ([\w-]+)$/.exec(authorization)?.[1] : undefined;
-        const user = token && participants.find(person => {
-            const enrolled = state.users[person];
-            return enrolled.mlDsaPublicKey && enrolled.sessionHash === hash(token);
-        });
+        const user = authenticate(authorization);
         if (!user) fail(401, 'Installation not registered');
         expirePendingCall(call, event);
         event?.('auth', { slot: slot(user) });
@@ -301,6 +373,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                 challenges: {}, identities: Object.fromEntries(participants.map(person => [person, randomUUID()])),
             };
             event?.('created', { call: owner(call), slot: slot(user) });
+            invalidate();
+            rescheduleExpiry();
             return view();
         }
         const current = call;
@@ -312,8 +386,13 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             const expires = now() + ttl;
             const id = randomUUID();
             const payload = `SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n${current.id}\n${user}\n${id}\n${expires}\n${random()}`;
+            const prior = current.challenges[user];
+            const reset = current.results[user] !== pendingApproval ||
+                (prior && !prior.used && now() >= prior.expires);
             current.challenges[user] = { id, expires, payload, used: false };
             current.results[user] = pendingApproval;
+            if (reset) invalidate();
+            rescheduleExpiry();
             event?.('issued', { call: owner(current), challenge: diagnostics.call(id), deadline: expires, durationMs: ttl });
             return { challengeID: id, payload, expires };
         }
@@ -326,6 +405,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             event?.('consumed', { call: owner(current), challenge: diagnostics.call(challenge.id), deadline: challenge.expires });
             if (expired) {
                 current.results[user] = expiredApproval;
+                invalidate();
+                rescheduleExpiry();
                 fail(403, 'Challenge expired');
             }
             const enrolled = state.users[user];
@@ -342,6 +423,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
                 const [algorithm, ms] = timing.split(';dur=');
                 event('verification', { reason: algorithm === 'mldsa65' ? 'required' : 'optional', durationMs: Number(ms) });
             }
+            invalidate();
+            rescheduleExpiry();
             if (mlDsa !== 'verified') fail(403, 'ML-DSA-65 signature rejected');
             event?.('approved', { call: owner(current), deadline: current.approvalDeadline,
                 durationMs: approvalWindow, granted: approvedByBoth(current) });
@@ -383,6 +466,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     async function respond(req, res) {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
+        if (req.url === '/changes') return watch(req, res);
         if (req.url === '/calibrate') {
             // Never enter authentication, lazy expiry or call handling, even outside capture.
             if (!diagnostics?.calibrating || req.method !== 'POST' || req.headers.authorization ||
@@ -425,6 +509,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             result = { error: error.status ? error.message : 'Service failure' };
         }
         if (timings.length) res.setHeader('Server-Timing', timings.join(', '));
+        if (versions.has(result)) res.setHeader('X-SC-Version', versions.get(result));
         const encoded = JSON.stringify(result);
         if (event && result?.callID) event('snapshot', {
             call: diagnostics.call(result.callID), granted: result.roomAccess, ended: result.ended,

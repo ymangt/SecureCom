@@ -3,6 +3,7 @@ const kinds = new Set(`
     begin end onset cutoff marker challenge signatureBytes scene unlock installation eligibility storage binding restoredEnd
     tap intent refused operation completed failed discarded cancel wait resume skipped
     send response transport decoded applied stale render face key signature revalidate
+    watch readiness prepare roomInit firstProgress stopInput
     audioIntent permission connect input publish sample incoming outgoing reconnect disconnected
     suspend worker disconnect engine stopped routeChange interruption path
     receipt finish aborted reply reject decision auth revoked created issued consumed verification approved
@@ -26,7 +27,7 @@ const enums = {
         decode unknown started success failure missing restored pending saved absent simulator required optional
         session registration submitted automatic explicit cleared connected unconfirmed confirmed
         completedSuspension recommendation speaker builtIn bluetooth wired other wifi cellular unsatisfied began ended waiting
-        rejection failed expired replay unknownChallenge approved shutdown cloud loopback remote attached privacy`,
+        rejection failed expired replay unknownChallenge approved shutdown cloud loopback remote attached privacy change heartbeat interrupted`,
 };
 const numeric = new Set('v seq wall ms op drops status bytes count generation revision attempt mark track streams packets sampleUs durationMs slot deadline retryMs'.split(' '));
 const flags = new Set('mic live granted ended removal closure fresh intent running input local peer'.split(' '));

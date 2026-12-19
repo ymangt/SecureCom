@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { networkInterfaces, homedir } from 'node:os';
+import { networkInterfaces, homedir, loadavg, freemem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { directory, regular, atomic, digest, requireOK, local, localServer, hex } from './private.mjs';
 import { Library, name, collector, identity, bytesUsed, space } from './collector.mjs';
@@ -182,6 +182,10 @@ export class Controller {
         const l=previous??this.lib.reserve(r,source,attach);
         if (this.pending.has(l.launch) || r.stop || r.retired) return;
         this.pending.add(l.launch);
+        const started=performance.now();
+        const timing={load1:loadavg()[0],freeMiB:Math.round(freemem()/1048576)};
+        const elapsed=()=>Math.round(performance.now()-started);
+        (l.timings??=[]).push(timing);
         try {
             if (source==='N') {
                 const status=attach ? await this.serviceStatus() : await this.startService(r.profile,r,l);
@@ -196,9 +200,14 @@ export class Controller {
                     const live=await this.serviceStatus();
                     requireOK(!live || live.phones || (live.enrollment??'default')===r.profile.enrollment,'different-backend-running');
                 }
+                let checked;
                 if (r.profile.deviceHub && r.profile.mode==='simulator') {
-                    await this.adapter.boot(r.profile[source]);
-                    if (!attach && (await this.adapter.check('simulator',r.profile[source])).running) {
+                    const key=r.profile[source];
+                    const booted=await this.adapter.boot(key);
+                    timing.bootReadyMs=elapsed();
+                    checked={key,info:await this.adapter.check('simulator',key,booted)};
+                    timing.checkedMs=elapsed();
+                    if (!attach && checked.info.running) {
                         attach=true;
                         l.attach=true;
                     }
@@ -207,12 +216,14 @@ export class Controller {
                 const {pin}=await this.listen(r);
                 const ticket={...this.lib.issue(r,l),pin};
                 const info=await this.adapter.provision(r.profile.mode,r.profile[source],ticket,attach?(r.profile.deviceHub?'foreground':'attach'):'launch',
-                    ()=>!r.stop && !r.retired && Date.now()<r.until);
+                    ()=>!r.stop && !r.retired && Date.now()<r.until,checked);
                 l.expectedBuild=info.build;
             }
+            timing.launchMs=elapsed();
             l.error=undefined;
             this.lib.save(r,l,attach?'attach-offered':'launched');
         } catch(e) {
+            timing.failedMs=elapsed();
             l.error=e.safe??'launch-unconfirmed';
             this.lib.save(r,l,'launch-unconfirmed');
         } finally { this.pending.delete(l.launch); }

@@ -266,6 +266,10 @@ export function merge(inputs, annotations = []) {
         const pending = new Set();
         for (const e of file) {
             if (e.kind === 'permission' && e.reason === 'started') started.set(e.op,e);
+            if (e.kind === 'firstProgress' && started.has(e.op)) {
+                const from=started.get(e.op);
+                delays.push({stage:'permission to confirmed packet progress',start:ref(from),end:ref(e),elapsedMs:delta(from,e)});
+            }
             if (e.kind === 'marker') lastMarker = e;
             if (e.kind === 'scene' && e.reason === 'background') lastMarker = undefined;
             if (e.kind === 'wait' && e.reason === 'poll') lastPoll = e;
@@ -282,7 +286,7 @@ export function merge(inputs, annotations = []) {
             const stage = { completed:'operation', stopped:'cancel', cleanupResult:'cleanupStart', resume:'wait' }[e.kind] ?? e.kind;
             const key = [stage, e.op, stage === 'cleanupStart' ? e.call : '', stage === 'permission' ? '' : e.attempt].join('/');
             if (['operation','cleanupStart'].includes(e.kind) || (e.kind === 'cancel' && e.reason === 'join') || (e.kind === 'wait' && e.reason === 'foreground')
-                || (['permission','connect','publish','face','tokenIssue','reconnect'].includes(e.kind) && e.reason === 'started')) {
+                || (['readiness','prepare','roomInit','stopInput','permission','connect','publish','face','tokenIssue','reconnect'].includes(e.kind) && e.reason === 'started')) {
                 open.set(key,e);
             } else if (open.has(key)) {
                 const from = open.get(key);
