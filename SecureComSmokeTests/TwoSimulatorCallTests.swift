@@ -45,7 +45,7 @@ final class TwoSimulatorCallTests: XCTestCase {
         let codes = try JSONDecoder().decode([String:String].self,from:bytes)
         field.tap()
         field.typeText(try XCTUnwrap(codes[role]))
-        tap("Register installation",in:app)
+        tap("Complete Setup",in:app)
         expect(role,in:"enrolled-installation",app:app)
     }
 
@@ -62,6 +62,35 @@ final class TwoSimulatorCallTests: XCTestCase {
     }
 
     @MainActor
+    func testSetupControlsOnFreshSimulator() throws {
+        #if DEBUG && targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let field = app.secureTextFields["setup-code"]
+        guard field.waitForExistence(timeout: 5) else { throw XCTSkip("Requires an unenrolled simulator") }
+        XCTAssertTrue(app.buttons["Mark"].exists)
+        XCTAssertTrue(app.textFields["Approval server"].exists)
+        XCTAssertFalse(app.buttons["Complete Setup"].isEnabled)
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["signing-requirements"].waitForExistence(timeout: 5))
+        for control in [field, app.buttons["Complete Setup"]] {
+            for _ in 0..<12 {
+                if control.exists && control.isHittable { break }
+                app.swipeUp()
+            }
+            XCTAssertTrue(control.exists)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+        }
+        XCTAssertFalse(app.buttons["Complete Setup"].isEnabled)
+        #else
+        throw XCTSkip("Debug simulator setup only")
+        #endif
+    }
+
+    @MainActor
     func testPhoneLogControls() throws {
         #if DEBUG && targetEnvironment(simulator)
         continueAfterFailure = false
@@ -69,7 +98,17 @@ final class TwoSimulatorCallTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += ["--sc-run", run, "A"]
         app.launch()
+        if app.secureTextFields["setup-code"].waitForExistence(timeout: 2) {
+            XCTAssertFalse(app.buttons["capture-mark"].exists)
+            XCTAssertFalse(app.buttons["capture-stop-now"].exists)
+            tap("diagnostic-library", in: app)
+            XCTAssertTrue(app.staticTexts["capture-setup-off"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["capture-join"].exists)
+            XCTAssertFalse(app.buttons["delete-phone-\(run)"].exists)
+            return
+        }
         XCTAssertTrue(app.staticTexts["Logging app events · A"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["capture-stop-now"].isHittable)
         tap("capture-mark", in: app)
         XCTAssertTrue(app.staticTexts["Last marker A1"].waitForExistence(timeout: 3))
         tap("diagnostic-library", in: app)
@@ -107,7 +146,7 @@ final class TwoSimulatorCallTests: XCTestCase {
         XCTAssertFalse(app.buttons["capture-mark"].exists)
         tap("diagnostic-library",in:app)
         if action=="attach" {
-            tap("Join test now",in:app)
+            tap("capture-join",in:app)
             tap("Done",in:app)
             XCTAssertTrue(app.buttons["capture-mark"].waitForExistence(timeout:6))
         } else {
@@ -195,10 +234,14 @@ final class TwoSimulatorCallTests: XCTestCase {
             app.launch()
             let heading = app.descendants(matching: .any)["call-heading"].firstMatch
             XCTAssertTrue(heading.waitForExistence(timeout: 15))
-            let start = app.buttons["start-call"]
+            #if DEBUG
             let trace = app.buttons["full-trace"]
-            for control in [start, trace] {
-                // A full swipe can skip a whole row in the short landscape viewport.
+            let controls = [app.buttons["start-call"], trace]
+            #else
+            let controls = [app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Start call with'")).firstMatch]
+            #endif
+            for control in controls {
+                // At accessibility sizes, use short swipes to keep each control in view.
                 for _ in 0..<14 {
                     if control.exists && control.isHittable { break }
                     let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
@@ -208,8 +251,10 @@ final class TwoSimulatorCallTests: XCTestCase {
                 XCTAssertTrue(control.isHittable)
                 XCTAssertGreaterThanOrEqual(control.frame.height, 44)
             }
+            #if DEBUG
             trace.tap()
             tap("Done", in: app)
+            #endif
             app.terminate()
         }
     }
@@ -227,6 +272,7 @@ final class TwoSimulatorCallTests: XCTestCase {
             app.launch()
             let heading = app.descendants(matching: .any)["call-heading"].firstMatch
             XCTAssertTrue(heading.waitForExistence(timeout: 15))
+            XCTAssertLessThan(app.frame.width, app.frame.height, "SecureCom must stay in portrait when the phone rotates")
             try app.performAccessibilityAudit(for: [.textClipped, .contrast, .hitRegion])
             app.terminate()
         }
@@ -245,6 +291,18 @@ final class TwoSimulatorCallTests: XCTestCase {
         XCTAssertFalse(app.buttons["capture-mark"].exists)
         XCTAssertFalse(app.buttons["diagnostic-library"].exists)
         XCTAssertFalse(app.buttons["full-trace"].exists)
+        let summary = app.buttons["room-access"]
+        expect("Collapsed", in: "room-access", app: app)
+        for _ in 0..<2 {
+            summary.tap()
+            expect("Expanded", in: "room-access", app: app)
+            XCTAssertTrue(app.staticTexts["ML-DSA-65 · Required"].exists)
+            XCTAssertTrue(app.staticTexts["P-256 ECDSA · Optional"].exists)
+            XCTAssertTrue(app.buttons["Hang Up"].isHittable)
+            summary.tap()
+            expect("Collapsed", in: "room-access", app: app)
+        }
+        expect("Live", in: "call-audio-status", app: app)
         #else
         let counter = app.descendants(matching: .any)["incoming-packets"].firstMatch
         let needsScroll = !counter.exists
