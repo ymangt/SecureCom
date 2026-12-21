@@ -60,8 +60,8 @@ async function stop(code) {
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => stop(0));
 
 async function start() {
-    const [major, minor] = process.versions.node.split('.').map(Number);
-    if (major < 24 || (major === 24 && minor < 6)) throw new Error('ML-DSA-65 requires Node.js 24.6 or later.');
+    const required = JSON.parse(readFileSync(new URL('./package.json', import.meta.url))).engines.node;
+    if (process.versions.node !== required) throw new Error(`SecureCom requires Node ${required}. Run bash scripts/install-node.sh and use npm start.`);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const approvalDirectory = enrollmentDirectory();
     let settings, tls;

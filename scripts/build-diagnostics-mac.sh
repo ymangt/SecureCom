@@ -3,10 +3,9 @@ set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-node -e 'const [a,b]=process.versions.node.split(".").map(Number);if(a<24||(a===24&&b<6))process.exit(1)' ||
-    { echo 'Install Node 24.6 or later under /opt/homebrew or /usr/local.' >&2; exit 1; }
-[[ -d Backend/node_modules/livekit-server-sdk ]] || { echo 'Run npm ci --prefix Backend first.' >&2; exit 1; }
+bash scripts/node.sh --version >/dev/null
+export PATH="$root/build/Toolchain/node-$(cat .node-version)/bin:$PATH"
+[[ -d Backend/node_modules/livekit-server-sdk ]] || { echo 'Run bash scripts/node.sh npm ci --prefix Backend first.' >&2; exit 1; }
 mkdir -p "$root/build"
 # Stage out of sight. Only a complete, verified bundle can replace Current.
 build=$(mktemp -d "$root/build/.mac.XXXXXXXX")
@@ -22,8 +21,11 @@ cp "$bin/SecureComDiagnostics" "$contents/MacOS/"
 # A local development bundle runs the same simulator entry point as npm start.
 # Only the project location is embedded. Enrollment remains in Backend/private.
 printf '%s' "$root/Backend" > "$resources/project-backend.txt"
-cp Backend/{server,managed,media,start,evidence,diagnostics}.mjs Backend/package-lock.json "$resources/Backend/"
-cp -R Backend/node_modules "$resources/Backend/"
+cp Backend/{server,managed,media,start,evidence,diagnostics}.mjs Backend/package{,-lock}.json "$resources/Backend/"
+# Install the locked production tree in staging. Never copy local extras.
+node_path=$(node -p 'process.execPath')
+printf '%s' "$node_path" > "$resources/node-path.txt"
+npm ci --prefix "$resources/Backend" --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline
 cp DiagnosticsCollector/{collector,controller,launch,private,publish,review}.mjs "$resources/DiagnosticsCollector/"
 cp scripts/{diagnostics,report}.mjs "$resources/scripts/"
 cp docs/reviewer.md "$resources/docs/"

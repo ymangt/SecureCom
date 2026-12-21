@@ -9,7 +9,7 @@ requireOK(root.startsWith('/private/tmp/') && !existsSync(join(root,'approval.so
 const source=fileURLToPath(new URL('../Backend/',import.meta.url));
 const lab=mkdtempSync(join(root,'fixture-'));
 const backend=directory(join(lab,'Backend'));
-for (const file of ['start.mjs','server.mjs','media.mjs','managed.mjs','diagnostics.mjs','evidence.mjs','package-lock.json'])
+for (const file of ['start.mjs','server.mjs','media.mjs','managed.mjs','diagnostics.mjs','evidence.mjs','package.json','package-lock.json'])
     copyFileSync(join(source,file),join(backend,file));
 symlinkSync(join(source,'node_modules'),join(backend,'node_modules'));
 symlinkSync(fileURLToPath(new URL('../DiagnosticsCollector/',import.meta.url)),join(lab,'DiagnosticsCollector'));

@@ -299,7 +299,7 @@ test('simulator defaults run the npm start entry point and never override its me
     const plan=backendPlan(p);
     assert.equal(plan.terminal,true);
     assert.equal(plan.backend,fileURLToPath(new URL('../Backend/',import.meta.url)));
-    assert.equal(JSON.parse(readFileSync(join(plan.backend,'package.json'))).scripts.start,'node start.mjs');
+    assert.equal(JSON.parse(readFileSync(join(plan.backend,'package.json'))).scripts.start,'bash ../scripts/node.sh start.mjs');
     assert.throws(()=>backendPlan({...p,ports:[8787,17880,17882]}),/invalid-ports/);
     assert.equal(backendPlan({...p,ports:[18787,17880,17882]}).terminal,false);
     assert.equal(backendPlan({mode:'phone',ports:[8788,7880,7882]}).terminal,false);

@@ -125,11 +125,17 @@ enum Bridge {
     let task = Process()
     let input = Pipe()
     let output = Pipe()
-    let executable = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
-      FileManager.default.isExecutableFile(atPath: $0)
+    // The packaged launcher and the development checkout use the same pinned runtime.
+    let root = helper.deletingLastPathComponent().deletingLastPathComponent()
+    let executable: URL
+    if let path = Bundle.main.url(forResource: "node-path", withExtension: "txt") {
+      executable = URL(fileURLWithPath: try String(contentsOf: path, encoding: .utf8))
+    } else {
+      let version = try String(contentsOf: root.appending(path: ".node-version"), encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      executable = root.appending(path: "build/Toolchain/node-\(version)/bin/node")
     }
-    guard let executable else { throw CocoaError(.executableNotLoadable) }
-    task.executableURL = URL(fileURLWithPath: executable)
+    task.executableURL = executable
     task.arguments = [helper.path]
     task.standardInput = input
     task.standardOutput = output
@@ -271,7 +277,7 @@ enum Bridge {
       }
     } catch is CancellationError {} catch {
       self.error =
-        "Cannot reach the local helper. Check Node 24.6 or newer and the private library."
+        "Cannot reach the local helper. Run bash scripts/install-node.sh in the project and check the private library."
     }
   }
   func discover() async {

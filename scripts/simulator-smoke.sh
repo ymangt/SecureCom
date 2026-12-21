@@ -7,6 +7,8 @@ if [[ $# -ne 2 || "$1" == "$2" ]]; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+bash "$root/scripts/node.sh" --version >/dev/null
+export PATH="$root/build/Toolchain/node-$(cat "$root/.node-version")/bin:$PATH"
 results=$(mktemp -d "${TMPDIR:-/tmp}/securecom-smoke.XXXXXX")
 derived_data=${SECURECOM_TEST_DERIVED_DATA:-"$results/DerivedData"}
 export TEST_RUNNER_SECURECOM_SMOKE_DIR="$results"
