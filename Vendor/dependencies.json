@@ -1,0 +1,41 @@
+{
+  "liveKitSwift": {
+    "version": "2.20.1",
+    "upstream": "1f69f1d77c683a7f46dce653b891edf00660bfc3",
+    "upstreamLoggerSHA256": "b17011db8db219607ff6eff599cc4faf432d86e5948539504197189eb0bd5dc5",
+    "localSHA256": {
+      "Sources/LiveKit/Support/Logger.swift": "c83fca74a49bd807a6342a08aadf683a806b701314f5a2548f8c06e67e7263f9",
+      "Sources/LiveKit/Track/Remote/RemoteAudioTrack+Progress.swift": "bc0dc5f764f9dd64623dc32f9c302c8047a03d0bb5a0d0b9bf70aca22115b643",
+      "Package.swift": "033d8b612b5926fe48c7867c1b6dc2c127261675eaaa0fbb63cd5b31079aef45"
+    },
+    "snapshotSHA256": "7db0b45472b40336063d6df3db8db19cadb9c8ae33cd6e548f98556122c7ad5e"
+  },
+  "frameworks": {
+    "livekit-ffi-xcframework": {
+      "revision": "e26f5ea129b7dd6f63e6887e845494a24cb1cd32",
+      "version": "0.13.4",
+      "repository": "https://github.com/livekit/livekit-ffi-xcframework.git",
+      "manifestSHA256": "7ad7e73bdab0db23691dd59a1ddecdd9f6d8028adfc50afdacf3b37389895ca3",
+      "target": "RustLiveKitFFI",
+      "archive": "https://github.com/livekit/livekit-ffi-xcframework/releases/download/0.13.4/RustLiveKitFFI.xcframework.zip",
+      "archiveSHA256": "8ce8b56643a331f102ec7dc9430c88e98b02dae05ab31eb6e0e01242632ddb3b",
+      "binarySHA256": {
+        "ios-arm64": "be80c8db6df55ecb6b054e6314dbde2d05f69c3d1cb4ee6274d7a46d9052db2b",
+        "ios-arm64_x86_64-simulator": "60b3d672c72ee5d6238ca541f3e54366ad5102377d10f3781a50302069ee8a6d"
+      }
+    },
+    "webrtc-xcframework": {
+      "revision": "b34647c69f8f048d5ed1df3ddcb478f346621653",
+      "version": "150.7871.8",
+      "repository": "https://github.com/livekit/webrtc-xcframework.git",
+      "manifestSHA256": "304c25de257c0b9f9017ca1634b4e42e5358768388c6f57d6c7ca3f3eccd9f8d",
+      "target": "LiveKitWebRTC",
+      "archive": "https://github.com/livekit/webrtc-xcframework/releases/download/150.7871.08/LiveKitWebRTC.xcframework.zip",
+      "archiveSHA256": "008dbf8187843ab708afa44b65b8041d8ce8da99e530608cd85aa6ea3551529a",
+      "binarySHA256": {
+        "ios-arm64": "78361ed258ad9bdea275b7e607da84a75eeb5df8dd4dbbc139973ff3ac8e6807",
+        "ios-arm64_x86_64-simulator": "36cf8430b88ba719a3703d61b3722a813551d6548b0476ef82a2d6e54bfa2046"
+      }
+    }
+  }
+}

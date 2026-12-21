@@ -12,11 +12,8 @@
   },
   "packages": [
     {
-      "kind": "remote",
-      "repository": "https://github.com/livekit/client-sdk-swift.git",
-      "version": {
-        "version": "2.20.1",
-      },
+      "kind": "local",
+      "path": "Vendor/client-sdk-swift",
     },
   ],
   "files": [
