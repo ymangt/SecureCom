@@ -10,9 +10,9 @@ Compare matched ten-second main-thread sampling windows during idle polling afte
 
 ## What ran on 18 December 2026
 
-The starting point was local main at 50f3868 with 14 tracked edits and additional local work including Debug diagnostics, regression tests and documentation. The previous [verification record](diagnostic-verification.md) is historical. The old review directory, skill link, original simulator installations and existing services were reserved. No setup state was imported. A separate private library, ports 18787/17880/17882 and collector 18444, separate build products, new enrollment and two disposable simulators were used. The installed LiveKit executable was launched separately. No private service subtree was packaged.
+The experiments used `50f3868` plus uncommitted changes to Debug diagnostics, regression tests and documentation. See the [earlier verification record](diagnostic-verification.md) for the baseline. Two disposable simulators used fresh enrollment, separate builds, a private library, service ports 18787/17880/17882 and collector port 18444. The tests imported no setup state. LiveKit ran separately, and the package excluded private service files.
 
-The host reported macOS 27.3 arm64, Xcode 27.3 (27C47), Swift 6.4.4, iOS 27.2 runtimes on iPhone 17e and iPhone 18 Pro Max, and Node 25.9.0 from Homebrew. Default shell Node 22 was too old for the backend. Pins were LiveKit Swift 2.20.1, FFI 0.13.4, WebRTC 150.7871.8 and LiveKit server SDK 2.20.1. iOS retains Swift 5 language mode and the project's main-actor defaults. The Mac package uses Swift tools 6.2. The build identity in each epoch supersedes a Git revision when comparing dirty binaries.
+The tests ran on macOS 27.3 arm64 with Xcode 27.3 (27C47), Swift 6.4.4, iOS 27.2 simulators (iPhone 17e and iPhone 18 Pro Max) and Node 25.9.0 from Homebrew. Dependencies were pinned to LiveKit Swift 2.20.1, FFI 0.13.4, WebRTC 150.7871.8 and LiveKit server SDK 2.20.1. The iOS project used Swift 5 language mode and main-actor defaults. The Mac package used Swift tools 6.2. For builds with uncommitted changes, compare the build identity recorded in each epoch.
 
 | Check | Observation |
 |---|---|
@@ -121,13 +121,14 @@ SC_STATUS_DIR="$SC_LIBRARY/simulator" SC_RELEASE=1 SECURECOM_TEST_DERIVED_DATA="
   bash scripts/simulator-smoke.sh "$A" "$B"
 ```
 
-The native test suite uses the historical fixture and an existing single-call revision in the isolated library. For the Start test, close only the disposable idle apps and isolated service, and reinstall Debug after any Release checks.
+The historical report test requires a single-call revision in the isolated library and the private [945-event export](diagnostic-verification.md#what-happened-in-the-final-debug-pair) from run `de0759fb`. Set the environment variable `SC_OLD_REVIEW` to the absolute path of that export’s review folder. Leave it unset to skip the test if you don’t have the export.
+
+For the Start test, close only the disposable idle apps and isolated service, and reinstall Debug after any Release checks.
 
 ```sh
-SC_OLD_REVIEW="$(cd ../Diagnostics-20261218-de0759fb/review && pwd)" \
-  SC_TEST_A="$A" SC_TEST_B="$B" swift test --package-path DiagnosticsMac
+SC_TEST_A="$A" SC_TEST_B="$B" swift test --package-path DiagnosticsMac
 ```
 
-To repeat the blind check start `node scripts/diagnostic-lab.mjs ordinary slow interrupted` with the isolated service stopped. The fixture creates a separate temporary server copy. Use staged backend attach, fresh app launches and one managed call per new run. Collect independent `SC_STATUS_DIR="$SC_LIBRARY/simulator" node Backend/demo-status.mjs` counts in `$W/$run.provider` throughout each call, ending at zero rooms. Supply the three IDs in execution order to `node scripts/diagnostic-score.mjs "$W" "$SC_LIBRARY"/fixture-*/truth.ndjson "$run1" "$run2" "$run3"`. Use a new lab for a new experiment. The reader refuses to replace previous frozen responses. For portrait marker checks build `scripts/diagnostic-frames.swift` with `xcrun swiftc -parse-as-library`, provide a private movie and an empty output folder, and inspect every chosen frame. Detection is specific to the tested toolbar position. Confirm first legibility independently.
+To repeat the blind check start `bash scripts/node.sh scripts/diagnostic-lab.mjs ordinary slow interrupted` with the isolated service stopped. The fixture creates a separate temporary server copy. Use staged backend attach, fresh app launches and one managed call per new run. Collect independent `SC_STATUS_DIR="$SC_LIBRARY/simulator" node Backend/demo-status.mjs` counts in `$W/$run.provider` throughout each call, ending at zero rooms. Supply the three IDs in execution order to `node scripts/diagnostic-score.mjs "$W" "$SC_LIBRARY"/fixture-*/truth.ndjson "$run1" "$run2" "$run3"`. Use a new lab for a new experiment. The reader refuses to replace previous frozen responses. For portrait marker checks build `scripts/diagnostic-frames.swift` with `xcrun swiftc -parse-as-library`, provide a private movie and an empty output folder, and inspect every chosen frame. Detection is specific to the tested toolbar position. Confirm first legibility independently.
 
 The [signed-device ledger](diagnostics-hardware.md) lists remaining physical checks. Simulator-only numbers should not be used to predict hardware performance, background delivery, audible behavior or external token enforcement.

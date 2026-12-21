@@ -2,9 +2,9 @@
 
 ## Baseline and isolation
 
-Local main was 50f3868, matching the local origin/main. Only documentation and retired demo files changed after 86c43c3. The tracked tree started clean. The pre-existing .agents symlink was left alone. Both pre-existing simulators had Debug dylib UUID 65BB4CFE-2BA3-3FED-99D3-BB0BAD23AB30. That did not establish their Git revision. They and the services on 8787/7880/7882 stayed running.
+Verification started from a clean checkout of `50f3868`. Only documentation and retired demo files had changed since `86c43c3`. The tests used isolated simulators and services so the results could be tied to known builds.
 
-Used Xcode 27.3 (27C47), iOS 27.2 simulators, two disposable iPhone 18 Pro devices and a disposable SE (third generation). Test packages came from a copied cache at the pinned LiveKit Swift 2.20.1 revision 1f69f1d, FFI 0.13.4 and WebRTC 150.7871.8. Node 25.9.0 and livekit-server-sdk 2.20.1 ran the service. The default shell Node 22 was too old. The paired service used fresh state and a copied launcher with port substitutions 18787/17880/17882. The small-screen fixture used 18788. No external provider, physical install or deployment.
+The test environment used Xcode 27.3 (27C47) and iOS 27.2 on two iPhone 18 Pro simulators and one iPhone SE (third generation) simulator. Test packages came from a copied cache pinned to LiveKit Swift 2.20.1 revision `1f69f1d`, FFI 0.13.4 and WebRTC 150.7871.8. The service ran Node 25.9.0 and livekit-server-sdk 2.20.1 with fresh state. The paired tests used ports 18787/17880/17882 and the small-screen fixture used 18788. No external provider, physical installation or deployment was involved.
 
 ## Decisions against the criteria in the runbook
 
@@ -39,7 +39,7 @@ A disposable test harness ran 44 trials in repeated off/on/on/off order, ignorin
 
 The observed extra work is measurable. A yield is only a responsiveness proxy. It does not measure dropped frames, and the fake room cannot measure hardware microphone latency. The paired runs independently passed with capture off, sparse capture and a temporary overlay. The benchmark and ETTrace used an intermediate Debug build before final metadata and accessibility refinements.
 
-ETTrace 1.1.0 was linked only in a disposable simulator copy. The temporary CLI had its external viewer and serving disabled. UUID 23FC42C8-0991-3976-AEEF-5D5CD72DDAF7 and the loaded frameworks had matching dSYMs. One main-thread runtime trace per arm, starting four seconds after launch on the same ended-call screen, covering roughly ten seconds of ordinary polling. Processed off/on flamegraphs are kept privately under profiles/off/output_259.json and profiles/on/output_259.json beside the reviewed run. They contain local paths and are excluded from the shareable export.
+ETTrace 1.1.0 ran only in a disposable simulator build with the external viewer and server disabled. The executable (UUID `23FC42C8-0991-3976-AEEF-5D5CD72DDAF7`) and loaded frameworks had matching dSYMs. Each arm recorded one main-thread trace of ordinary polling on the same ended-call screen for roughly ten seconds, starting four seconds after launch. The processed flamegraphs contain local paths and remain outside the shareable export.
 
 * Off, 25.8 ms active out of 9.808 s. Swift core and SwiftUICore leaves each accounted for about 40% of active samples. The inclusive ContentView.callSections chain contributed 10.34 ms. The app had 0.0032% unresolved frame entries.
 * On, 51.4 ms active out of 10.002 s. Swift core accounted for about 40%, SwiftUICore about 20%. No separate first-party function appeared among the top inclusive frames and no material unresolved app bucket appeared. Several system libraries were partially symbolicated.

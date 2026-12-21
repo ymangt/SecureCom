@@ -11,6 +11,27 @@ Run commands from the repository root after [installing the prerequisites](simul
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
 | Do the controls fit at large text sizes? | [Accessibility checks](#accessibility-checks) |
 
+## Focused phone readiness checks
+
+Use the [phone provisioning checklist](diagnostics-hardware.md#provision-the-phone-build-and-mac) before a signed run. The unsigned compile checks the device branches only. Simulators use loopback HTTP and WS. No simulator check establishes real Face ID, private-network reachability, provider behavior or measured call latency.
+
+The Group E2 tests use disposable Keychain services and profiles. They cover lost replies across relaunch, participant and origin mismatches, legacy records, challenge rejection before authentication, media rejection before publication, phone profile selection, unsafe files, rate budgets and a loopback HTTPS service. The existing approval test checks the request count, including the pre-signature state refresh.
+
+The phone service caps concurrent connections at 48. Handshake and header receipt have 8-second limits, request receipt has a 15-second limit and the body limit remains 16 KiB. The 24-second presence and 7-second change waits start after receipt. There is no new response deadline on those waits.
+
+Per 10-second window, unauthenticated requests have a total budget of 160 and a per-address limit of 48 across at most 64 source entries. Registration is limited to 32 total and 8 per address within those budgets. Each enrolled person has separate budgets of 80 each for state, hangup, presence, changes and the remaining actions combined. These are initial test settings. Check reconnect bursts, fallback polling, lease renewal, hangup and request counts in Group H. Verify the real private network and external provider separately on hardware.
+
+### Group G preparation
+
+Use the [two-iPhone ledger](diagnostics-hardware.md) and a private copy of the [results worksheet](phone-results.csv) after v0.4. The following checks use the project-local Node runtime, temporary files, mock media services and disposable loopback listeners. They do not enroll phones or contact the provider.
+
+```sh
+bash scripts/node.sh --test scripts/phone-readiness.test.mjs
+bash scripts/node.sh --test --test-name-pattern='^phone (profile binds|HTTPS limits|cleanup requests|restart preserves|collection and private|veto after)|^partial removal|^absent participants|^failed deletion|^slow cleanup|^shutdown expedites|^room cleanup can finish|^an unavailable backend|^backend controls reject|^standard launch uses no' Backend/test.mjs DiagnosticsCollector/test.mjs
+```
+
+The cutoff check verifies the request sent to a simulated provider. The restart check models a fresh service instance reading the same disposable enrollment store while the old room remains in the provider fixture. Neither check establishes actual provider enforcement, crash behavior on a deployed service or audible shutdown. Leave hardware rows **Not Tested** until a signed run. Keep the full release regression and paired performance campaign in Group H. Include the blank `docs/phone-results.csv` and its consistency test when reviewing release inputs. Rerun the offline worksheet check on the clean candidate. Keep filled copies outside Git.
+
 ## Two-simulator smoke test
 
 The test opens SecureCom on both simulators and drives the call as John and Mark. It checks that one approval leaves the room locked. After both approvals, both simulators must show **Live** and increasing packet counts before John hangs up. Both screens must show revocation, and the local LiveKit service must report zero rooms, participants and active microphones afterward.
@@ -30,6 +51,55 @@ Run the same command each time you want to rerun the test. A successful run prin
 
 **What the runner icon does.** `SecureComSmokeTests-Runner` lets XCTest control the regular SecureCom app. Xcode installs and launches the helper each run. Tapping its Home Screen icon directly can show a launch error because it needs an active XCTest session. The script removes the helper when it finishes and keeps the SecureCom app and both enrollments in place.
 
+## Release build checks
+
+From the Git root, run these checks without launching an app, starting a call or changing a simulator enrollment. The first two commands are for setup. The installer checks the pinned macOS archive and keeps Node under `build/Toolchain`. Keep that directory available to the local Mac app.
+
+```sh
+bash scripts/install-node.sh
+bash scripts/node.sh npm ci --prefix Backend
+bash scripts/check-build-policy.sh
+for variant in standard instrumented developer optimizedDeveloper; do
+  bash scripts/build-simulator-variant.sh "$variant" || break
+done
+bash scripts/build-diagnostics-mac.sh
+bash scripts/node.sh scripts/release-check.mjs verify
+bash scripts/node.sh scripts/release-check.mjs sources
+```
+
+The four iOS products have separate directories in `build/SimulatorBuild`. Only the resolved package directory is shared. All keep `com.ymangt.SecureCom`. The build numbers distinguish v0.4.0 variants. The executable fingerprints distinguish successive builds of each variant.
+
+| Variant | Build | Capture | Developer interface |
+| --- | --- | --- | --- |
+| Standard Release | 40001 | Off | Off |
+| Release with Diagnostics | 40002 | On | Off |
+| Developer | 40003 | On | On |
+| Optimized Developer | 40004 | On | On |
+
+The app target defaults to Standard for Release and Developer for Debug. The two experimental Release modes require a simulator. Signed iPhone Debug remains available for diagnostics. Use the variant script for simulator experiments. The old `SC_TEST_FLAGS` setting no longer injects compiler options.
+
+**Artifact verification.** The variant script checks the signature, identity, version, platform, image layout and known diagnostic and developer markers before returning the app path. The Mac build stages the locked production dependencies and checks the packaged backend and controller before swapping the app. The previous bundle stays in the hidden staging directory. Quit and reopen the Mac app after rebuilding. If an older helper is reported, finish the running test, stop the backend and restart the Diagnostics helper before starting another test. Signing checks on these development builds do not establish Apple distribution signing.
+
+**Build record.** The verify command writes `build/release-manifest.json` after checking all four images, the packaged Mac app and the shared source fingerprints. It records the revision, local changes flag, toolchain, dependency versions, backend, controller and media server identity. Set `SECURECOM_LIVEKIT_BIN` to the server path when using an external installation. The manifest records no enrollment credentials.
+
+**Dependency review.** After building the simulator products, run `bash scripts/node.sh scripts/release-check.mjs dependencies`. This checks the vendored source snapshot, local edits, license files, resolved revisions, archive metadata and the four extracted iOS binaries against [reviewed pins](../Vendor/dependencies.json). The full build verification includes this check. SwiftPM verifies downloaded archive checksums during resolution. The local baseline detects later changes. Repeat from an empty package cache in Group H.
+
+Before tagging, run `bash scripts/node.sh npm audit --prefix Backend --omit=dev --ignore-scripts` and review upstream advisories for [Swift](https://github.com/livekit/client-sdk-swift/security/advisories), [FFI](https://github.com/livekit/livekit-ffi-xcframework/security/advisories), [WebRTC](https://github.com/livekit/webrtc-xcframework/security/advisories), [Rust](https://github.com/livekit/rust-sdks/security/advisories) and the [media server](https://github.com/livekit/livekit/security/advisories). Record the date, versions, unresolved advisories and decisions. Check underlying component advisories and deployment versions separately. Do not silently upgrade the call stack or regenerate pins to make a mismatch pass.
+
+**Release commit.** The sources command fails on missing or untracked release inputs, tracked private artifacts or uncommitted tracked changes. It only reports paths and counts. Review the inputs before the release commit. For Group H, repeat these steps from a clean checkout of the candidate revision with empty build directories. Run the call regressions and compare performance on that revision. For a signed Standard archive, also run `bash scripts/node.sh scripts/release-check.mjs archive /path/to/SecureCom.xcarchive` before distribution.
+
+## Release acceptance checks
+
+These focused checks use disposable records, synthetic enrollment files and simulated provider responses. They do not start a call or change an installed app.
+
+```sh
+bash scripts/node.sh --test scripts/release-acceptance.test.mjs
+python3 -B scripts/test_release_regression.py
+bash scripts/node.sh --test --test-name-pattern='Mac observations|pause cannot|Live windows|observer shares|rejoin time|performance rows|CPU windows|standard launch uses' DiagnosticsCollector/test.mjs
+```
+
+For Group H use the [paired release driver](diagnostics.md#repeatable-release-measurements) on the verified candidate. Check both scenarios and both release variants. Keep performance measurements even if a trial fails security acceptance. Investigate inconclusive checks before accepting a replacement batch.
+
 ## Backend and Swift tests
 
 For the approval service alone, run `npm --prefix Backend test`. The HTTP integration tests cover enrollment, signature verification, replay, challenge and approval expiry, microphone-only token claims, hang-up, and retrying room cleanup after a new call starts.
@@ -37,7 +107,7 @@ For the approval service alone, run `npm --prefix Backend test`. The HTTP integr
 To include the collector and its two opt-in service checks, install LiveKit and run the combined suite. One check verifies that a busy port blocks duplicate starts. The other launches an isolated service on test ports 22787, 22880, 22882 and 22444.
 
 ```sh
-SC_BACKEND_TEST=1 node --test Backend/test.mjs DiagnosticsCollector/test.mjs
+SC_BACKEND_TEST=1 bash scripts/node.sh --test Backend/test.mjs DiagnosticsCollector/test.mjs
 ```
 
 Run the Swift call lifecycle tests on one booted simulator. Get its ID from `xcrun simctl list devices booted`.
@@ -66,7 +136,7 @@ Run `npm --prefix Backend run demo:status` in a second Terminal tab while the lo
 
 ## Accessibility checks
 
-Set `JOHN_SIMULATOR_ID` to the booted simulator’s ID as in [the Swift test command](#backend-and-swift-tests). Run the following on an enrolled, idle simulator with its local approval service running. The first check audits contrast, clipped text and hit regions at the simulator’s current text size. The second opens the trace at maximum Dynamic Type in portrait and landscape and checks the call and trace buttons. Separately verify VoiceOver reading order, reduced transparency and the controls during a call on hardware.
+Set `JOHN_SIMULATOR_ID` to the booted simulator’s ID as in [the Swift test command](#backend-and-swift-tests). Run the following on an enrolled, idle simulator with its local approval service running. The first check audits contrast, clipped text and hit regions at the simulator’s current text size and confirms the app stays in portrait when the simulator rotates. The second opens the Debug trace at maximum Dynamic Type and checks the call and trace buttons in both device orientations. Separately verify VoiceOver reading order, reduced transparency and the controls during a call on hardware.
 
 ```sh
 xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id=$JOHN_SIMULATOR_ID" \
