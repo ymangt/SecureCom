@@ -3,16 +3,16 @@ const kinds = new Set(`
     begin end onset cutoff marker challenge signatureBytes scene unlock installation eligibility storage binding restoredEnd
     tap intent refused operation completed failed discarded cancel wait resume skipped
     send response transport decoded applied stale render face key signature revalidate
-    watch readiness prepare roomInit firstProgress stopInput
+    callReady pauseTrigger watch readiness prepare roomInit firstProgress stopInput peerPause peerResume engineWait engineSwitch firstPackets transmitCutoff
     audioIntent permission connect input publish sample incoming outgoing reconnect disconnected
     suspend worker disconnect engine stopped routeChange interruption path
     receipt finish aborted reply reject decision auth revoked created issued consumed verification approved
     snapshot cleanupStart cleanupProvider cleanupWait cleanupResult remove delete open roomWait roomReady
-    tokenIssue shutdown drained profile
+    presence audioRenewed tokenIssue shutdown drained profile
 `.trim().split(/\s+/));
 const serverOnly = new Set(`receipt finish aborted reply reject decision auth revoked created issued consumed verification approved
     snapshot cleanupStart cleanupProvider cleanupWait cleanupResult remove delete open roomWait roomReady
-    tokenIssue shutdown drained profile`.split(/\s+/));
+    presence audioRenewed tokenIssue shutdown drained profile`.split(/\s+/));
 const common = new Set(['begin','end','binding','onset','cutoff','marker']);
 const signatures = 'pending verified invalid missing expired unavailable notChecked';
 const enums = {
@@ -20,7 +20,7 @@ const enums = {
     route: 'call register challenge approve hangup token state calibrate other',
     link: 'linked invalid missing mismatch', required: signatures, optional: signatures,
     peerRequired: signatures, peerOptional: signatures,
-    termination: 'canceled declined withdrew hungUp approvalExpired',
+    termination: 'canceled declined withdrew hungUp approvalExpired reconnectExpired',
     reason: `register start approve end retry retryStop join poll foreground background inactive active
         invalidBinding storage keyUnavailable unsupportedDevice faceIDRequired lockedOut passcodeRequired
         biometryUnavailable canceled generation revision busy unavailable denied stale timeout offline

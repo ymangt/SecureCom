@@ -161,11 +161,13 @@ async function fixture(t, overrides = {}, withoutECDSA) {
     }
     return {
         directory, shutdown, handle, url, registrations, diagnosticState,
-        invoke: (user, route, body = {}, inspect) => request(route, body, registrations[user], inspect),
+        invoke: (user, route, body = {}, inspect) => request(route,
+            route === '/token' ? {presence:'v1', recovery:'v1', audioLease:'v2', ...body} : body,
+            registrations[user], inspect),
         approval: (user, challenge) => {
             const payload = Buffer.from(challenge.payload);
             return {
-                challengeID: challenge.challengeID,
+                audioLease: 'v2', challengeID: challenge.challengeID,
                 mlDsaSignature: sign(null, payload, keys[user].mlDsa.privateKey).toString('base64'),
                 ecdsaSignature: sign('sha256', payload, keys[user].ecdsa.privateKey).toString('base64'),
             };
@@ -345,19 +347,25 @@ test('an unmatched approval expires and the next call requires fresh approvals',
     let clock = 1_000;
     const { invoke, approval } = await fixture(t, { now: () => clock, approvalWindow: 100 });
     const original = await invoke('John', '/call');
+    assert.equal(original.approvalRemainingMs, undefined);
     const first = { callID: original.callID };
     const john = await invoke('John', '/challenge', first);
+    assert.equal((await invoke('Mark', '/state')).approvalRemainingMs, undefined);
     await invoke('John', '/approve', { ...first, ...approval('John', john) });
-
-    clock += 100;
+    assert.equal((await invoke('John', '/state')).approvalRemainingMs, 100);
+    clock += 99;
+    assert.equal((await invoke('Mark', '/state')).approvalRemainingMs, 1);
+    clock += 1;
     await assert.rejects(invoke('Mark', '/token', first), /no longer active/);
     const expired = await invoke('Mark', '/state');
     assert.equal(expired.ended, true);
     assert.equal(expired.roomAccess, false);
+    assert.equal(expired.approvalRemainingMs, undefined);
     assert.deepEqual(expired.termination, { reason: 'approvalExpired' });
 
     const next = await invoke('Mark', '/call');
     assert.notEqual(next.callID, original.callID);
+    assert.equal(next.approvalRemainingMs, undefined);
     assert.equal(next.roomAccess, false);
     assert.equal(next.results.John.mlDsa, 'pending');
     assert.equal(next.results.Mark.mlDsa, 'pending');
@@ -368,6 +376,7 @@ test('an unmatched approval expires and the next call requires fresh approvals',
     }
     clock += 100;
     assert.equal((await invoke('John', '/state')).roomAccess, true);
+    assert.equal((await invoke('John', '/state')).approvalRemainingMs, undefined);
 });
 
 test('room cleanup can finish after a new call starts', { timeout: 3_000 }, async t => {
@@ -874,4 +883,167 @@ test('approval deadline wakes the other participant with authoritative expiry', 
     },signal:AbortSignal.timeout(2000)});
     assert.equal(result.status,204);
     assert.equal((await invoke('Mark','/state')).termination.reason,'approvalExpired');
+});
+
+async function leasedCall(t, options) {
+    const api = await fixture(t, options);
+    const { callID } = await api.invoke('John', '/call');
+    for (const person of ['John','Mark']) {
+        const challenge = await api.invoke(person, '/challenge', {callID});
+        await api.invoke(person, '/approve', {callID, ...api.approval(person, challenge)});
+    }
+    return {...api, callID};
+}
+
+test('audio lease protocol is mandatory for both approvals and token issuance', async t => {
+    const {invoke, approval} = await fixture(t);
+    const {callID} = await invoke('John','/call');
+    for (const user of ['John','Mark']) {
+        const proof = {callID,...approval(user,await invoke(user,'/challenge',{callID}))};
+        for (const audioLease of [undefined,'v1']) {
+            await assert.rejects(invoke(user,'/approve',{...proof,audioLease}), /upgrade required/);
+            assert.equal((await invoke(user,'/state')).roomAccess,false);
+        }
+        await invoke(user,'/approve',proof);
+    }
+    for (const key of ['presence','recovery','audioLease']) {
+        await assert.rejects(invoke('John','/token',{callID,[key]:undefined}), /upgrade required/);
+    }
+});
+
+test('each phone renews only its own active audio and late state cannot revive the call', async t => {
+    let clock = 0, closed = 0;
+    const {invoke, callID} = await leasedCall(t, {now:()=>clock, reconnectWindow:35000,
+        media:{ open:async()=>{}, issue:async()=>({}), end:async()=>{ closed++; return {room:'confirmed'}; } }});
+    const john = await invoke('John','/token',{callID});
+    clock = 30000;
+    assert.equal((await invoke('Mark','/state',{audioCall:callID})).audioLeaseRemainingMs,5000);
+    const mark = await invoke('Mark','/token',{callID});
+    const check = (user,session)=>invoke(user,'/state',{audioCall:callID,audioSession:session.presenceID});
+    const stale = await check('Mark',john);
+    assert.equal(stale.audioSessionCurrent,false);
+    assert.equal(stale.audioLeaseRenewed,false);
+    const first = await check('John',john);
+    assert.equal(first.audioSessionCurrent,true);
+    assert.equal(first.audioLeaseRenewed,true);
+    assert.equal(first.audioLeaseRemainingMs,5000);
+    assert.equal((await check('Mark',mark)).audioLeaseRemainingMs,35000);
+    clock = 64999;
+    assert.equal((await check('John',john)).audioLeaseRemainingMs,1);
+    await invoke('Mark','/state');
+    await invoke('Mark','/state',{audioCall:'different-call'});
+    clock++;
+    const ended = await check('Mark',mark);
+    assert.equal(ended.audioLeaseRemainingMs,undefined);
+    assert.equal(ended.termination.reason,'reconnectExpired');
+    assert.equal(ended.roomAccess,false);
+    await assert.rejects(invoke('Mark','/token',{callID}),/no longer active/);
+    const next = await invoke('Mark','/call');
+    assert.notEqual(next.callID,callID);
+    assert.equal(next.roomAccess,false);
+    assert.equal(closed,1);
+});
+
+for (const offset of [-1,0,1]) {
+    test(`recovery check-in at deadline ${offset} ms cannot bypass either lease`, async t=>{
+        let clock=0;
+        const {invoke,callID}=await leasedCall(t,{now:()=>clock,reconnectWindow:35000,
+            media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+        const token=user=>invoke(user,'/token',{callID,presence:'v1',recovery:'v1'});
+        const john=await token('John'), old=await token('Mark');
+        clock=32000;
+        const next=await token('Mark');
+        const confirm=(user,cred,id=next.recoveryID)=>invoke(user,'/state',
+            {audioCall:callID,audioSession:cred.presenceID,recoveryID:id});
+        const pending=['John','Mark'];
+        assert.deepEqual((await invoke('Mark','/state')).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',old)).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',john)).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',next,'stale')).awaitingAudio,pending);
+        assert.deepEqual((await confirm('John',john)).awaitingAudio,['Mark']);
+        clock=35000+offset;
+        const updated=await confirm('Mark',next);
+        if (offset<0) {
+            assert.deepEqual(updated.awaitingAudio,[]);
+            clock=41000;
+            assert.equal((await invoke('John','/state')).roomAccess,true);
+            const again=await token('Mark');
+            assert.notEqual(again.recoveryID,next.recoveryID);
+            assert.deepEqual((await confirm('John',john)).awaitingAudio,pending);
+            assert.deepEqual((await confirm('Mark',next,again.recoveryID)).awaitingAudio,pending);
+            clock=67000; // Only a current John check-in could extend his own deadline.
+        } else {
+            assert.equal(updated.roomAccess,false);
+        }
+        assert.equal((await confirm('John',john)).termination.reason,'reconnectExpired');
+        await assert.rejects(token('Mark'),/no longer active/);
+    });
+}
+
+test('abandoned audio expires without requests and no late token escapes', async t => {
+    let finish;
+    const pending = new Promise(resolve=>{finish=resolve;});
+    const {invoke,callID,diagnosticState} = await leasedCall(t, {reconnectWindow:200,
+        media:{open:async()=>{}, issue:()=>pending, end:async()=>({room:'confirmed'})}});
+    const late = assert.rejects(invoke('John','/token',{callID}), /no longer active/);
+    await new Promise(resolve=>setTimeout(resolve,350));
+    assert.equal(diagnosticState().running,false);
+    finish({});
+    await late;
+});
+
+test('presence is token-scoped and loss wakes only a pause, without revoking or extending audio', async t=>{
+    let clock = 0;
+    const {url, invoke, registrations, callID} = await leasedCall(t, {now:()=>clock,
+        media:{open:async()=>{}, issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {presenceID} = await invoke('Mark','/token',{callID,presence:'v1'});
+    assert.ok(presenceID);
+    const channel=(user,id,signal)=>fetch(url+'/presence',{method:'POST',headers:{
+        Authorization:'Bearer '+registrations[user],'X-SC-Presence':id},signal});
+    assert.equal((await channel('nobody',presenceID)).status,401);
+    assert.equal((await channel('John',presenceID)).status,409);
+    const first=new AbortController();
+    const stream=channel('Mark',presenceID,first.signal).catch(e=>e.name);
+    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    await pause(60);
+    assert.equal((await channel('Mark',presenceID,AbortSignal.timeout(2000))).status,409);
+    let version;
+    const info=await invoke('John','/state',{},h=>{version=h.get('x-sc-version');});
+    assert.ok(!info.missingAudio);
+    const watch=fetch(url+'/changes',{method:'POST',headers:{
+        Authorization:'Bearer '+registrations.John,'X-SC-Version':version},signal:AbortSignal.timeout(2500)});
+    clock=15000;
+    first.abort();
+    assert.equal(await stream,'AbortError');
+    assert.equal((await watch).status,204);
+    const lost=await invoke('John','/state');
+    assert.deepEqual(lost.missingAudio,['Mark']);
+    assert.equal(lost.roomAccess,true);
+    const next=await invoke('Mark','/token',{callID,presence:'v1'});
+    assert.notEqual(next.presenceID,presenceID);
+    assert.equal((await channel('Mark',presenceID)).status,409);
+    assert.deepEqual((await invoke('John','/state')).missingAudio,['Mark']);
+    const active=channel('Mark',next.presenceID,AbortSignal.timeout(3000));
+    await pause(70);
+    assert.equal((await invoke('John','/state',{audioCall:callID})).missingAudio,undefined);
+    clock=35000;
+    assert.equal((await invoke('John','/state')).termination.reason,'reconnectExpired');
+    assert.equal((await active).status,409);
+    assert.equal((await channel('Mark',next.presenceID)).status,409);
+});
+
+test('normal hangup closes outstanding presence without a signal in the next call',async t=>{
+    const {url, invoke, registrations, callID} = await leasedCall(t, {
+        media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {presenceID}=await invoke('John','/token',{callID,presence:'v1'});
+    const hold=fetch(url+'/presence',{method:'POST',headers:{Authorization:'Bearer '+registrations.John,
+        'X-SC-Presence':presenceID},signal:AbortSignal.timeout(2500)});
+    await new Promise(resolve=>setTimeout(resolve,50));
+    await invoke('John','/hangup',{callID});
+    assert.equal((await hold).status,409);
+    await invoke('Mark','/call');
+    await new Promise(resolve=>setTimeout(resolve,250));
+    const fresh=await invoke('Mark','/state');
+    assert.equal(fresh.missingAudio,undefined);
+    assert.equal(fresh.roomAccess,false);
 });

@@ -6,6 +6,8 @@ import Observation
 nonisolated struct AudioAccess: Decodable {
     let url: String
     let token: String
+    var presenceID: String?
+    var recoveryID: String?
 }
 
 private struct AudioDisconnected: Error {}
@@ -17,6 +19,12 @@ struct AudioFailure: LocalizedError {
 
 // Packet counters are cumulative. A pause can mean silence in a connected room.
 struct AudioActivity {
+    enum Activation: String {
+        case starting = "Starting microphone…"
+        case restoring = "Restoring microphone…"
+    }
+
+    static let stallLimit: Duration = .seconds(2)
     let attempt: AudioAttempt
     var status: String
     let canRetry: Bool
@@ -24,6 +32,43 @@ struct AudioActivity {
     private(set) var microphonePublished = false
     private(set) var receivedPackets: UInt64 = 0
     private(set) var isLive = false
+    private(set) var paused = false
+    private(set) var activation: Activation?
+    private var pauseStamp: Double?
+    private var recoveryAdvance: Double?
+
+    // Input can start inside publish(). Keep the recovery gate closed until
+    // publish returns, and the disclosure visible until the next room sample.
+    mutating func beginPublication() {
+        let phase: Activation = paused ? .restoring : .starting
+        activation = phase
+        status = phase.rawValue
+    }
+
+    mutating func pause() {
+        if let previousStamp { pauseStamp = previousStamp }
+        activation = nil
+        paused = true
+        progressed = false
+        recoveryAdvance = nil
+        monitoring = true
+        microphonePublished = false
+        isLive = false
+        lastProgress = nil
+        previousStamp = nil
+        previousCount = nil
+        receivedPackets = 0
+        status = "Mic off · Waiting for peer audio"
+    }
+
+    mutating func resume() {
+        paused = false
+        pauseStamp = nil
+        recoveryAdvance = nil
+    }
+
+    // A new receiver or SSRC must establish its own baseline.
+    private var stream: String?
     private var peerTrack: ObjectIdentifier?
     private var previousCount: UInt64?
     private var previousStamp: Double?
@@ -41,23 +86,55 @@ struct AudioActivity {
     }
 
     mutating func sample(microphone: Bool, track: ObjectIdentifier?, packets: UInt64?,
-                         stamp: Double? = nil, now: ContinuousClock.Instant = .now) {
+                         stamp: Double? = nil, previous: PacketReading? = nil, stream: String? = nil,
+                         now: ContinuousClock.Instant = .now) {
         monitoring = true
         progressed = false
-        if track == nil || track != peerTrack || packets == nil {
+        if paused {
+            guard let stamp, stamp.isFinite, track != nil, packets != nil else {
+                recoveryAdvance = nil
+                previousCount = nil
+                return
+            }
+            if let pauseStamp, stamp <= pauseStamp { return }
+        }
+        if track == nil || track != peerTrack || packets == nil || self.stream != stream {
             lastProgress = nil
+            recoveryAdvance = nil
             previousCount = nil
             previousStamp = nil
             receivedPackets = 0
         }
+        // A late subscriber may already have two SDK samples. Only seed the
+        // first observation from a strictly older reading of this stream.
+        if !paused, peerTrack == nil, previousCount == nil, track != nil, let previous, let stamp,
+           previous.stamp.isFinite, previous.stamp < stamp, let packets, previous.count < packets {
+            previousCount = previous.count
+            previousStamp = previous.stamp
+        }
+        self.stream = stream
         peerTrack = track
         let fresh = previousStamp.map { previous in stamp.map { $0 > previous } ?? false } ?? true
         if track != nil, let packets, fresh {
             if let previousCount {
-                if packets < previousCount { lastProgress = nil }
+                if packets < previousCount {
+                    lastProgress = nil
+                    recoveryAdvance = nil
+                }
                 if packets > previousCount {
-                    lastProgress = now
-                    progressed = true
+                    // A single burst of late RTP on the old publication must
+                    // not restore a parked mic. Require two separate advances
+                    // on one stream. WebRTC report timestamps are microseconds.
+                    if paused, let stamp {
+                        if let first = recoveryAdvance, stamp - first <= 2_000_000 {
+                            progressed = stamp - first >= 100_000
+                        } else {
+                            recoveryAdvance = stamp
+                        }
+                    } else {
+                        progressed = true
+                    }
+                    if progressed { lastProgress = now }
                 }
             }
             previousStamp = stamp
@@ -65,8 +142,14 @@ struct AudioActivity {
             receivedPackets = packets
         }
         microphonePublished = microphone
-        // Allow several one-second SDK statistics intervals before aging out.
-        let receiving = lastProgress.map { $0.duration(to: now) < .seconds(4) } ?? false
+        // The display and the microphone guard use the same interval.
+        let receiving = lastProgress.map { $0.duration(to: now) < Self.stallLimit } ?? false
+        if paused {
+            microphonePublished = false
+            isLive = false
+            return
+        }
+        activation = nil
         isLive = microphone && receiving
         if isLive {
             status = "Live · mic on, receiving audio"
@@ -76,6 +159,11 @@ struct AudioActivity {
             status = track == nil ? "Mic on · waiting for peer audio" : "Mic on · waiting for packets"
         }
     }
+}
+
+struct PacketReading {
+    let count: UInt64
+    let stamp: Double
 }
 
 enum AudioRoomSample {
@@ -137,6 +225,18 @@ private actor CallAudioEngine {
 nonisolated final class RoomSignals: NSObject, RoomDelegate, TrackDelegate, Sendable {
     let events = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     func wake() { events.continuation.yield(()) }
+    @MainActor private(set) var peerLinkDown = false
+    @MainActor private(set) var pendingPause = false
+    @MainActor func setLinkDown(_ down: Bool) {
+        guard down != peerLinkDown else { return }
+        peerLinkDown = down
+        // A reconnect queued before the monitor runs cannot erase a loss.
+        if down { pendingPause = true }
+        wake()
+    }
+    @MainActor func tookPause() { pendingPause = false }
+
+    func track(_ track: Track, didUpdateIsMuted isMuted: Bool, shouldSendSignal: Bool) { wake() }
 
     func track(_ track: Track, didUpdateStatistics: TrackStatistics, simulcastStatistics: [VideoCodec: TrackStatistics]) {
         wake()
@@ -311,7 +411,13 @@ final class CallAudio: CallAudioClient {
         }
     }
 
+    func peerLinkChanged(down: Bool, attempt: AudioAttempt) {
+        guard activity?.attempt == attempt, cleanup == nil else { return }
+        room?.signals.setLinkDown(down)
+    }
+
     var checkDisconnect: ((AudioAttempt) async -> Bool)?
+    var onMonitored: ((AudioAttempt) -> Void)?
 
     init(makeRoom: @escaping @MainActor () -> any AudioRoom = { LiveKitAudioRoom() }) {
         self.makeRoom = makeRoom

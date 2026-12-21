@@ -11,7 +11,7 @@ nonisolated enum Person: String, Codable, CaseIterable, Identifiable {
 }
 
 nonisolated enum CallEndReason: String, Codable {
-    case canceled, declined, withdrew, hungUp, approvalExpired
+    case canceled, declined, withdrew, hungUp, approvalExpired, reconnectExpired
 
     var actionTitle: String {
         switch self {
@@ -19,7 +19,7 @@ nonisolated enum CallEndReason: String, Codable {
         case .declined: "Decline"
         case .withdrew: "Withdraw"
         case .hungUp: "Hang Up"
-        case .approvalExpired: "End Call"
+        case .approvalExpired, .reconnectExpired: "End Call"
         }
     }
 
@@ -30,6 +30,7 @@ nonisolated enum CallEndReason: String, Codable {
         case .withdrew: "withdrew approval"
         case .hungUp: "hung up"
         case .approvalExpired: "approval window expired"
+        case .reconnectExpired: "reconnection timed out"
         }
     }
 }
@@ -77,14 +78,44 @@ nonisolated struct CallState: Decodable {
     var roomClosurePending: Bool?
     var participantRemovalPending: Bool?
     var changeVersion: String?
+    var missingAudio: [String]?
+    var recoveryID: String?
+    var awaitingAudio: [String]?
+    var approvalRemainingMs: Int64?
+    var audioLeaseRemainingMs: Int64?
+    var audioSessionCurrent: Bool?
+    var audioLeaseRenewed: Bool?
+    var audioDeadline: ContinuousClock.Instant?
+
+    var bothApproved: Bool {
+        Person.allCases.allSatisfy { results[$0.rawValue]?.mlDsa == .verified }
+    }
+
+    // Local display estimate only. A clock tick never changes call state.
+    var estimatedApprovalExpiry: ContinuousClock.Instant?
     #if DEBUG
     // Local correlation is never decoded from the server.
     var observationID: String?
     var observationEpoch: String?
-    private enum CodingKeys: String, CodingKey {
-        case callID, initiator, ended, termination, results, roomAccess, roomClosurePending, participantRemovalPending
-    }
     #endif
+    private enum CodingKeys: String, CodingKey {
+        case callID, initiator, ended, termination, results, roomAccess, roomClosurePending, participantRemovalPending, missingAudio, recoveryID, awaitingAudio
+        case approvalRemainingMs, audioLeaseRemainingMs, audioSessionCurrent, audioLeaseRenewed
+    }
+}
+
+struct AudioLeaseClock {
+    var now: () -> ContinuousClock.Instant = { .now }
+    var sleepUntil: (ContinuousClock.Instant) async throws -> Void = {
+        try await Task.sleep(until: $0, clock: .continuous)
+    }
+}
+
+nonisolated enum AudioAuthorizationIssue: String {
+    case expired = "Audio authorization expired. Check call status before joining again."
+    case incompatible = "Audio unavailable. Update both apps and the approval server."
+    case replaced = "Audio session changed. Check call status before joining again."
+    case denied = "Audio authorization denied. Check call status before joining again."
 }
 
 nonisolated struct Challenge: Decodable {
@@ -117,6 +148,8 @@ private nonisolated struct Registration: Decodable {
     let session: String
     let ecdsaEnrolled: Bool
 }
+private nonisolated struct AudioAuthorizationDenied: Error {}
+
 private nonisolated struct ServiceError: Decodable, LocalizedError {
     static let closureUnconfirmed = "Call ended. Audio server did not confirm room closure."
     let error: String
@@ -135,6 +168,7 @@ private nonisolated struct ServiceError: Decodable, LocalizedError {
             "This approval request is no longer valid. Try approving again."
         case "ML-DSA-65 signature rejected": "The server couldn’t verify your required ML-DSA-65 signature."
         case "Both approvals required": "Both approvals are required before audio can start."
+        case "Audio protocol upgrade required": AudioAuthorizationIssue.incompatible.rawValue
         case "Audio service not configured": "The audio service is unavailable."
         case "Can’t reach the audio service. Try again.": "Can’t reach the audio service. Try again."
         case Self.closureUnconfirmed: Self.closureUnconfirmed
@@ -209,17 +243,30 @@ final class CallModel {
     private var activation = 0
     private var needsForegroundCheck = false
     private var callRevision = 0
+    private var approvingRevision: Int?
+    var approvalInProgress: Bool {
+        approvingRevision == callRevision && active && !localApprovalVerified && !awaitingEndConfirmation
+    }
     private var backgroundRevision = 0
     // A saved enrollment or a restored server grant never restores mic intent.
     private var audioIntentCallID: String?
     private var audioRetry = 0
+    private let leaseClock: AudioLeaseClock
+    @ObservationIgnored private var audioDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var leaseTimer: Task<Void, Never>?
+    private(set) var audioAuthorizationIssue: AudioAuthorizationIssue?
+    @ObservationIgnored private var audioSession: String?
+    @ObservationIgnored private var sentRecovery: String?
+    @ObservationIgnored private var recoveryCheck: Task<Void, Never>?
     private var localEnd: LocalCallEnd?
     private var submittingEnd = false
 
     init(enrollment: Enrollment? = nil, audio: (any CallAudioClient)? = nil,
          defaults: UserDefaults = .standard,
+         leaseClock: AudioLeaseClock = AudioLeaseClock(),
          identity injectedIdentity: (any CallIdentity)? = nil,
          requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.leaseClock = leaseClock
         self.identity = injectedIdentity ?? DeviceIdentity()
         self.audio = audio ?? CallAudio()
         self.defaults = defaults
@@ -285,7 +332,8 @@ final class CallModel {
 
     var roomAccessStatus: String {
         guard hasReceivedState else { return "Unknown" }
-        let access = state.roomAccess ? "Granted" : "Locked"
+        if audioAuthorizationIssue != nil { return "Unconfirmed" }
+        let access = state.roomAccess && state.bothApproved ? "Granted" : "Locked"
         return hasCurrentState ? access : "\(access) (last known)"
     }
 
@@ -301,11 +349,18 @@ final class CallModel {
         return audio.activity
     }
 
-    var callConnected: Bool { currentAudio?.isLive == true }
+    var awaitingRecovery: Bool {
+        state.recoveryID != nil && state.awaitingAudio?.isEmpty != true
+    }
+
+    var callConnected: Bool { currentAudio?.isLive == true && !awaitingRecovery }
 
     var audioActionStatus: String {
         if let stop = audio.stopState { return stop == .stopping ? "Stopping…" : "Check mic" }
+        if audioAuthorizationIssue != nil || !state.bothApproved { return "Audio unavailable" }
+        if let activation = currentAudio?.activation { return activation == .restoring ? "Restoring…" : "Starting…" }
         if callConnected { return "Connected" }
+        if currentAudio?.paused == true { return "Mic off" }
         if let currentAudio, currentAudio.monitoring {
             return currentAudio.microphonePublished ? "Mic on" : "Mic unavailable"
         }
@@ -313,7 +368,7 @@ final class CallModel {
     }
 
     var callHeading: String {
-        if awaitingEndConfirmation { return submittingEnd ? "Ending call…" : "Retry ending the call" }
+        if awaitingEndConfirmation { return submittingEnd ? "Ending call…" : "Call end unconfirmed" }
         if !hasCurrentState { return "Checking call status…" }
         if state.ended { return endDescription(for: state) }
         guard active, let person = enrollment?.person else { return "No active call" }
@@ -347,7 +402,78 @@ final class CallModel {
     }
 
     private var audioAuthorized: Bool {
-        active && state.roomAccess && localApprovalVerified && !awaitingEndConfirmation
+        active && state.roomAccess && state.bothApproved && enrollment != nil &&
+            !awaitingEndConfirmation && audioAuthorizationIssue == nil && audioDeadline != nil
+    }
+
+    deinit { leaseTimer?.cancel() }
+
+    private func clearAudioSession() {
+        recoveryCheck?.cancel()
+        recoveryCheck = nil
+        audioSession = nil
+        sentRecovery = nil
+    }
+
+    private func setAudioDeadline(_ deadline: ContinuousClock.Instant?, issue: AudioAuthorizationIssue? = nil) {
+        audioAuthorizationIssue = issue
+        guard deadline != audioDeadline else { return }
+        leaseTimer?.cancel()
+        leaseTimer = nil
+        audioDeadline = deadline
+        guard let deadline else { return }
+        // Independent of long polls, room samples and scene tasks. Never retain
+        // the call model across the sleep or act on a superseded deadline.
+        leaseTimer = Task { [weak self, leaseClock] in
+            do { try await leaseClock.sleepUntil(deadline) } catch { return }
+            guard !Task.isCancelled, self?.audioDeadline == deadline else { return }
+            self?.expireAudioIfNeeded()
+        }
+    }
+
+    private func revokeAudio(_ issue: AudioAuthorizationIssue) {
+        let hadAttempt = audioAttempt != nil
+        stateGeneration += 1
+        setAudioDeadline(nil, issue: issue)
+        audioIntentCallID = nil
+        audioRetry += 1
+        clearAudioSession()
+        if hadAttempt { audio.stop() }
+    }
+
+    // Also check synchronous boundaries in case the process was suspended
+    // or a network reply reached the main actor ahead of the sleeping task.
+    private func expireAudioIfNeeded() {
+        if let audioDeadline, leaseClock.now() >= audioDeadline { revokeAudio(.expired) }
+    }
+
+    private func applyAudioLease(_ updated: CallState, changedCall: Bool) {
+        guard active, !awaitingEndConfirmation, updated.roomAccess, updated.bothApproved else {
+            setAudioDeadline(nil)
+            return
+        }
+        guard let deadline = updated.audioDeadline else {
+            setAudioDeadline(nil, issue: .incompatible)
+            return
+        }
+        guard deadline > leaseClock.now() else {
+            setAudioDeadline(nil, issue: .expired)
+            return
+        }
+        if !changedCall, audioSession != nil {
+            guard updated.audioSessionCurrent == true else {
+                setAudioDeadline(nil, issue: updated.audioSessionCurrent == false ? .replaced : .incompatible)
+                return
+            }
+        }
+        // A read can shorten the bound. During an attempt only a confirmed
+        // renewal on its current session can move the bound forward.
+        if !changedCall, let audioDeadline, audioIntentCallID != nil,
+           audioSession == nil || updated.audioLeaseRenewed != true {
+            setAudioDeadline(min(audioDeadline, deadline))
+        } else {
+            setAudioDeadline(deadline)
+        }
     }
 
     var needsAudioJoin: Bool { audioAuthorized && audioIntentCallID != state.callID }
@@ -363,6 +489,7 @@ final class CallModel {
     #endif
 
     func joinAudio() {
+        expireAudioIfNeeded()
         #if DEBUG
         recordIntent(.join)
         #endif
@@ -390,12 +517,17 @@ final class CallModel {
         if awaitingEndConfirmation {
             return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
         }
+        if let audioAuthorizationIssue { return audioAuthorizationIssue.rawValue }
         if needsAudioJoin { return "Microphone off · tap Join Audio" }
+        if awaitingRecovery && currentAudio?.microphonePublished == true {
+            return "Mic on · Confirming recovery"
+        }
         return audioAttempt == nil ? "Microphone off" : currentAudio?.status ?? "Starting audio…"
     }
 
     private func checkAudio(_ attempt: AudioAttempt) async throws {
         try await waitForForeground()
+        expireAudioIfNeeded()
         guard audioAttempt == attempt else { throw CancellationError() }
         guard hasCurrentState else { throw AudioFailure(message: "Check call status and retry audio.") }
     }
@@ -414,6 +546,53 @@ final class CallModel {
         await runAudioAttempt(attempt)
     }
 
+    private var peerLinkDown: Bool {
+        guard let peer = enrollment?.person.peer else { return false }
+        return state.missingAudio?.contains(peer.rawValue) == true
+    }
+
+    // Independent of SwiftUI scene and change-wait lifetimes. No mic decisions
+    // or lease refreshes happen on this connection. Never log either header.
+    private func maintainPresence(_ id: String, attempt: AudioAttempt) async {
+        guard let enrollment, UUID(uuidString: id) != nil else { return }
+        var req = URLRequest(url: enrollment.server.appending(path: "presence"), timeoutInterval: 29)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(enrollment.session)", forHTTPHeaderField: "Authorization")
+        req.setValue(id, forHTTPHeaderField: "X-SC-Presence")
+        while !Task.isCancelled && audioAttempt == attempt {
+            do {
+                let (_, reply) = try await requestData(req)
+                guard let response = reply as? HTTPURLResponse else { return }
+                if response.statusCode == 204 { continue }
+                if (400..<500).contains(response.statusCode) { return }
+            } catch {}
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+        }
+    }
+
+    // Ordinary state reconciliation also counts as a check-in. Schedule
+    // only one extra read per token and recovery epoch, strictly after the
+    // current publication enters monitoring. Leave recurring waits alone.
+    private var canCheckIn: Bool {
+        phase == .active && audioSession != nil && currentAudio?.microphonePublished == true &&
+            currentAudio?.monitoring == true && !peerLinkDown &&
+            currentAudio?.paused == false && !awaitingEndConfirmation
+    }
+
+    private func scheduleRecoveryCheck(_ attempt: AudioAttempt) {
+        guard let id = state.recoveryID, let session = audioSession,
+              sentRecovery != id, state.awaitingAudio?.contains(enrollment?.person.rawValue ?? "") == true,
+              attempt == audioAttempt, canCheckIn, hasCurrentState, !busy else { return }
+        sentRecovery = id
+        recoveryCheck?.cancel()
+        recoveryCheck = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.state.recoveryID == id,
+                  self.audioSession == session, self.audioAttempt == attempt,
+                  self.canCheckIn, self.hasCurrentState, !self.busy else { return }
+            await self.refresh()
+        }
+    }
+
     private func runAudioAttempt(_ attempt: AudioAttempt) async {
         do { try await waitForForeground() } catch {
             #if DEBUG
@@ -421,6 +600,7 @@ final class CallModel {
             #endif
             return
         }
+        expireAudioIfNeeded()
         guard !Task.isCancelled, attempt == audioAttempt else {
             #if DEBUG
             Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .revision, call: attempt.callID)
@@ -434,15 +614,46 @@ final class CallModel {
             audioIntentCallID = nil
             return
         }
+        var presence: Task<Void, Never>?
+        var session: String?
+        var returning: String?
+        defer {
+            presence?.cancel()
+            if let session, audioSession == session {
+                clearAudioSession()
+            }
+        }
         await audio.join(attempt: attempt, beforePublish: {
+            if self.currentAudio?.paused == true || returning != nil {
+                guard !self.busy else { throw CancellationError() }
+                let fresh = await self.readState()
+                guard fresh, returning == nil || self.state.recoveryID == returning else {
+                    throw AudioFailure(message: "Check call status and retry audio.")
+                }
+                returning = nil
+            }
             try await self.checkAudio(attempt)
+            guard !self.peerLinkDown else { throw AudioFailure(message: "Waiting for peer audio. Try again.") }
         }) {
             try await self.checkAudio(attempt)
             self.recordTrace(.device, "Requesting audio access")
             do {
-                let credentials: AudioAccess = try await self.request("token", body: ["callID": attempt.callID])
+                let credentials: AudioAccess = try await self.request("token", body: [
+                    "callID": attempt.callID, "presence": "v1", "recovery": "v1", "audioLease": "v2"
+                ])
                 try Task.checkCancellation()
+                self.expireAudioIfNeeded()
                 guard self.audioAttempt == attempt else { throw CancellationError() }
+                guard DeploymentPolicy.allowsMedia(credentials.url),
+                      let id = credentials.presenceID, UUID(uuidString: id) != nil else {
+                    self.revokeAudio(.incompatible)
+                    throw CancellationError()
+                }
+                session = id
+                self.audioSession = id
+                self.sentRecovery = nil
+                returning = credentials.recoveryID
+                presence = Task { await self.maintainPresence(id, attempt: attempt) }
                 self.recordTrace(.backend, "Issued microphone-only room access")
                 return credentials
             } catch {
@@ -457,6 +668,7 @@ final class CallModel {
     }
 
     func retryAudio() {
+        expireAudioIfNeeded()
         #if DEBUG
         recordIntent(.retry)
         #endif
@@ -470,6 +682,8 @@ final class CallModel {
         trace.resetAudio()
         #endif
         recordTrace(.device, "Retry Audio tapped")
+        clearAudioSession()
+        stateGeneration += 1
         audio.stop()
         audioRetry += 1
     }
@@ -600,6 +814,8 @@ final class CallModel {
             return
         }
         await perform(.approve, step: .approval) {
+            approvingRevision = callRevision
+            defer { approvingRevision = nil }
             let revision = callRevision
             let background = backgroundRevision
             func stillPending() -> Bool {
@@ -625,7 +841,7 @@ final class CallModel {
             try await waitForForeground()
             guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
             try challenge.validate(callID: callID, person: enrollment.person)
-            #if DEBUG || SC_DEVELOPER_UI
+            #if DEBUG
             let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
             trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
             #endif
@@ -708,6 +924,8 @@ final class CallModel {
             Diagnostics.current?.record(.binding, .end, call: callID) { $0.termination = action }
             #endif
             localEnd = end
+            setAudioDeadline(nil)
+            clearAudioSession()
             defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
             audioIntentCallID = nil
             audio.stop()
@@ -731,6 +949,7 @@ final class CallModel {
         if newPhase == .active && phase == .background { Diagnostics.current?.calibrate() }
         Diagnostics.current?.record(.scene, newPhase == .active ? .active : newPhase == .background ? .background : .inactive, call: state.callID)
         #endif
+        expireAudioIfNeeded()
         phase = newPhase
         stateGeneration += 1
         needsForegroundCheck = true
@@ -744,6 +963,8 @@ final class CallModel {
             // transition withdraws pending joins, while live calls can reconnect.
             if audioIntentCallID != nil && currentAudio?.microphonePublished != true && !hadPeerAudio {
                 audioIntentCallID = nil
+                audioRetry += 1
+                clearAudioSession()
                 audio.stop()
                 #if DEBUG
                 Diagnostics.current?.record(.audioIntent, .background, call: state.callID)
@@ -835,12 +1056,20 @@ final class CallModel {
         }
     }
 
-    func refresh() async {
-        guard phase == .active, !Task.isCancelled else { return }
+    func refresh() async { _ = await readState() }
+
+    private func readState() async -> Bool {
+        guard phase == .active, !Task.isCancelled else { return false }
+        expireAudioIfNeeded()
+        let session = audioSession
         stateGeneration += 1
         let generation = stateGeneration
         do {
             let updated: CallState = try await request("state")
+            if updated.roomAccess && updated.callID == state.callID && !updated.ended {
+                expireAudioIfNeeded()
+                guard session == audioSession else { return false }
+            }
             guard !Task.isCancelled, generation == stateGeneration else {
                 #if DEBUG
                 Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .generation) {
@@ -848,10 +1077,11 @@ final class CallModel {
                     $0.revision = stateGeneration
                 }
                 #endif
-                return
+                return false
             }
             needsForegroundCheck = false
             updateState(updated)
+            return true
         } catch {
             guard !Task.isCancelled, generation == stateGeneration else {
                 #if DEBUG
@@ -860,15 +1090,21 @@ final class CallModel {
                     $0.revision = stateGeneration
                 }
                 #endif
-                return
+                return false
             }
             needsForegroundCheck = false
+            if error is AudioAuthorizationDenied, active, !awaitingEndConfirmation {
+                revokeAudio(.denied)
+            } else {
+                expireAudioIfNeeded()
+            }
             let issue = userMessage(error)
             if connectionIssue != issue { recordTrace(.device, "Couldn’t refresh call status") }
             #if DEBUG
             Diagnostics.current?.record(.stale, Diagnostics.error(error), call: state.callID)
             #endif
             connectionIssue = issue
+            return false
         }
     }
 
@@ -922,7 +1158,7 @@ final class CallModel {
                     case .register: break
                     case .start: message = "Couldn’t confirm call start. Try again."
                     case .approve: message = "Couldn’t confirm approval. Try again."
-                    case .end: message = "Call end unconfirmed. Retry to end the call."
+                    case .end: message = "Tap Retry Ending Call to send the request again."
                     }
                 }
             }
@@ -948,10 +1184,19 @@ final class CallModel {
         stateGeneration += 1
         let previousAttempt = audioAttempt
         state = updated
-        if changedCall || updated.ended || (previousAttempt != nil && !audioAuthorized) {
+        applyAudioLease(updated, changedCall: changedCall)
+        if changedCall || updated.ended || audioAuthorizationIssue != nil ||
+            updated.roomAccess != updated.bothApproved || (previousAttempt != nil && !audioAuthorized) {
             audioIntentCallID = nil
         }
-        if let previousAttempt, previousAttempt != audioAttempt { audio.stop() }
+        if let previousAttempt, previousAttempt != audioAttempt {
+            clearAudioSession()
+            audioRetry += 1
+            audio.stop()
+        }
+        if let attempt = audioAttempt {
+            (audio as? CallAudio)?.peerLinkChanged(down: peerLinkDown, attempt: attempt)
+        }
         if active && !updated.roomAccess && !awaitingEndConfirmation {
             (audio as? CallAudio)?.prepare()
         }
@@ -960,6 +1205,7 @@ final class CallModel {
             recordTrace(.device, "Approval service connection restored")
             connectionIssue = nil
         }
+        if let attempt = audioAttempt { scheduleRecoveryCheck(attempt) }
         // Older servers omit this field. An ended call alone doesn't confirm media cleanup.
         if changedCall { closureUnconfirmed = false }
         if let pending = updated.roomClosurePending { closureUnconfirmed = pending }
@@ -989,7 +1235,8 @@ final class CallModel {
 
     private func endDescription(for state: CallState) -> String {
         guard let ending = state.termination else { return "Call ended" }
-        if ending.reason == .approvalExpired { return "Approval window expired" }
+        if ending.reason == .reconnectExpired { return "Call timed out" }
+        if ending.reason == .approvalExpired { return "Approval timed out" }
         guard let by = ending.by else { return "Call ended" }
         let subject = by == enrollment?.person ? "You" : by.rawValue
         return "\(subject) \(ending.reason.outcome)"
@@ -1104,13 +1351,22 @@ final class CallModel {
         if let session = enrollment?.session {
             request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
         }
-        let encodedBody = try JSONEncoder().encode(body)
+        var payload = body
+        if route == "approve" { payload["audioLease"] = "v2" }
+        if route == "state" { payload["audioSession"] = audioSession }
+        if route == "state", canCheckIn {
+            payload["audioCall"] = state.callID
+            if let id = state.recoveryID {
+                payload["recoveryID"] = id
+                sentRecovery = id
+            }
+        }
+        let encodedBody = try JSONEncoder().encode(payload)
         request.httpBody = encodedBody
         let revision = callRevision
         let background = backgroundRevision
-        #if DEBUG
+        let leaseStart = leaseClock.now()
         let started = ContinuousClock.now
-        #endif
         #if DEBUG
         let log = Diagnostics.current
         let link = log?.link(&request, server: server)
@@ -1161,6 +1417,8 @@ final class CallModel {
         #endif
         guard let response = response as? HTTPURLResponse,
               (200..<300).contains(response.statusCode) else {
+            if route == "state", let status = (response as? HTTPURLResponse)?.statusCode,
+               status == 401 || status == 403 { throw AudioAuthorizationDenied() }
             throw (try? JSONDecoder().decode(ServiceError.self, from: data))
                 ?? ServiceError(error: "The approval service did not accept the request.")
         }
@@ -1172,10 +1430,22 @@ final class CallModel {
             #endif
             throw error
         }
-        if var snapshot = value as? CallState,
-           let version = response.value(forHTTPHeaderField: "X-SC-Version"),
-           UUID(uuidString: version) != nil {
-            snapshot.changeVersion = version
+        if var snapshot = value as? CallState {
+            if let version = response.value(forHTTPHeaderField: "X-SC-Version"), UUID(uuidString: version) != nil {
+                snapshot.changeVersion = version
+            }
+            // A renewal belongs to the call and recovery epoch we sent.
+            if snapshot.audioLeaseRenewed == true,
+               payload["audioCall"] != snapshot.callID || payload["recoveryID"] != snapshot.recoveryID {
+                snapshot.audioLeaseRenewed = false
+            }
+            if let remaining = snapshot.audioLeaseRemainingMs, (0...35_000).contains(remaining) {
+                snapshot.audioDeadline = leaseStart + .milliseconds(remaining)
+            }
+            // Count transit time conservatively and ignore values outside the one-minute window.
+            if let remaining = snapshot.approvalRemainingMs, (0...60_000).contains(remaining) {
+                snapshot.estimatedApprovalExpiry = started + .milliseconds(remaining)
+            }
             if let updated = snapshot as? Value { value = updated }
         }
         #if DEBUG
@@ -1194,6 +1464,7 @@ final class CallModel {
     }
 
     private func userMessage(_ error: Error) -> String {
+        if error is AudioAuthorizationDenied { return "The approval server denied access." }
         if let error = error as? ServiceError { return error.localizedDescription }
         if let error = error as? IdentityError { return error.errorDescription ?? "Signing failed." }
         if error is URLError {
