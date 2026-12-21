@@ -11,7 +11,7 @@ nonisolated enum RunEventKind: String, Codable {
     case begin, end, onset, cutoff, marker, challenge, signatureBytes, scene, unlock, installation, eligibility, storage, binding, restoredEnd
     case tap, intent, refused, operation, completed, failed, discarded, cancel, wait, resume, skipped
     case send, response, transport, decoded, applied, stale, render, face, key, signature, revalidate
-    case watch, readiness, prepare, roomInit, firstProgress, stopInput
+    case callReady, pauseTrigger, watch, readiness, prepare, roomInit, firstProgress, stopInput, peerPause, peerResume, engineWait, engineSwitch, firstPackets, transmitCutoff
     case audioIntent, permission, connect, input, publish, sample, incoming, outgoing, reconnect, disconnected
     case suspend, worker, disconnect, engine, stopped, routeChange, interruption, path
 }

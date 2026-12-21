@@ -284,6 +284,9 @@ final class CallModel {
         #endif
         self.enrollment = enrollment
         checkInstallation()
+        (self.audio as? CallAudio)?.onMonitored = { [weak self] attempt in
+            self?.scheduleRecoveryCheck(attempt)
+        }
         (self.audio as? CallAudio)?.checkDisconnect = { [weak self] attempt in
             guard let self, self.audioAttempt == attempt else { return false }
             if !self.busy { await self.refresh() }
@@ -479,6 +482,23 @@ final class CallModel {
     var needsAudioJoin: Bool { audioAuthorized && audioIntentCallID != state.callID }
 
     #if DEBUG
+    func recordAudioRender() {
+        guard let log = Diagnostics.current else { return }
+        let activity = audio.stopState == nil ? currentAudio : nil
+        let reason: Cause? = switch activity?.activation {
+        case .starting: .started
+        case .restoring: .automatic
+        case nil: nil
+        }
+        log.record(.render, reason, call: state.callID) {
+            $0.fresh = hasCurrentState
+            $0.live = callConnected
+            // The boolean has no transitional value. Leave it unknown until confirmed.
+            if activity?.activation == nil { $0.mic = activity?.microphonePublished }
+            $0.state(state, person: enrollment?.person)
+        }
+    }
+
     private func recordIntent(_ reason: Cause) {
         Diagnostics.current?.record(.intent, reason, call: state.callID) {
             $0.fresh = hasCurrentState
@@ -499,6 +519,9 @@ final class CallModel {
             #endif
             return
         }
+        // A relaunched phone can prepare the SDK concurrently with the
+        // foreground and token checks. No capture or permission request here.
+        (audio as? CallAudio)?.prepare()
         recordTrace(.device, "Join Audio tapped")
         #if DEBUG
         Diagnostics.current?.record(.audioIntent, .explicit, call: state.callID)

@@ -1149,6 +1149,54 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testLeaseExpiryDuringRestorationPreservesUnconfirmedStop() async throws {
+        let room = AudioRoomStub()
+        let time = ManualLeaseClock()
+        let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel(); room.resume() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.paused == true }
+        room.pauseAt = .publish
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        for count in 11...12 {
+            room.packets += 1
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.receivedPackets == UInt64(count) }
+        }
+        try await waitUntil { room.paused }
+        XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+        XCTAssertNil(fixture.backend.lastStateAudioCall)
+        room.confirmStop = false
+        time.advance(35_000)
+        try await waitUntil { room.inputBlocked }
+        XCTAssertFalse(room.capturing)
+        XCTAssertEqual(call.microphone, .stopping(.stopping))
+        room.resume()
+        await work.value
+        try await waitUntil { model.audio.stopState == .unconfirmed }
+        XCTAssertEqual(call.microphoneAnnouncement, "Microphone stop unconfirmed")
+        XCTAssertEqual(model.audioStatus, "Microphone stop unconfirmed")
+        XCTAssertNil(call.liveAttempt)
+        room.confirmStop = true
+        model.retryMicrophoneStop()
+        try await waitUntil { model.audio.stopState == nil }
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertEqual(room.publications, 2)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+    }
+
+    @MainActor
     func testLeaseRealClockStopsInputWithoutPolling() async throws {
         let room = AudioRoomStub()
         let fixture = try CallFixture(client: CallAudio { room })
@@ -1188,6 +1236,8 @@ final class CallModelTests: XCTestCase {
         fixture.backend.offline = true
         await model.refresh()
         time.advance(34_999)
+        room.packets += 1
+        room.signals.wake()
         try await waitUntil { model.callConnected }
         XCTAssertTrue(room.capturing)
         time.advance(1)
@@ -1195,6 +1245,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertFalse(room.capturing)
         XCTAssertNil(model.audioAttempt)
         XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertTrue(CallPresentation(model: model, person: .john).warnings.contains { $0.id == "audio-authorization" })
         XCTAssertEqual(fixture.backend.stateRequests, 2)
         XCTAssertEqual(fixture.backend.endRequests, 0)
         fixture.backend.offline = false
@@ -1290,6 +1341,7 @@ final class CallModelTests: XCTestCase {
         await model.refresh()
         XCTAssertNil(model.audioAttempt)
         XCTAssertFalse(model.needsAudioJoin)
+        XCTAssertTrue(CallPresentation(model: model, person: .john).inconsistentGrant)
         fixture.backend.peerApproved = true
         await model.refresh()
         XCTAssertTrue(model.needsAudioJoin)
@@ -1664,6 +1716,321 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testAbsentPeerPausesAndOnlyFreshProgressCanRepublish() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let join = Task { await model.runAudio(attempt) }
+        defer { join.cancel(); room.resume() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.paused == true }
+        XCTAssertFalse(room.capturing)
+        XCTAssertEqual(CallPresentation(model: model, person: .john).microphone, .off)
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        XCTAssertFalse(room.capturing)
+        try await waitUntil { room.resumeChecks > 0 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 11 }
+        XCTAssertFalse(room.capturing)
+        let call = CallPresentation(model: model, person: .john)
+        XCTAssertEqual(call.microphone, .off)
+        room.pauseAt = .publish
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { room.paused }
+        XCTAssertTrue(room.capturing)
+        XCTAssertEqual(model.currentAudio?.paused, true)
+        XCTAssertEqual(model.currentAudio?.microphonePublished, false)
+        XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+        XCTAssertEqual(call.audioDescription, "Restoring microphone…")
+        XCTAssertEqual(call.microphoneAnnouncement, call.audioDescription)
+        XCTAssertEqual(model.audioActionStatus, "Restoring…")
+        XCTAssertNil(call.resumeNotice)
+        XCTAssertFalse(call.subtitle.contains("mic is off"))
+        XCTAssertNil(call.liveAttempt)
+        await model.refresh()
+        XCTAssertNil(fixture.backend.lastStateAudioCall, "A pending restore must not renew the audio lease")
+        let events = try await captured {
+            room.resume()
+            try await waitUntil { model.callConnected }
+            model.recordAudioRender()
+        }
+        let resumed = try XCTUnwrap(events.firstIndex { $0["kind"] as? String == "peerResume" })
+        let afterResume = events.dropFirst(resumed + 1)
+        XCTAssertFalse(afterResume.contains { $0["mic"] as? Bool == false })
+        XCTAssertTrue(afterResume.contains { $0["kind"] as? String == "render" && $0["mic"] as? Bool == true })
+        await model.refresh()
+        XCTAssertEqual(fixture.backend.lastStateAudioCall, attempt.callID)
+        XCTAssertEqual(call.microphone, .published)
+        XCTAssertEqual(call.microphoneAnnouncement, "Your mic is on")
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        XCTAssertEqual(room.publications, 2)
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { !room.capturing }
+        fixture.backend.ended = true
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 12 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 13 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { !model.active }
+        XCTAssertEqual(room.publications, 2)
+    }
+
+    @MainActor
+    func testHangupDuringAutomaticRestorationOverridesActivation() async throws {
+        let events = try await captured {
+            let room = AudioRoomStub()
+            let audio = CallAudio { room }
+            let fixture = try CallFixture(client: audio)
+            defer { fixture.clear() }
+            let model = fixture.model
+            let call = CallPresentation(model: model, person: .john)
+            await model.refresh()
+            model.joinAudio()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            room.pauseAt = .publish
+            let work = Task { await model.runAudio(attempt) }
+            defer { work.cancel(); room.resume() }
+            try await waitUntil { room.paused }
+            XCTAssertTrue(room.capturing)
+            XCTAssertEqual(call.microphone, .pending("Starting microphone…"))
+            XCTAssertEqual(call.microphoneAnnouncement, "Starting microphone…")
+            XCTAssertEqual(model.audioActionStatus, "Starting…")
+            XCTAssertNil(call.liveAttempt)
+            model.recordAudioRender()
+            room.resume()
+            try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+            room.peerPresent = false
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.paused == true }
+            XCTAssertEqual(call.microphone, .off)
+            model.recordAudioRender()
+            room.pauseAt = .publish
+            room.peerPresent = true
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+            for count in 11...12 {
+                room.packets += 1
+                room.signals.wake()
+                try await waitUntil { model.currentAudio?.receivedPackets == UInt64(count) }
+            }
+            try await waitUntil { room.paused }
+            XCTAssertTrue(room.capturing)
+            XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+            model.recordAudioRender()
+            await model.endCall()
+            try await waitUntil { room.inputBlocked }
+            XCTAssertFalse(room.capturing)
+            XCTAssertEqual(call.microphone, .stopping(.stopping))
+            XCTAssertEqual(call.microphoneAnnouncement, "Stopping microphone…")
+            room.resume()
+            await work.value
+            try await waitUntil { audio.stopState == nil }
+            XCTAssertEqual(call.microphone, .off)
+            XCTAssertNil(call.liveAttempt)
+            XCTAssertEqual(room.publications, 2)
+            XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        }
+        let renders = events.filter { $0["kind"] as? String == "render" }
+        XCTAssertEqual(renders.compactMap { $0["reason"] as? String }, ["started", "automatic"])
+        XCTAssertEqual(renders.compactMap { $0["mic"] as? Bool }, [false])
+        XCTAssertFalse(events.contains { $0["kind"] as? String == "peerResume" })
+    }
+
+    @MainActor
+    func testRecoveryChecksInOnceOnMonitoringAndWaitsForPeer() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        let model = fixture.model
+        fixture.backend.recovering = true
+        await model.refresh()
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        XCTAssertNil(model.audioAttempt)
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        room.pauseAt = .publish
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { room.paused }
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        room.resume()
+        try await waitUntil { fixture.backend.checkIns == 1 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.isLive == true }
+        XCTAssertFalse(model.callConnected)
+        XCTAssertFalse(model.audioStatus.hasPrefix("Live"))
+        room.signals.wake()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(fixture.backend.checkIns, 1)
+        fixture.backend.awaitingAudio = []
+        await model.refresh()
+        XCTAssertTrue(model.callConnected)
+        fixture.backend.ended = true
+        await model.refresh()
+        XCTAssertFalse(model.callConnected)
+        try await waitUntil { !room.capturing }
+    }
+
+    @MainActor
+    func testExpiredRejoinDuringConnectionCannotPublish() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        fixture.backend.recovering = true
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        room.pauseAt = .connect
+        let work = Task { await model.runAudio(attempt) }
+        try await waitUntil { room.paused }
+        fixture.backend.ended = true
+        room.resume()
+        await work.value
+        XCTAssertEqual(room.publications, 0)
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testSilentPeerDeadlineParksInputWithoutPollingOrHangup() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.callConnected }
+        let start = ContinuousClock.now
+        try await Task.sleep(for: .milliseconds(950))
+        room.signals.wake() // Still the same count. This cannot extend the deadline.
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertTrue(room.capturing)
+        try await waitUntil { model.currentAudio?.paused == true }
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(2450))
+        XCTAssertFalse(room.capturing)
+        XCTAssertTrue(model.active)
+        XCTAssertEqual(room.publications, 1)
+    }
+
+    @MainActor
+    func testControlLossBlocksProgressAndControlReturnCannotRestoreMic() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        audio.peerLinkChanged(down: true, attempt: AudioAttempt(callID: "old", retry: 0))
+        XCTAssertFalse(room.signals.peerLinkDown)
+        audio.peerLinkChanged(down: true, attempt: attempt)
+        try await waitUntil { model.currentAudio?.paused == true }
+        for _ in 0..<4 {
+            room.packets += 1
+            room.signals.wake()
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(room.capturing)
+        audio.peerLinkChanged(down: false, attempt: attempt)
+        try await waitUntil { model.currentAudio?.receivedPackets == 14 }
+        XCTAssertFalse(room.capturing)
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 15 }
+        XCTAssertFalse(room.capturing)
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.callConnected }
+        XCTAssertEqual(room.publications, 2)
+    }
+
+    @MainActor
+    func testPauseRequiresNewReadingsOnOneStream() {
+        let owner = NSObject()
+        let id = ObjectIdentifier(owner)
+        var activity = AudioActivity(attempt: AudioAttempt(callID: "call", retry: 0))
+        activity.sample(microphone: true, track: id, packets: 10, stamp: 5, stream: "original")
+        activity.sample(microphone: true, track: id, packets: 11, stamp: 6, stream: "original")
+        XCTAssertTrue(activity.isLive)
+        activity.pause()
+        activity.sample(microphone: false, track: id, packets: 15, stamp: 6, stream: "original")
+        activity.sample(microphone: false, track: id, packets: 16, stamp: 7, stream: "original")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 18, stamp: 8, stream: "original")
+        XCTAssertFalse(activity.progressed, "one late burst on a paused track")
+        activity.sample(microphone: false, track: id, packets: 24, stamp: 110_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 25, stamp: 110_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 26, stamp: 270_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 27, stamp: 270_001, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 28, stamp: 430_000, stream: "replacement")
+        XCTAssertTrue(activity.progressed)
+        XCTAssertFalse(activity.isLive)
+        XCTAssertTrue(activity.paused)
+    }
+
+    @MainActor
+    func testOlderStreamReadingMustProveForwardProgress() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        await fixture.model.refresh()
+        fixture.model.joinAudio()
+        let attempt = try XCTUnwrap(fixture.model.audioAttempt)
+        for prior in [PacketReading(count: 3, stamp: 20), .init(count: 6, stamp: 19),
+                      .init(count: 5, stamp: 19), .init(count: 2, stamp: 19)] {
+            var activity = AudioActivity(attempt: attempt)
+            activity.sample(microphone: true, track: ObjectIdentifier(fixture.audio), packets: 5,
+                            stamp: 20, previous: prior)
+            XCTAssertEqual(activity.isLive, prior.count == 2)
+        }
+    }
+
+    #if DEBUG
+    @MainActor
+    func testSampleFilterPreservesChangesNewCaptureAndHeartbeats() {
+        var filter = SampleFilter<Int>()
+        let now = ContinuousClock.now
+        XCTAssertTrue(filter.accepts(1, epoch: "first", now: now))
+        XCTAssertFalse(filter.accepts(1, epoch: "first", now: now + .seconds(1)))
+        XCTAssertTrue(filter.accepts(1, epoch: "first", now: now + .seconds(2)))
+        XCTAssertTrue(filter.accepts(2, epoch: "first", now: now + .seconds(2)))
+        XCTAssertTrue(filter.accepts(2, epoch: "next", now: now + .seconds(2)))
+    }
+    #endif
+
+    @MainActor
     func testRoomClosureStopsInputAndOnlyOffersRetryForAnActiveCall() async throws {
         for ended in [true, false] {
             let room = AudioRoomStub()
@@ -1708,6 +2075,7 @@ final class CallModelTests: XCTestCase {
             catch { XCTFail("Local cleanup waited for hang-up confirmation") }
             XCTAssertFalse(room.capturing)
             XCTAssertTrue(model.awaitingEndConfirmation)
+            XCTAssertEqual(room.muteRequests, 1)
             XCTAssertEqual(room.disconnects, 1)
         }
         await model.endCall()
@@ -2195,9 +2563,18 @@ private final class AudioRoomStub: AudioRoom {
 
     let signals = RoomSignals()
     var closed = false
+    var peerPresent = true
+    var packets: UInt64 = 10
+    private var sampleTime: Double = 0
+    private(set) var resumeChecks = 0
+    private(set) var muteRequests = 0
+    func pauseInput() async throws { capturing = false }
+    func prepareResume() async throws { resumeChecks += 1 }
+    func blockTransmission() async -> Bool { muteRequests += 1; return true }
     var sample: AudioRoomSample {
         if closed { return .disconnected }
-        return .connected(microphone: capturing, track: ObjectIdentifier(self), packets: 10)
+        sampleTime += 160_000
+        return .connected(microphone: capturing, track: ObjectIdentifier(self), packets: packets, stamp: sampleTime)
     }
 
     func suspendCapture() async {

@@ -167,7 +167,8 @@ struct PacketReading {
 }
 
 enum AudioRoomSample {
-    case connected(microphone: Bool, track: ObjectIdentifier?, packets: UInt64?, stamp: Double? = nil)
+    case connected(microphone: Bool, track: ObjectIdentifier?, packets: UInt64?, stamp: Double? = nil,
+                   previous: PacketReading? = nil, stream: String? = nil)
     case reconnecting, disconnected
 }
 
@@ -175,6 +176,10 @@ enum AudioRoomSample {
 protocol AudioRoom: AnyObject {
     func permission() async -> Bool
     func connect(_ credentials: AudioAccess) async throws
+    var peerPresent: Bool { get }
+    func pauseInput() async throws
+    func prepareResume() async throws
+    func blockTransmission() async -> Bool
     func publish() async throws
     var sample: AudioRoomSample { get }
     var signals: RoomSignals { get }
@@ -192,26 +197,50 @@ private actor CallAudioEngine {
         AudioManager.prepare()
     }
 
+    func checkParked() throws {
+        try Task.checkCancellation()
+        guard !AudioManager.shared.engineAvailability.isInputAvailable else { throw AudioDisconnected() }
+    }
+
     func enable() throws {
         try Task.checkCancellation()
-        try AudioManager.shared.setEngineAvailability(.default)
+        let manager = AudioManager.shared
+        if !manager.engineAvailability.isInputAvailable || !manager.engineAvailability.isOutputAvailable {
+            try manager.setEngineAvailability(.default)
+        }
+    }
+
+    func pause() throws {
+        try Task.checkCancellation()
+        let manager = AudioManager.shared
+        // Park the whole audio device. Switching back to duplex while
+        // playout is running can fail on rejoin. RTP statistics continue
+        // at the transport layer and gate the return to duplex.
+        try manager.setEngineAvailability(.none)
+        guard !manager.engineAvailability.isInputAvailable else { throw AudioDisconnected() }
     }
 
     @discardableResult
-    func suspend() -> Bool {
+    func suspend() -> (accepted: Bool, began: ContinuousClock.Instant, ended: ContinuousClock.Instant) {
+        let began = ContinuousClock.now
         // Disconnect and verify again after any in-flight publication settles.
         do {
-            try AudioManager.shared.setEngineAvailability(.none)
-            return true
+            let manager = AudioManager.shared
+            if manager.engineAvailability.isInputAvailable || manager.engineAvailability.isOutputAvailable {
+                try manager.setEngineAvailability(.none)
+            }
+            return (!manager.engineAvailability.isInputAvailable, began, .now)
         } catch {
-            return false
+            return (false, began, .now)
         }
     }
 
     func confirmStopped() -> Bool {
         let manager = AudioManager.shared
         do {
-            try manager.setEngineAvailability(.none)
+            if manager.engineAvailability.isInputAvailable || manager.engineAvailability.isOutputAvailable {
+                try manager.setEngineAvailability(.none)
+            }
             try manager.stopLocalRecording()
             return !manager.engineAvailability.isInputAvailable && !manager.isEngineRunning
         } catch {
@@ -245,10 +274,52 @@ nonisolated final class RoomSignals: NSObject, RoomDelegate, TrackDelegate, Send
     func room(_ room: Room, didUpdateConnectionState connectionState: ConnectionState, from oldConnectionState: ConnectionState) {
         wake()
     }
+    func room(_ room: Room, participantDidConnect participant: RemoteParticipant) { wake() }
+    func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) { wake() }
+    func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) { wake() }
     func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         wake()
     }
 }
+
+#if DEBUG
+// Compare only consecutive snapshots in the same capture. Keep a heartbeat
+// when statistics are unavailable, and every new SDK timestamp even in silence.
+struct SampleFilter<Value: Equatable> {
+    private var previous: Value?
+    private var epoch: String?
+    private var saved: ContinuousClock.Instant?
+    mutating func accepts(_ value: Value, epoch: String, now: ContinuousClock.Instant = .now) -> Bool {
+        if self.epoch == epoch, previous == value, let saved, saved.duration(to: now) < .seconds(2) { return false }
+        self.epoch = epoch
+        previous = value
+        saved = now
+        return true
+    }
+}
+
+private struct StreamReading: Equatable {
+    let track: Int?
+    let streams: Int
+    let packets: UInt64?
+    let stamp: Double?
+}
+
+private struct RoomReading: Equatable {
+    let track: ObjectIdentifier?
+    let packets: UInt64?
+    let stamp: Double?
+    let live: Bool
+    let mic: Bool
+    let paused: Bool
+}
+
+private extension Duration {
+    var engineMilliseconds: Double {
+        Double(components.seconds) * 1000 + Double(components.attoseconds) / 1e15
+    }
+}
+#endif
 
 private final class LiveKitAudioRoom: AudioRoom {
     let signals = RoomSignals()
@@ -259,16 +330,79 @@ private final class LiveKitAudioRoom: AudioRoom {
     }
     private weak var observed: Track?
     private var requestedInput = false
+    private var parked = false
+    private var probe: Task<Void, Never>?
+    private var latest: TrackStatistics?
+    private var cachedStream: (id: String, ssrc: UInt?, key: String)?
+    private var proofComplete = false
+    func receivedProof() {
+        proofComplete = true
+        probe?.cancel()
+        probe = nil
+    }
+
+    // Only poll the actual receiver during startup and recovery. Never
+    // advance the cached timestamp by re-reading the same SDK snapshot.
+    private func observe(_ track: Track?) {
+        if track === observed, track != nil { return }
+        probe?.cancel()
+        probe = nil
+        latest = nil
+        proofComplete = false
+        cachedStream = nil
+        observed?.remove(delegate: signals)
+        observed = track
+        track?.add(delegate: signals)
+        guard let audio = track as? RemoteAudioTrack else { return }
+        probe = Task { [weak self, weak audio] in
+            var delay = 160
+            var seenStamp: Double?
+            var previous: UInt64?
+            for _ in 0..<16 {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let audio, let self, self.observed === audio, !self.proofComplete,
+                      !self.signals.peerLinkDown, !Task.isCancelled else { return }
+                // Use the SDK's ordinary fresh reading first. Probe only if it
+                // hasn't advanced. Back off on missing/stationary counters.
+                if let sdk = audio.statistics?.inboundRtpStream.first,
+                   sdk.timestamp.isFinite, sdk.timestamp > (seenStamp ?? 0), sdk.packetsReceived != nil {
+                    seenStamp = sdk.timestamp
+                    previous = sdk.packetsReceived
+                    self.signals.wake()
+                    delay = 160
+                    continue
+                }
+                guard let stats = await audio.currentInboundStatistics(), !Task.isCancelled,
+                      self.observed === audio, !self.proofComplete, !self.signals.peerLinkDown,
+                      stats.inboundRtpStream.count == 1,
+                      let stream = stats.inboundRtpStream.first, stream.timestamp.isFinite,
+                      let count = stream.packetsReceived else {
+                    delay = min(delay * 2, 640)
+                    continue
+                }
+                if let seenStamp, stream.timestamp <= seenStamp { continue }
+                delay = previous == count ? min(delay * 2, 640) : 160
+                previous = count
+                seenStamp = stream.timestamp
+                self.latest = stats
+                // The monitor, not the probe, decides when proof is sufficient.
+                self.signals.wake()
+            }
+        }
+    }
     #if DEBUG
     // Weak identity prevents address reuse from joining unrelated track histories.
     private weak var incoming: Track?
     private weak var outgoing: Track?
+    private var inputReadings = SampleFilter<StreamReading>()
+    private var outputReadings = SampleFilter<StreamReading>()
     private var incomingNumber = 0
     private var outgoingNumber = 0
     #endif
 
     func permission() async -> Bool {
-        await AVAudioApplication.requestRecordPermission()
+        if AVAudioApplication.shared.recordPermission == .granted { return true }
+        return await AVAudioApplication.requestRecordPermission()
     }
 
     func connect(_ credentials: AudioAccess) async throws {
@@ -276,57 +410,135 @@ private final class LiveKitAudioRoom: AudioRoom {
                                connectOptions: ConnectOptions(reconnectAttempts: 2))
     }
 
+    var peerPresent: Bool {
+        room.connectionState == .connected && !room.remoteParticipants.isEmpty
+    }
+
+    func blockTransmission() async -> Bool {
+        guard let mic = room.localParticipant.audioTracks.first(where: { $0.source == .microphone })
+            as? LocalTrackPublication else { return !room.localParticipant.isMicrophoneEnabled() }
+        do {
+            try await mic.mute()
+            return mic.isMuted && !room.localParticipant.isMicrophoneEnabled()
+        } catch { return false }
+    }
+
+    func pauseInput() async throws {
+        observe(nil)
+        // Submit the sender disable first. Both calls can need WebRTC's
+        // worker. Never await the sender before disabling device input.
+        let muted = Task.immediate(priority: .userInitiated) { await self.blockTransmission() }
+        do { try await CallAudioEngine.shared.pause() }
+        catch { _ = await muted.value; throw error }
+        guard await muted.value else { throw AudioDisconnected() }
+        try Task.checkCancellation()
+        parked = true
+    }
+
+    func prepareResume() async throws {
+        // Read-only preflight while receiver statistics accumulate. Neither
+        // the device nor the publication can be enabled by this operation.
+        guard parked, !room.localParticipant.isMicrophoneEnabled(),
+              AVAudioApplication.shared.recordPermission == .granted else { throw AudioDisconnected() }
+        try await CallAudioEngine.shared.checkParked()
+    }
+
     func publish() async throws {
         requestedInput = true
         #if DEBUG
         Diagnostics.current?.record(.input, .started)
         #endif
+        let restoring = parked ? observed : nil
+        guard !signals.peerLinkDown, !signals.pendingPause,
+              !parked || (peerPresent && restoring != nil) else { throw AudioDisconnected() }
         try await CallAudioEngine.shared.enable()
         #if DEBUG
         Diagnostics.current?.record(.input, .success)
         #endif
         try Task.checkCancellation()
-        try await room.localParticipant.setMicrophone(enabled: true)
+        do {
+            guard !signals.peerLinkDown, !signals.pendingPause else { throw AudioDisconnected() }
+            if parked {
+                guard peerPresent, let restoring, room.remoteParticipants.values.flatMap(\.audioTracks)
+                    .contains(where: { $0.source == .microphone && !$0.isMuted && $0.track === restoring })
+                else { throw AudioDisconnected() }
+            }
+            try await room.localParticipant.setMicrophone(enabled: true)
+            parked = false
+        } catch {
+            #if DEBUG
+            Diagnostics.current?.record(.input, .failure)
+            #endif
+            throw error
+        }
     }
 
     var sample: AudioRoomSample {
         switch room.connectionState {
         case .connected:
-            let track = room.remoteParticipants.values.flatMap(\.audioTracks)
+            let track = room.remoteParticipants.values.lazy.flatMap(\.audioTracks)
                 .first { $0.source == .microphone && !$0.isMuted && $0.track != nil }?.track
-            if track !== observed {
-                observed?.remove(delegate: signals)
-                observed = track
-                track?.add(delegate: signals)
+            observe(track)
+            var inbound = track?.statistics?.inboundRtpStream ?? []
+            if let fast = latest?.inboundRtpStream.first {
+                if inbound.isEmpty || (inbound.count == 1 && fast.timestamp > inbound[0].timestamp) {
+                    inbound = [fast]
+                } else { latest = nil }
             }
-            let inbound = track?.statistics?.inboundRtpStream ?? []
-            let counts = inbound.compactMap(\.packetsReceived)
-            let stamp = inbound.map(\.timestamp).filter(\.isFinite).min()
-            let packets = counts.isEmpty || counts.count != inbound.count || stamp == nil ? nil : counts.reduce(0, &+)
+            let streamKey: String?
+            let stamp: Double?
+            let packets: UInt64?
+            if inbound.count == 1, let entry = inbound.first, entry.timestamp.isFinite {
+                if cachedStream?.id != entry.id || cachedStream?.ssrc != entry.ssrc {
+                    cachedStream = (entry.id, entry.ssrc, entry.id + "/" + String(describing: entry.ssrc))
+                }
+                streamKey = cachedStream?.key
+                stamp = entry.timestamp
+                packets = entry.packetsReceived
+            } else {
+                // Never infer progress by combining separate RTP streams.
+                streamKey = nil
+                stamp = nil
+                packets = nil
+            }
             #if DEBUG
             if let log = Diagnostics.current, !log.closing {
                 if track !== incoming { incomingNumber += 1; incoming = track }
-                log.record(.incoming) {
-                    $0.track = track == nil ? nil : incomingNumber
-                    $0.streams = inbound.count
-                    $0.packets = packets
-                    $0.sampleUs = stamp
+                let rx = StreamReading(track: track == nil ? nil : incomingNumber, streams: inbound.count,
+                                       packets: packets, stamp: stamp)
+                if inputReadings.accepts(rx, epoch: log.epoch) {
+                    log.record(.incoming) {
+                        $0.track = rx.track
+                        $0.streams = rx.streams
+                        $0.packets = rx.packets
+                        $0.sampleUs = rx.stamp
+                    }
                 }
                 let local = room.localParticipant.audioTracks.first { $0.source == .microphone }?.track
                 if local !== outgoing { outgoingNumber += 1; outgoing = local }
                 let outbound = local?.statistics?.outboundRtpStream ?? []
-                log.record(.outgoing) {
-                    $0.track = local == nil ? nil : outgoingNumber
-                    $0.streams = outbound.count
-                    let counts = outbound.compactMap(\.packetsSent)
-                    $0.packets = counts.isEmpty || counts.count != outbound.count ? nil : counts.reduce(0, &+)
-                    $0.sampleUs = outbound.map(\.timestamp).filter(\.isFinite).min()
+                let sent = outbound.compactMap(\.packetsSent)
+                let tx = StreamReading(track: local == nil ? nil : outgoingNumber, streams: outbound.count,
+                    packets: sent.isEmpty || sent.count != outbound.count ? nil : sent.reduce(0, &+),
+                    stamp: outbound.map(\.timestamp).filter(\.isFinite).min())
+                if outputReadings.accepts(tx, epoch: log.epoch) {
+                    log.record(.outgoing) {
+                        $0.track = tx.track
+                        $0.streams = tx.streams
+                        $0.packets = tx.packets
+                        $0.sampleUs = tx.stamp
+                    }
                 }
             }
             #endif
+            var previous: PacketReading?
+            if inbound.count == 1, let stream = inbound.first, let prior = stream.previous,
+               prior.id == stream.id, prior.ssrc == stream.ssrc, let count = prior.packetsReceived {
+                previous = PacketReading(count: count, stamp: prior.timestamp)
+            }
             return .connected(microphone: room.localParticipant.isMicrophoneEnabled(),
                               track: track.map(ObjectIdentifier.init),
-                              packets: packets, stamp: stamp)
+                              packets: packets, stamp: stamp, previous: previous, stream: streamKey)
         case .reconnecting, .connecting: return .reconnecting
         case .disconnected, .disconnecting: return .disconnected
         @unknown default: return .disconnected
@@ -334,10 +546,14 @@ private final class LiveKitAudioRoom: AudioRoom {
     }
 
     func suspendCapture() async {
+        observe(nil)
         guard requestedInput else { return }
         #if DEBUG
-        let accepted = await CallAudioEngine.shared.suspend()
-        Diagnostics.current?.record(.input, accepted ? .cleared : .failure)
+        let queued = ContinuousClock.now
+        let result = await CallAudioEngine.shared.suspend()
+        Diagnostics.current?.record(.engineWait) { $0.durationMs = queued.duration(to: result.began).engineMilliseconds }
+        Diagnostics.current?.record(.engineSwitch) { $0.durationMs = result.began.duration(to: result.ended).engineMilliseconds }
+        Diagnostics.current?.record(.input, result.accepted ? .cleared : .failure)
         #else
         await CallAudioEngine.shared.suspend()
         #endif
@@ -425,13 +641,17 @@ final class CallAudio: CallAudioClient {
 
     #if DEBUG
     var trace: ((AudioAttempt, String, CallActivityStep?) -> Void)?
+    #endif
+    #if DEBUG
     private var traceAttempt: AudioAttempt?
     private var mediaOperation: Int?
     private var mediaEpoch: String?
     private var didConnect = false
 
-    private func record(_ detail: String, step: CallActivityStep? = nil) {
-        if let traceAttempt { trace?(traceAttempt, detail, step) }
+    private func record(_ detail: @autoclosure () -> String, step: CallActivityStep? = nil) {
+        #if DEBUG
+        if let traceAttempt { trace?(traceAttempt, detail(), step) }
+        #endif
     }
     #endif
 
@@ -495,6 +715,19 @@ final class CallAudio: CallAudioClient {
         tearDown()
     }
 
+    private func muteForStop(_ current: any AudioRoom) async {
+        #if DEBUG
+        let began = ContinuousClock.now
+        Diagnostics.current?.record(.transmitCutoff, .started, call: traceAttempt?.callID)
+        let muted = await current.blockTransmission()
+        Diagnostics.current?.record(.transmitCutoff, muted ? .confirmed : .unconfirmed, call: traceAttempt?.callID) {
+            $0.durationMs = began.duration(to: .now).engineMilliseconds
+        }
+        #else
+        _ = await current.blockTransmission()
+        #endif
+    }
+
     private func tearDown() {
         guard cleanup == nil, let current = room else { return }
         let finishing = worker
@@ -503,17 +736,19 @@ final class CallAudio: CallAudioClient {
         stopState = .stopping
         // This task owns the room even if SwiftUI cancels the join or the
         // approval service never responds. Block input before waiting on publish.
-        cleanup = Task {
+        cleanup = Task(priority: .userInitiated) {
             #if DEBUG
             let attempt = traceAttempt
             let stopped = await Diagnostics.$owningEpoch.withValue(mediaEpoch) {
                 await Diagnostics.$operation.withValue(mediaOperation) {
                     Diagnostics.current?.record(.stopInput, .started, call: attempt?.callID)
+                    let muted = Task.immediate(priority: .userInitiated) { await self.muteForStop(current) }
                     await current.suspendCapture()
                     Diagnostics.current?.record(.stopInput, .completedSuspension, call: attempt?.callID)
                     Diagnostics.current?.record(.suspend, .completedSuspension, call: attempt?.callID)
                     Diagnostics.current?.record(.worker, .waiting, call: attempt?.callID)
                     await finishing?.value
+                    await muted.value
                     Diagnostics.current?.record(.worker, .ended, call: attempt?.callID)
                     Diagnostics.current?.record(.disconnect, .started, call: attempt?.callID)
                     let result = await current.disconnect()
@@ -524,8 +759,10 @@ final class CallAudio: CallAudioClient {
                 }
             }
             #else
+            let muted = Task.immediate(priority: .userInitiated) { await self.muteForStop(current) }
             await current.suspendCapture()
             await finishing?.value
+            await muted.value
             let stopped = await current.disconnect()
             #endif
             if stopped {
@@ -590,12 +827,17 @@ final class CallAudio: CallAudioClient {
             didConnect = true
             record("LiveKit connected")
             #endif
+            // After both approvals and local room connection, let LiveKit
+            // negotiate publication concurrently on both phones. Waiting for
+            // remote publication can start playout before input is configured.
+            let joined = current.peerPresent
             try await beforePublish()
             try Task.checkCancellation()
             do {
                 #if DEBUG
                 Diagnostics.current?.record(.publish, .started, call: attempt.callID)
                 #endif
+                activity?.beginPublication()
                 try await current.publish()
                 #if DEBUG
                 Diagnostics.current?.record(.publish, .success, call: attempt.callID)
@@ -614,7 +856,7 @@ final class CallAudio: CallAudioClient {
                 #endif
                 throw AudioFailure(message: "Microphone couldn’t start. Try audio again.")
             }
-            try await monitor(current, attempt: attempt, started: started)
+            try await monitor(current, attempt: attempt, started: started, joined: joined, beforePublish: beforePublish)
         } catch is AudioDisconnected {
             guard !Task.isCancelled else { return }
             interrupted = true
@@ -632,26 +874,76 @@ final class CallAudio: CallAudioClient {
         }
     }
 
-    private func monitor(_ current: any AudioRoom, attempt: AudioAttempt, started: ContinuousClock.Instant) async throws {
+    private func monitor(_ current: any AudioRoom, attempt: AudioAttempt, started: ContinuousClock.Instant,
+                         joined: Bool, beforePublish: @MainActor () async throws -> Void) async throws {
+        let signals = current.signals
+        let initialPeerDeadline = ContinuousClock.now + .seconds(4)
+        var deadline = initialPeerDeadline
+        var timer: Task<Void, Never>?
+        func arm(until limit: ContinuousClock.Instant) {
+            timer?.cancel()
+            deadline = limit
+            timer = Task(priority: .userInitiated) {
+                do { try await Task.sleep(until: limit, clock: .continuous) } catch { return }
+                if !Task.isCancelled { signals.wake() }
+            }
+        }
+        defer { timer?.cancel() }
+        var sawParticipant = joined
+        var progressAt: ContinuousClock.Instant?
+        var readiness: Task<Void, Error>?
+        defer { readiness?.cancel() }
+        func pause(link: Bool = false, timeout: Bool = false) async throws {
+            signals.tookPause()
+            timer?.cancel()
+            if activity?.paused == true {
+                readiness?.cancel()
+                readiness = nil
+                activity?.pause()
+                return
+            }
+            #if DEBUG
+            Diagnostics.current?.record(.pauseTrigger, link ? .interrupted : timeout ? .timeout : .absent, call: attempt.callID)
+            Diagnostics.current?.record(.peerPause, .started, call: attempt.callID)
+            #endif
+            try await current.pauseInput()
+            try Task.checkCancellation()
+            progressAt = nil
+            activity?.pause()
+            #if DEBUG
+            Diagnostics.current?.record(.peerPause, .confirmed, call: attempt.callID) { $0.mic = false }
+            #endif
+        }
         #if DEBUG
         var reconnecting = false
         var sawPeerAudio = false
         var sawProgress = false
+        var readings = SampleFilter<RoomReading>()
         #endif
-        let signals = current.signals
-        let timer = Task {
+        arm(until: initialPeerDeadline)
+        // The dedicated deadline handles stalls. A slow fallback only covers
+        // missed provider callbacks during startup or a parked connection.
+        let fallback = Task { [weak self] in
             while !Task.isCancelled {
-                try await Task.sleep(for: .milliseconds(450))
-                signals.wake()
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                if self?.activity?.isLive != true { signals.wake() }
             }
         }
-        defer { timer.cancel() }
+        defer { fallback.cancel() }
         signals.wake()
         for await _ in signals.events.stream {
             guard room === current else { return }
             try Task.checkCancellation()
+            if signals.pendingPause || (signals.peerLinkDown && activity?.paused != true) {
+                try await pause(link: true)
+                continue
+            }
+            if activity?.paused != true && ContinuousClock.now >= deadline {
+                try await pause(timeout: true)
+                continue
+            }
             switch current.sample {
-            case .connected(let microphone, let track, let packets, let stamp):
+            case .connected(let microphone, let track, let packets, let stamp, let previous, let stream):
                 #if DEBUG
                 if reconnecting {
                     Diagnostics.current?.record(.reconnect, .success, call: attempt.callID)
@@ -659,16 +951,70 @@ final class CallAudio: CallAudioClient {
                     reconnecting = false
                 }
                 #endif
-                activity?.sample(microphone: microphone, track: track, packets: packets, stamp: stamp)
+                if signals.peerLinkDown {
+                    // current.sample still records parked transmit counters.
+                    continue
+                }
+                if current.peerPresent {
+                    sawParticipant = true
+                } else if sawParticipant || ContinuousClock.now >= initialPeerDeadline {
+                    try await pause()
+                    continue
+                }
+                if activity?.paused == true, track != nil, readiness == nil {
+                    readiness = Task { try await current.prepareResume() }
+                }
+                let wasPublished = activity?.microphonePublished
+                activity?.sample(microphone: microphone, track: track, packets: packets, stamp: stamp,
+                                 previous: previous, stream: stream)
+                // Never block the mic deadline or a pending pause on a network read.
+                if wasPublished != true && activity?.microphonePublished == true {
+                    onMonitored?(attempt)
+                }
                 if (packets ?? 0) > 0 && establishedCallID != attempt.callID { establishedCallID = attempt.callID }
+                if activity?.progressed == true {
+                    let observedAt = ContinuousClock.now
+                    progressAt = observedAt
+                    arm(until: observedAt + AudioActivity.stallLimit)
+                    (current as? LiveKitAudioRoom)?.receivedProof()
+                    if activity?.paused == true {
+                        // Old counters cannot resume a muted publication. Require
+                        // new progress and check foreground and grant again.
+                        guard let preflight = readiness else { continue }
+                        try await preflight.value
+                        try await beforePublish()
+                        try Task.checkCancellation()
+                        guard !signals.peerLinkDown, !signals.pendingPause, current.peerPresent, room === current,
+                              case .connected(_, let latestTrack, let latestCount, let latestStamp, _, let latestStream) = current.sample,
+                              latestTrack == track, latestStream == stream, let latestCount, let packets,
+                              latestCount >= packets, (latestStamp ?? 0) >= (stamp ?? 0),
+                              let progressAt, progressAt.duration(to: .now) < .seconds(1)
+                        else { throw AudioDisconnected() }
+                        readiness = nil
+                        activity?.beginPublication()
+                        try await current.publish()
+                        try Task.checkCancellation()
+                        activity?.resume()
+                        #if DEBUG
+                        Diagnostics.current?.record(.peerResume, .confirmed, call: attempt.callID) { $0.mic = true }
+                        #endif
+                        signals.wake()
+                    }
+                }
                 #if DEBUG
-                Diagnostics.current?.record(.sample, .connected, call: attempt.callID) {
-                    $0.attempt = attempt.retry
-                    $0.packets = packets
-                    $0.sampleUs = stamp
-                    $0.fresh = activity?.progressed
-                    $0.live = activity?.isLive
-                    $0.mic = microphone
+                let reading = RoomReading(track: track, packets: packets, stamp: stamp,
+                    live: activity?.isLive == true, mic: microphone, paused: activity?.paused == true)
+                if let log = Diagnostics.current, readings.accepts(reading, epoch: log.epoch) {
+                    log.record(.sample, .connected, call: attempt.callID) {
+                        $0.attempt = attempt.retry
+                        $0.packets = packets
+                        $0.sampleUs = stamp
+                        $0.fresh = activity?.progressed
+                        $0.live = activity?.isLive
+                        // On recovery this reading predates publish(), even though
+                        // the sample event follows peerResume. Wait for fresh mic evidence.
+                        if activity?.activation == nil { $0.mic = microphone }
+                    }
                 }
                 if !sawProgress && activity?.progressed == true {
                     sawProgress = true
@@ -680,7 +1026,13 @@ final class CallAudio: CallAudioClient {
                 }
                 if !sawPeerAudio && (packets ?? 0) > 0 {
                     record("Received peer audio packets", step: .incomingAudio)
+                    Diagnostics.current?.record(.firstPackets, .confirmed, call: attempt.callID) {
+                        $0.packets = packets
+                        $0.sampleUs = stamp
+                    }
+                    #if DEBUG
                     record("Audio startup to first observed peer packets · \(started.duration(to: .now).traceMilliseconds) ms")
+                    #endif
                     sawPeerAudio = true
                 }
                 #endif
@@ -692,7 +1044,7 @@ final class CallAudio: CallAudioClient {
                     reconnecting = true
                 }
                 #endif
-                activity?.reconnect()
+                try await pause()
             case .disconnected:
                 #if DEBUG
                 Diagnostics.current?.record(.disconnected, call: attempt.callID)
