@@ -155,13 +155,25 @@ struct ContentView: View {
                 microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
             }
             .toolbar {
+                if let log = Diagnostics.current, log.canStop {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { log.stop() } label: {
+                            let label = Label(log.closing ? "Cancel transfer" : "Stop logging", systemImage: "stop.circle.fill")
+                            if typeSize >= .xxLarge { label.labelStyle(.iconOnly) }
+                            else { label.labelStyle(.titleAndIcon) }
+                        }
+                        .tint(warningRed)
+                        .accessibilityHint("Stops this phone’s log and cancels any pending transfer. Your call continues.")
+                        .accessibilityIdentifier("capture-stop-now")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Logs") { showsLogs = true }
                         .accessibilityHint("View diagnostic logs and manage phone copies.")
                         .accessibilityIdentifier("diagnostic-library")
                 }
             }
-            .sheet(isPresented: $showsLogs) { CaptureLibrary() }
+            .sheet(isPresented: $showsLogs) { CaptureLibrary(enrolledServer: model.enrollment?.server) }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !scrollLogStatus, let log = Diagnostics.current {
                     CaptureStatus(log: log)

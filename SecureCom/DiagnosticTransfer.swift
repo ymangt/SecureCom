@@ -1,6 +1,7 @@
 #if DEBUG || SC_CAPTURE
   import Foundation
   import CryptoKit
+  import Observation
   import Security
 
   nonisolated extension String {
@@ -108,6 +109,43 @@
     var bytes, seq, drops, mark: Int?
   }
 
+  // UI-owned, single-use permission. A Mac stop closes the writer but does
+  // not take away the phone's right to veto the pending upload.
+  @Observable
+  final class TransferConsent {
+    private(set) var isPending = true
+    private(set) var cancelled = false
+    private var attempted = false
+    @ObservationIgnored var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var wire: DiagnosticTransfer?
+
+    func attach(_ wire: DiagnosticTransfer) throws {
+      guard isPending else { throw CancellationError() }
+      self.wire = wire
+    }
+
+    func authorizeFile() throws {
+      guard isPending else { throw CancellationError() }
+      attempted = true
+    }
+
+    func cancel() {
+      guard isPending else { return }
+      cancelled = true
+      recoveryTask?.cancel()
+      wire?.cancel()
+      finish()
+    }
+
+    func finish() {
+      isPending = false
+      recoveryTask = nil
+      wire = nil
+    }
+
+    var cancellationStatus: String { attempted ? "Transfer cancelled" : "Kept locally" }
+  }
+
   nonisolated final class DiagnosticTransfer: Sendable {
     let ticket: CollectionTicket
     private let session: URLSession
@@ -142,6 +180,7 @@
       ]
       req.setValue(command, forHTTPHeaderField: "X-Command")
       req.setValue(digest, forHTTPHeaderField: "X-Digest")
+      try Task.checkCancellation()
       let (data, response) = try await session.upload(for: req, from: payload)
       guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 2048 else {
         throw URLError(.badServerResponse)
@@ -163,7 +202,7 @@
 
     // Revalidate the entire file before transmission, including after process death.
     // Equality with the typed re-encoding rejects extra keys, trailing fragments and duplicate keys.
-    @concurrent func transfer(_ file: URL, command: String) async throws -> Int {
+    @concurrent func transfer(_ file: URL, command: String, consent: TransferConsent) async throws -> Int {
       let info = try file.resourceValues(forKeys: [
         .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
       ])
@@ -178,6 +217,7 @@
       let decoder = JSONDecoder()
       var last: RunEvent?
       for line in data.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
+        try Task.checkCancellation()
         let row = try decoder.decode(RunEvent.self, from: line)
         guard row.run == ticket.run, row.epoch == ticket.epoch, row.source == ticket.source,
           row.seq > (last?.seq ?? 0), row.ms >= (last?.ms ?? 0), last?.kind != .end,
@@ -195,6 +235,7 @@
       let sealed = try await control(
         Health(state: "sealed", command: command, sha256: sha, bytes: data.count))
       guard sealed.command == command else { throw URLError(.badServerResponse) }
+      try await consent.authorizeFile()
       let received = try await post(data, command: command, digest: sha)
       guard received.source == ticket.source, received.bytes == data.count, received.sha256 == sha,
         received.seq == last.seq
@@ -284,16 +325,20 @@
           if let stopID = result.command {
             Self.registry.recovering.insert(run)
             defer { Self.registry.recovering.remove(run) }
+            guard Date() < ticket.deadline else { stop(.expired); return }
             stop(.remote)
+            guard let consent = automaticTransfer else { return }
+            defer { consent.finish() }
             async let acknowledged = try? wire.control(Health(state: "ack", command: stopID))
             await drain()
             _ = await acknowledged
+            guard consent.isPending, !Task.isCancelled else { return }
             if failed {
               _ = try? await wire.control(Health(state: "failed"))
               return
             }
             connection = "Transferring"
-            let result = await Self.upload(ticket, command: stopID)
+            let result = await Self.upload(ticket, command: stopID, consent: consent)
             connection = result
             return
           }
@@ -307,20 +352,24 @@
       if failed { _ = try? await wire.control(Health(state: "failed")) }
     }
 
-    static func upload(_ ticket: CollectionTicket, command: String) async -> String {
+    static func upload(_ ticket: CollectionTicket, command: String, consent: TransferConsent) async -> String {
       let wire = DiagnosticTransfer(ticket)
-      defer { wire.cancel() }
+      defer { wire.cancel(); consent.finish() }
+      do { try consent.attach(wire) } catch { return consent.cancellationStatus }
       let path = folder(for: ticket.run).appending(path: "\(ticket.source)-\(ticket.epoch).ndjson")
       for delay in [0, 1, 2, 4, 8, 16, 30, 60] {
         do {
           try await Task.sleep(for: .seconds(delay))
+          guard consent.isPending else { return consent.cancellationStatus }
           if !ticket.recovery {
             let reply = try await wire.control(Health(state: "ack", command: command))
             guard reply.command == command else { return "Recovery pending" }
           }
-          let count = try await wire.transfer(path, command: command)
+          guard consent.isPending else { return consent.cancellationStatus }
+          let count = try await wire.transfer(path, command: command, consent: consent)
           return "Verified · \(count) bytes"
         } catch {
+          if consent.cancelled { return consent.cancellationStatus }
           if Task.isCancelled || Double(ticket.expires) <= Date.now.timeIntervalSince1970 * 1000 {
             break
           }

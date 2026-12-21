@@ -146,6 +146,7 @@ export class Controller {
         });
     }
     async start(p) {
+        requireOK(p.mode!=='phone' || p.phoneConsent===true,'confirm-phone-consent');
         const {mode,host,port,ports,approval}=p;
         requireOK(['simulator','phone'].includes(mode) && hostIPs().includes(host) && (mode==='simulator')===(host==='127.0.0.1'));
         validateBackend(p);
@@ -347,7 +348,7 @@ export class Controller {
             destination:r.profile.destination,start:r.start,until:r.until,stop:r.stop?.at,bytes:bytesUsed(r),
             collectorError:r.collectorError,publishError:r.publishError,revisions:r.revisions,
             launches:r.launches.map(({tokenHash,...l})=>({...l,collection:phase(l)})),
-            clips:r.clips??[],retired:r.retired,history:r.history.slice(-60),path:this.lib.dir(r)
+            clips:r.clips??[],retired:r.retired,deletionPending:r.deletionPending,history:r.history.slice(-60),path:this.lib.dir(r)
         }));
         return {runs,pairs:this.pairs,serviceEnrollment:status && !status.phones ? status.enrollment??'default':undefined,
             backendControls:true,terminalBackend:true,deviceHub:true,ready:!!status?.ready,serviceBuild:status?.build??this.build,

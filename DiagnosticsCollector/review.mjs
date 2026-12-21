@@ -1,5 +1,5 @@
 import { join, extname } from 'node:path';
-import { readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { directory, digest, requireOK, regular, hex } from './private.mjs';
 import { merge } from '../scripts/diagnostics.mjs';
 import { name } from './collector.mjs';
@@ -35,6 +35,11 @@ export function verifyRevision(dir,rev) {
     return {path,names:[...names,'manifest.json'],manifest};
 }
 
+function removeCopy(path, force=false) {
+    rmSync(path,{recursive:true,force});
+    requireOK(!lstatSync(path,{throwIfNoEntry:false}),'deletion-unconfirmed');
+}
+
 export function review(lib,r,l,p) {
     const dir=lib.dir(r);
     const rev=r.revisions.find(x=>x.revision===p.revision);
@@ -46,10 +51,13 @@ export function review(lib,r,l,p) {
     const save=event=>{lib.save(r,l,event);return {};};
     switch(p.action) {
     case 'import': {
-        requireOK(l && !l.receipt && r.stop && hex(l.epoch));
+        requireOK(p.authorized===true,'confirm-log-permission');
+        requireOK(l && !l.external && !l.receipt && r.stop && hex(l.epoch));
         const data=regular(p.path);
+        const previous=l.recovery;
         l.recovery=true;
-        lib.admit(r,l,data,{bytes:data.length,sha256:digest(data)});
+        try { lib.admit(r,l,data,{bytes:data.length,sha256:digest(data)}); }
+        finally { l.recovery=previous; }
         l.manual=true;
         return save('manual-import');
     }
@@ -68,6 +76,7 @@ export function review(lib,r,l,p) {
         return save('os-evidence');
     }
     case 'clip': {
+        requireOK(p.authorized===true,'confirm-video-permission');
         const {analysis}=merge(inputs(),r.annotations);
         const anchor=analysis.offsets.find(x=>x.ref===p.ref);
         const suffix=extname(p.path).toLowerCase();
@@ -76,7 +85,7 @@ export function review(lib,r,l,p) {
         const filename=anchor.epoch+'-'+anchor.segment+'-'+digest(data).slice(0,12)+suffix;
         const dest=join(directory(join(dir,'Reviewed recordings')),filename);
         writeFileSync(dest,data,{flag:'wx',mode:0o600});
-        (r.clips??=[]).push({filename,epoch:anchor.epoch,segment:anchor.segment});
+        (r.clips??=[]).push({filename,epoch:anchor.epoch,segment:anchor.segment,reviewedAt:Date.now()});
         return save('reviewed-clip');
     }
     case 'reviewed': {
@@ -111,10 +120,10 @@ export function review(lib,r,l,p) {
             l.deletion=p.confirmed?'confirmed by operator':'pending on phone';
         } else if (choice==='revision') {
             requireOK(rev && !rev.deleted);
-            rmSync(join(dir,rev.out),{recursive:true});
+            removeCopy(join(dir,rev.out));
             rev.deleted=true;
         } else if (['Reviewed recordings','AI reviews'].includes(choice)) {
-            rmSync(join(dir,choice),{recursive:true,force:true});
+            removeCopy(join(dir,choice),true);
             if (choice==='Reviewed recordings') r.clips=[];
             else for (const v of r.revisions) v.ai=false;
         } else if (choice==='staging') {
@@ -128,9 +137,11 @@ export function review(lib,r,l,p) {
             r.annotations=undefined;
             r.osReports=undefined;
             r.retired=true;
+            r.deletionPending=true;
             save('retention-ended');
-            for (const n of ['accepted','node','conflicts','publication.json',...readdirSync(dir).filter(n=>/^\.review-\w+$/.test(n))])
-                rmSync(join(dir,n),{recursive:true,force:true});
+            for (const n of ['accepted','node','conflicts','publication.json','performance.json','operator.log',...readdirSync(dir).filter(n=>/^\.review-\w+$/.test(n))])
+                removeCopy(join(dir,n),true);
+            r.deletionPending=false;
         } else requireOK(false);
         return save('deletion');
     }

@@ -22,11 +22,13 @@ struct Visit: Decodable, Identifiable {
   let drops, seq: Int?
   let receipt: Receipt?
   let failed, withheld, attach: Bool?
+  let external, interrupted: Bool?
   var id: String { launch }
   var label: String { source == "N" ? "Backend" : "iPhone " + source }
   struct Receipt: Decodable {
     let bytes, count, seq: Int
     let clean, loss: Bool
+    let at: Double?
   }
   func state(_ stopped: Bool) -> String {
     if collection == "conflict" { return "Conflicting log copies · Review needed" }
@@ -38,10 +40,13 @@ struct Visit: Decodable, Identifiable {
       return "Log verified on Mac"
     }
     if collection == "transferring" { return "Transfer started · Waiting for verification" }
+    if collection == "withheld" && ack != nil {
+      return "Transfer cancelled · No verified Mac copy"
+    }
     if collection == "withheld" || (withheld == true && collection == "waiting") {
       return "Logging stopped on the phone · Log not sent to Mac"
     }
-    if exit != nil { return "Backend stopped · Log not verified" }
+    if exit != nil { return label + " stopped · Log not verified" }
     if collection == "recovery pending" { return "Log not verified · Recovery may be needed" }
     if ack != nil { return "Stop confirmed · Waiting for the log" }
     if stopped { return "Stop requested · Logging status unknown" }
@@ -60,10 +65,12 @@ struct Revision: Decodable, Identifiable {
   let out, coverage, digest: String
   let live: Bool
   let reviewed, deleted, ai: Bool?
+  let at: Double?
   var id: Int { revision }
 }
 struct Clip: Decodable {
   let filename, epoch: String
+  let reviewedAt: Double?
   let segment: Int
 }
 struct HistoryEntry: Decodable {
@@ -82,7 +89,7 @@ struct Run: Decodable, Identifiable {
   let revisions: [Revision]
   let history: [HistoryEntry]
   let collectorError: String?
-  let publishError, retired: Bool?
+  let publishError, retired, deletionPending: Bool?
   let clips: [Clip]?
   var id: String { run }
   var label: String { "Test " + String(format: "%04d", number) + " · " + run.prefix(8) }
@@ -320,9 +327,13 @@ enum Bridge {
   func stopBackend(_ boot: String) {
     perform("stopBackend", ["boot": boot])
   }
-  func start() {
+  func start(phoneConsent: Bool = false) {
+    guard profile != "phone" || phoneConsent else {
+      error = "Confirm enrollment and both participants’ consent before starting a phone test."
+      return
+    }
     var input = configuration
-    input["host"] = host
+    if profile == "phone" { input["phoneConsent"] = true }
     input["minutes"] = minutes
     input["description"] = note
     input["together"] = together
@@ -397,8 +408,19 @@ enum Bridge {
     return panel.runModal() == .OK ? panel.url : nil
   }
   func load(_ action: String, _ fields: [String: Any] = [:]) {
-    guard let file = selectFile() else { return }
     var args = fields
+    if action == "clip" || action == "import" {
+      let alert = NSAlert()
+      alert.messageText = action == "clip" ? "Permission for this recording?" : "Permission for this log?"
+      alert.informativeText = action == "clip"
+        ? "Confirm separate permission to record and import this reviewed clip. Logging permission alone does not cover video."
+        : "Confirm the participant explicitly approved importing this saved log, including any copy previously withheld."
+      alert.addButton(withTitle: "Cancel")
+      alert.addButton(withTitle: "Permission confirmed")
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+      args["authorized"] = true
+    }
+    guard let file = selectFile() else { return }
     args["path"] = file.path
     perform(action, args)
   }

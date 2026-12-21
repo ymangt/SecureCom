@@ -279,11 +279,17 @@ final class CallModel {
         if let data = defaults.data(forKey: Self.localEndKey) {
             localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
         }
-        #if DEBUG
-        if let localEnd { Diagnostics.current?.record(.restoredEnd, call: localEnd.callID) { $0.termination = localEnd.action } }
-        #endif
         self.enrollment = enrollment
         checkInstallation()
+        #if DEBUG || SC_CAPTURE
+        // Only the initial lookup can authorize an operator-requested simulator launch.
+        // A later unlock or registration must never silently start a recording.
+        Diagnostics.registry.prepareLaunch(server: self.enrollment?.server)
+        if self.enrollment != nil {
+            if let localEnd { Diagnostics.current?.record(.restoredEnd, call: localEnd.callID) { $0.termination = localEnd.action } }
+            Diagnostics.current?.record(.installation, .restored) { $0.slot = self.enrollment?.person == .john ? 1 : 2 }
+        }
+        #endif
         (self.audio as? CallAudio)?.onMonitored = { [weak self] attempt in
             self?.scheduleRecoveryCheck(attempt)
         }
@@ -303,14 +309,8 @@ final class CallModel {
     func checkInstallation() {
         guard enrollment == nil, !busy else { return }
         do {
-            #if DEBUG
-            Diagnostics.current?.record(.installation, .started)
-            #endif
             enrollment = try identity.enrollment()
             if enrollment == nil { try identity.checkEligibility() }
-            #if DEBUG
-            Diagnostics.current?.record(.installation, enrollment == nil ? .absent : .restored) { $0.slot = enrollment.map { $0.person == .john ? 1 : 2 } }
-            #endif
             installationIssue = nil
             if enrollment != nil {
                 code = ""
@@ -320,9 +320,6 @@ final class CallModel {
                 #endif
             }
         } catch {
-            #if DEBUG
-            Diagnostics.current?.record(.installation, Diagnostics.error(error))
-            #endif
             installationIssue = error as? IdentityError ?? .storage
         }
     }

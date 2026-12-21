@@ -126,6 +126,7 @@ struct BackendButton: View {
 }
 
 struct Setup: View {
+  @State private var consent = false
   @Environment(Session.self) private var session
   var body: some View {
     @Bindable var s = session
@@ -252,7 +253,17 @@ struct Setup: View {
         Text(s.library.backendLabel).foregroundStyle(.secondary)
         Spacer()
         BackendButton()
-        Button("Start Test", systemImage: "record.circle") { s.start() }
+        Button("Start Test", systemImage: "record.circle") {
+          if s.profile == "phone" { consent = true } else { s.start() }
+        }
+          .alert("Start a signed iPhone test?", isPresented: $consent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Both participants consent") {
+              if s.profile == "phone" { s.start(phoneConsent: true) }
+            }
+          } message: {
+            Text("Confirm both phones are enrolled and both participants agree to backend event logging for this test. Keep the library on encrypted storage outside synced folders. Each phone approves transfer to https://\(s.host):18444 separately.")
+          }
           .buttonStyle(.borderedProminent).accessibilityIdentifier("start-test")
           .disabled(
             s.busy || s.library.pairs == nil || !s.pairAvailable || s.host.isEmpty || s.approval.isEmpty
@@ -404,11 +415,11 @@ struct Participants: View {
       }
       Section("What gets logged") {
         Text(run.label + " · " + run.destination).textSelection(.enabled).foregroundStyle(.secondary)
-        Text("SecureCom can log app events before setup is complete. Logs exclude setup codes, audio and video.")
+        Text("Enroll before starting a test. On signed iPhones, open Logs and approve this test on each phone. Logs exclude setup codes, audio and video.")
         if run.stop == nil {
           Text("Use Stop Test on the Mac to collect logs automatically. Calls and the backend keep running.")
         } else if run.retired == true {
-          Text("Private inputs were removed. Verification below refers to the original collection.")
+          Text(run.deletionPending == true ? "Original log deletion is unconfirmed. Retry in storage management." : "Private inputs were removed. Verification below refers to the original collection.")
         } else if run.launches.contains(where: { $0.withheld == true && $0.receipt == nil && $0.failed != true }) {
           Text("Stopping on a phone or reaching its time limit can keep its log local. To collect a saved copy, authorize recovery below, then approve the transfer in Logs on that phone.")
         }
@@ -424,7 +435,7 @@ struct Participants: View {
               Label(error.replacingOccurrences(of: "-", with: " ").capitalized, systemImage: "exclamationmark.triangle")
             }
             if source != "N", l.attach == true, l.contact == nil, run.stop == nil {
-              Text("Already open. In SecureCom, choose Logs → Join test now.")
+              Text("In SecureCom, review the invitation in Logs and join the test.")
                 .foregroundStyle(.orange)
             }
             if let n = l.drops, n > 0 { Text("\(n) events lost") }

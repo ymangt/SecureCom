@@ -18,7 +18,7 @@ extension HistoryEntry {
     case "attach-offered":
       return backend ? "Started logging on the running backend." : "Offered to join the test in the open app."
     case "recording": return "Confirmed that app event logging started."
-    case "withheld": return "Logging stopped on the phone. Its log was not sent to the Mac."
+    case "withheld": return "The phone cancelled automatic collection. Check for a verified receipt separately."
     case "stop-requested": return "Requested that logging stop and available logs be sent to the Mac."
     case "ack": return "Confirmed the stop request."
     case "sealed": return "Prepared the log for transfer."

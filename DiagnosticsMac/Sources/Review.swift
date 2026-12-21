@@ -26,6 +26,14 @@ struct Handoff: View {
   }
 }
 
+// Review dates only. No timer, automatic deletion or inference of phone cleanup.
+enum RetentionReminder {
+  static func due(_ milliseconds: Double, now: Date = .now) -> String {
+    let date = Date(ms: milliseconds).addingTimeInterval(7 * 86400)
+    return date <= now ? "Review due" : "Review by " + date.formatted(date: .abbreviated, time: .omitted)
+  }
+}
+
 struct Retention: View {
   let run: Run
   @Environment(Session.self) private var session
@@ -53,6 +61,26 @@ struct Retention: View {
     let clips = !(run.clips ?? []).isEmpty
     let code = "\(run.number) \(run.run.prefix(8))"
     Form {
+      if run.stop != nil {
+        Section("Retention reminders") {
+          Text("Keep interrupted or uncollected evidence until recovered or explicitly deleted. Nothing is deleted automatically.")
+          if run.retired != true {
+            if let processed = reports.last?.at, reports.last?.coverage == "complete",
+               run.launches.allSatisfy({ $0.external == true || ($0.receipt?.clean == true && $0.receipt?.loss == false && $0.collection == "verified") }) {
+              Text("Original Mac logs · " + RetentionReminder.due(processed))
+            } else {
+              Text("Review original Mac logs 7 days after successful processing. Check missing or incomplete copies first.")
+            }
+          }
+          if !reports.isEmpty || !imported.isEmpty { Text("Review reports and imported reviews 30 days after release.") }
+          if clips {
+            if let oldest = run.clips?.compactMap(\.reviewedAt).min() {
+              Text("Oldest dated recording · " + RetentionReminder.due(oldest))
+            }
+            Text("Review each recording 7 days after review, including undated copies and originals outside this library.")
+          }
+        }
+      }
       Section("On this Mac") {
         Text("Stop Test saves logs and builds a local report. Nothing is sent to AI. You can ask Codex about \(run.numberLabel) later.")
         Button("Show test folder", systemImage: "folder") { reveal(run.url) }
@@ -63,7 +91,9 @@ struct Retention: View {
             Button("Show files") { reveal(run.url.appending(path: rev.out)) }
           }
         }
-        if run.retired == true { Text("Original inputs were removed. Recovery has ended.") }
+        if run.deletionPending == true {
+          Text("Removal incomplete. Retry deleting original logs under Manage storage.").foregroundStyle(.orange)
+        } else if run.retired == true { Text("Original inputs were removed. Recovery has ended.") }
         if clips {
           Button("Show saved recordings") { reveal(run.url.appending(path: "Reviewed recordings")) }
         }
@@ -79,8 +109,12 @@ struct Retention: View {
         Text("Each phone keeps its own logs. To check them, open Logs on the phone and look for test ID \(run.run.prefix(8)).")
         if run.stop != nil {
           DisclosureGroup("Phone cleanup checklist") {
-            Text("Optional notes only. These controls cannot delete anything on a phone.")
+            Text("Review each phone copy 7 days after verified collection. Verify deletion in Logs on each phone. These notes cannot delete or verify a phone copy.")
             ForEach(run.launches.filter { $0.source != "N" }) { l in
+              if let verified = l.receipt?.at, l.collection == "verified", l.interrupted != true,
+                 l.receipt?.loss == false, l.receipt?.clean == true {
+                Text(l.label + " · " + RetentionReminder.due(verified))
+              }
               HStack {
                 Text(l.label + " · " + (l.deletion ?? "Not checked"))
                 Spacer()
@@ -111,7 +145,7 @@ struct Retention: View {
                 action = ["choice": "revision", "revision": rev.id]
               }
             }
-            if run.retired != true {
+            if run.retired != true || run.deletionPending == true {
               Button("Delete original logs and end recovery…", role: .destructive) { action = ["choice": "staging"] }
             }
             if clips {

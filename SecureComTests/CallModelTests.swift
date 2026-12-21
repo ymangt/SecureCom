@@ -444,7 +444,7 @@ final class CallModelTests: XCTestCase {
                         let status=try await wire.control(Health(state:"recording",build:active.build,mode:"simulator",seq:active.sequence,drops:0))
                         let command=try XCTUnwrap(status.command)
                         _ = try await wire.control(Health(state:"ack",command:command))
-                        _ = try await wire.transfer(active.epochFile,command:command)
+                        _ = try await wire.transfer(active.epochFile,command:command,consent:TransferConsent())
                         row["upload"]=now()-start
                     }
                     await active.deleteRun()
@@ -479,7 +479,7 @@ final class CallModelTests: XCTestCase {
         let url = dir.appending(path: "A-\(log.epoch).ndjson")
         let data = try Data(contentsOf: url)
         let text = String(decoding: data, as: UTF8.self)
-        for secret in ["test-enrollment", "test-room-access", "approved-call", "FAKE-SECRET", "example.test", "test-session"] {
+        for secret in ["test-enrollment", "test-room-access", "approved-call", "FAKE-SECRET", "example.test", "127.0.0.1", "test-session"] {
             XCTAssertFalse(text.contains(secret))
         }
         let events = try data.split(separator: 10).map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]) }
@@ -556,6 +556,111 @@ final class CallModelTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(kinds.firstIndex(of: "suspend")), try XCTUnwrap(kinds.lastIndex(of: "publish")))
         let owners = events.filter { ["suspend","publish","stopped"].contains($0["kind"] as? String ?? "") }
         XCTAssertEqual(Set(owners.compactMap { $0["op"] as? Int }).count, 1)
+    }
+
+    @MainActor
+    func testDiagnosticLaunchRequiresExistingEnrollmentAndExplicitPhoneConsent() async throws {
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let run = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let args = ["app", "--sc-run", run, "A", server.absoluteString]
+        let setup = CaptureRegistry()
+        setup.prepareLaunch(server: nil, args: args)
+        setup.prepareLaunch(server: server, args: args)
+        XCTAssertNil(setup.active)
+        XCTAssertNil(setup.manual)
+        let wrong = CaptureRegistry()
+        wrong.prepareLaunch(server: URL(string: "http://127.0.0.1:8788"), args: args)
+        XCTAssertNil(wrong.active)
+        XCTAssertNil(wrong.manual)
+        let phone = CaptureRegistry()
+        phone.prepareLaunch(server: server, args: args, allowSimulatorAutomation: false)
+        XCTAssertNil(phone.active)
+        XCTAssertEqual(phone.manual?.run, run)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+        phone.startManual(server: server)
+        XCTAssertNil(phone.manual)
+        let log = try XCTUnwrap(phone.active)
+        log.stop()
+        await log.drain()
+        XCTAssertFalse(log.failed)
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+    }
+
+    @MainActor
+    func testDiagnosticSimulatorLaunchAndOfflineStop() async throws {
+        #if targetEnvironment(simulator)
+        let run = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let registry = CaptureRegistry()
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        registry.prepareLaunch(server: server, args: ["app", "--sc-run", run, "A"])
+        let log = try XCTUnwrap(registry.active)
+        log.connection = "Offline · saving locally"
+        var request = URLRequest(url: server)
+        XCTAssertNotNil(log.link(&request, server: server))
+        log.stop()
+        log.stop(.remote)
+        XCTAssertNil(log.automaticTransfer)
+        XCTAssertNil(log.link(&request, server: server))
+        await log.drain()
+        XCTAssertFalse(log.failed)
+        XCTAssertEqual(log.loggingDetail, "Saved on this phone")
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        #endif
+    }
+
+    @MainActor
+    func testDiagnosticManagedTicketNeedsConsentAndMatchingServer() throws {
+        #if targetEnvironment(simulator)
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let until = Int(Date().timeIntervalSince1970 * 1000) + 60000
+        let ticket = CollectionTicket(v: 1, run: id, source: "B", epoch: id, launch: id,
+            token: id+id, pin: id+id, destination: URL(string: "https://127.0.0.1:18444")!,
+            approval: server, until: until, expires: until+900000, probes: true, recovery: false, command: nil)
+        let file = URL.temporaryDirectory.appending(path: "sc-\(id).json")
+        try JSONEncoder().encode(ticket).write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let registry = CaptureRegistry()
+        registry.prepareLaunch(server: server, args: ["app", "--sc-managed", id], allowSimulatorAutomation: false)
+        XCTAssertNil(registry.active)
+        XCTAssertNil(Diagnostics.join(ticket, server: URL(string: "http://127.0.0.1:8788")!, attached: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        #endif
+    }
+
+    @MainActor
+    func testDiagnosticLocalVetoDuringMacDrainAndAfterSend() async throws {
+        let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for attempted in [false, true] {
+            let log = try XCTUnwrap(Diagnostics(run: String(repeating: "d", count: 32), source: "B", directory: dir))
+            log.stop(.remote)
+            let permit = try XCTUnwrap(log.automaticTransfer)
+            if attempted {
+                await log.drain()
+                try permit.authorizeFile()
+            }
+            XCTAssertTrue(log.canStop)
+            log.stop()
+            log.stop()
+            XCTAssertThrowsError(try permit.authorizeFile())
+            XCTAssertFalse(log.canStop)
+            XCTAssertEqual(log.connection, attempted ? "Transfer cancelled" : "Kept locally")
+            await log.drain()
+            XCTAssertFalse(log.failed)
+            let data = try Data(contentsOf: dir.appending(path: "B-\(log.epoch).ndjson"))
+            let events = try data.split(separator: 10).map { try JSONDecoder().decode(RunEvent.self, from: Data($0)) }
+            XCTAssertEqual(events.filter { $0.kind == .end }.count, 1)
+            XCTAssertEqual(events.last?.kind, .end)
+        }
+        let complete = TransferConsent()
+        complete.finish()
+        complete.cancel()
+        XCTAssertFalse(complete.cancelled)
+        XCTAssertThrowsError(try complete.authorizeFile())
     }
 
     @MainActor

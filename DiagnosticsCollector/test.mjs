@@ -122,6 +122,43 @@ test('privacy stop, recovery without recording, interrupted body, wrong epoch, s
     assert.equal((await post(bytes,headers)).bytes,bytes.length);
     assert.ok(!readFileSync(join(lib.dir(r),'run.json'),'utf8').includes('FAKE-CREDENTIAL'));
 });
+test('phone collection and private imports require separate permission, staging deletion preserves reports',async t=>{
+    const c=new Controller(folder(t)),lib=c.lib;
+    await assert.rejects(c.start({mode:'phone'}),/confirm-phone-consent/);
+    const r=lib.create(profile,5),l=lib.reserve(r,'A');
+    lib.stop(r);
+    assert.throws(()=>review(lib,r,l,{action:'clip'}),/confirm-video-permission/);
+    assert.throws(()=>review(lib,r,l,{action:'import'}),/confirm-log-permission/);
+    const path=join(lib.root,'retained.ndjson');
+    writeFileSync(path,raw(r,l,'privacy'),{mode:0o600});
+    review(lib,r,l,{action:'import',authorized:true,path});
+    assert.ok(l.manual && l.receipt);
+    await c.publish(r);
+    const report=join(lib.dir(r),r.revisions[0].out,'manifest.json');
+    const before=digest(regular(report));
+    const confirm=r.number+' '+r.run.slice(0,8);
+    review(lib,r,l,{action:'delete',choice:'staging',confirm});
+    assert.ok(r.retired && !r.deletionPending);
+    assert.ok(!readdirSync(lib.dir(r)).includes('accepted'));
+    assert.equal(digest(regular(report)),before);
+    assert.ok(regular(path).length);
+});
+
+test('phone veto after sealing rejects transfer until fresh recovery',async t=>{
+    const lib=new Library(folder(t)),tls=identity(lib.root,profile.host);
+    const r=lib.create(profile,5),l=lib.reserve(r,'A'),ticket=lib.issue(r,l);
+    const {server}=collector(lib,tls,profile.destination);
+    server.listen(0,profile.host);await once(server,'listening');t.after(()=>server.close());
+    const command=lib.stop(r),bytes=raw(r,l,'remote');
+    const post=(x,h)=>send(server,tls,ticket,x,h);
+    await post({v:1,state:'ack',command});
+    await post({v:1,state:'sealed',command,sha256:digest(bytes),bytes:bytes.length});
+    assert.ok(l.sealed);
+    await post({v:1,state:'withheld'});
+    assert.equal((await post(bytes,{'x-command':command})).error,'not-sealed');
+    assert.ok(l.withheld && !l.receipt);
+});
+
 test('controller inventory, isolated revisions, reviewed handoff, deletion and old report immutability',async t=>{
     const root=folder(t), c=new Controller(root),lib=c.lib;
     const r=lib.create(profile,5,'FAKE-CREDENTIAL');
