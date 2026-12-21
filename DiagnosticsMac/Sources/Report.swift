@@ -18,7 +18,25 @@ struct EventRow: Identifiable {
   let ended: Bool
   let route: String?
 }
+struct Metric: Decodable, Sendable {
+  let label: String
+  let a, b: String?
+  var quality: [String?]? = nil
+  var observationNote: String? {
+    guard let quality, quality.count == 2 else { return nil }
+    let labels = zip(["A","B"], quality).compactMap { phone, grade in
+      grade.map { phone + " " + $0.lowercased() }
+    }
+    return labels.isEmpty ? nil : labels.joined(separator: ", ")
+  }
+  var value: String {
+    if label.hasSuffix("on backend") { return a ?? "—" }
+    return "A   " + (a ?? "—") + "     B   " + (b ?? "—")
+  }
+}
 struct Evidence: Sendable {
+  var metrics = [Metric]()
+  var variant: TestBuild?
   var sections = [SectionText]()
   var rows = [EventRow]()
   var anchors = [Anchor]()
@@ -48,6 +66,8 @@ struct Evidence: Sendable {
     let run: String
     struct Configuration: Decodable {
       let maximumMs: Int?
+      let variant: TestBuild?
+      let image: String?
       let probes: Bool?
     }
     let hashes: [String: String]?
@@ -68,6 +88,7 @@ struct Evidence: Sendable {
       let aligned: Interval?
     }
     let order: [Position]
+    let performance: [Metric]?
     let sections: [SectionText]?
     let offsets: [Anchor]
   }
@@ -106,6 +127,8 @@ struct Evidence: Sendable {
     let analysis = try decoder.decode(
       Index.self, from: file("analysis.json", meta.hashes?["analysis.json"]))
     value.identity = meta.run
+    value.metrics = analysis.performance ?? []
+    value.variant = meta.configuration?.variant
     let number = meta.test.map { String($0) } ?? "offline"
     let revision = meta.revision.map { String($0) } ?? "legacy"
     value.versionLabel =
@@ -114,6 +137,9 @@ struct Evidence: Sendable {
     let limit = meta.configuration?.maximumMs.map { String($0 / 60000) + " min" } ?? "unknown"
     value.settings =
       "Analysis " + (meta.analysisVersion ?? "legacy") + " · probes " + probes + " · limit " + limit
+    if let build = value.variant {
+      value.settings += " · " + build.label + " · " + String((meta.configuration?.image ?? "unknown").prefix(12))
+    }
     value.coverage = meta.coverage ?? "unknown"
     value.live = meta.live == true
     value.callCount = meta.calls

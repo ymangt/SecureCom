@@ -24,6 +24,7 @@ extension HistoryEntry {
     case "sealed": return "Prepared the log for transfer."
     case "received": return "Mac received the log and began checking it."
     case "verified": return "Mac verified the log."
+    case "observations-saved": return "Saved Mac performance observations."
     case "published": return "Saved a report on this Mac."
     case "mark": return "Requested a time marker from each participant."
     case "failed": return "Could not finish writing the log."

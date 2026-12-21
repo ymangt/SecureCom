@@ -6,6 +6,12 @@ import { digest, regular, hex, requireOK } from './private.mjs';
 const [dir,out]=process.argv.slice(2);
 requireOK(/^review-[0-9]{3,}$/.test(out));
 const spec=JSON.parse(regular(join(dir,'publication.json'),500000));
+if (spec.performance) {
+    const data=regular(join(dir,'performance.json'));
+    requireOK(digest(data)===spec.performance);
+    spec.observations=JSON.parse(data);
+    requireOK(spec.observations.run===spec.run && spec.observations.variant===spec.variant);
+}
 const inputs=[];
 let size=0;
 for (const l of spec.inventory) {

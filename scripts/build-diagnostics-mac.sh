@@ -26,8 +26,14 @@ cp Backend/{server,managed,media,start,evidence,diagnostics,phone-policy}.mjs Ba
 node_path=$(node -p 'process.execPath')
 printf '%s' "$node_path" > "$resources/node-path.txt"
 npm ci --prefix "$resources/Backend" --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline
-cp DiagnosticsCollector/{collector,controller,launch,private,publish,review}.mjs "$resources/DiagnosticsCollector/"
-cp scripts/{diagnostics,report}.mjs "$resources/scripts/"
+cp DiagnosticsCollector/{collector,controller,launch,performance,private,publish,review}.mjs "$resources/DiagnosticsCollector/"
+# AXe is an optional local dependency. Pin its executable, never bundle a third-party binary.
+observer="${SC_AXE_BIN:-$(command -v axe || true)}"
+if [[ -n "$observer" && -x "$observer" ]]; then
+    node --input-type=module -e 'import fs from "node:fs";import {digest} from "./DiagnosticsCollector/private.mjs";
+      const path=fs.realpathSync(process.argv[1]);console.log(JSON.stringify({path,sha:digest(fs.readFileSync(path))}))' "$observer" > "$resources/observer.json"
+fi
+cp scripts/{diagnostics,performance,report}.mjs "$resources/scripts/"
 cp docs/reviewer.md "$resources/docs/"
 cat > "$contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -44,7 +50,7 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d%H%M%S)" "$contents/Info.plist"
 codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
+node scripts/release-check.mjs mac "$app" "$build/manifest.json"
 # Same filesystem, so the path never goes missing during an update. Keep the
 # replaced development bundle out of Finder and Launch Services discovery.
 if [[ -e "$current" || -L "$current" ]]; then
@@ -59,6 +65,7 @@ if [[ -e "$current" || -L "$current" ]]; then
     mv "$app" "$build/previous.bundle"
 else
     mv "$app" "$current"
-    rmdir "$build"
 fi
+mv "$build/manifest.json" "$root/build/Current/manifest.json"
+if [[ ! -e "$build/previous.bundle" ]]; then rmdir "$build"; fi
 echo "$current"

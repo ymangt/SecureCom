@@ -21,12 +21,13 @@ struct Workspace: View {
           ForEach(
             state.library.runs.filter {
               query.isEmpty
-                || "\($0.number) \($0.description) \($0.run)".localizedCaseInsensitiveContains(
+                || "\($0.number) \($0.description) \($0.variant?.label ?? "") \($0.run)".localizedCaseInsensitiveContains(
                   query)
             }
           ) { run in
             VStack(alignment: .leading, spacing: 4) {
               Text(run.label).bold()
+              if let build = run.variant { Text(build.label).foregroundStyle(.secondary) }
               Text(run.description.isEmpty ? run.mode.capitalized : run.description).lineLimit(2)
               Text("\(run.status) · \(Date(ms:run.start).formatted())")
               if let rev = run.latest { Text("\(rev.calls) \(rev.calls == 1 ? "call" : "calls") · revision \(rev.id)") }
@@ -103,7 +104,7 @@ struct BackendButton: View {
         .help("Shut down the call service started by Diagnostics.")
       } else {
         Button("Start Backend", systemImage: "play.circle") { session.startBackend() }
-          .disabled(session.approval.isEmpty)
+          .disabled(session.backendSelectionIssue != nil)
           .accessibilityIdentifier("start-backend")
           .help("Start call services without starting a test or opening either phone.")
       }
@@ -142,6 +143,25 @@ struct Setup: View {
             : "Choose two physical iPhones paired with Xcode, each with the signed Debug app installed."
         )
         .foregroundStyle(.secondary)
+        if s.supportsBuilds {
+          Picker("App on both phones", selection: $s.variant) {
+            ForEach(TestBuild.allCases.filter { $0 != .optimizedDeveloper }, id: \.self) { build in
+              Text(build.label).tag(build)
+            }
+            Divider()
+            Text("Advanced · Optimized Developer").tag(TestBuild.optimizedDeveloper)
+          }.accessibilityIdentifier("test-build").disabled(s.useInstalledDebug)
+          if s.managesBuild {
+            Text(s.variant.detail).foregroundStyle(.secondary)
+            Text("Start Test builds and updates both apps in place, closing any open SecureCom session. Enrollment stays on each simulator.")
+              .font(.callout).foregroundStyle(.secondary)
+          }
+          DisclosureGroup("Use an existing Debug session") {
+            Toggle("Skip build and installation to attach to Debug apps", isOn: $s.useInstalledDebug)
+            Text("Keeps open apps running. Build selection and Mac performance samples are unavailable in this mode.")
+              .foregroundStyle(.secondary)
+          }
+        }
         if !s.pairs.isEmpty {
           Picker("Enrollment profile", selection: Binding(
             get: { s.chosenPair?.id ?? "" }, set: { s.selectPair($0) }
@@ -203,13 +223,23 @@ struct Setup: View {
           )
           .foregroundStyle(.secondary)
         } else {
+          Picker("Mac interface", selection: $s.host) {
+            Text("Select trusted network").tag("")
+            ForEach(s.addresses.filter { $0 != "127.0.0.1" }, id: \.self) { Text($0).tag($0) }
+          }
+          .help("Choose the private interface used by this Mac for approvals and log collection.")
           TextField(
             "HTTPS approval address", text: $s.approval,
             prompt: Text("https://your-test-host:8788"))
-          Text(
-            "Use the address configured in SecureCom. This Mac runs approvals. Audio uses the provider in your private phones configuration."
-          )
-          .foregroundStyle(.secondary)
+          if let issue = s.backendSelectionIssue {
+            Label(issue, systemImage: "info.circle")
+              .fixedSize(horizontal: false, vertical: true)
+              .accessibilityIdentifier("phone-backend-guidance")
+          } else {
+            Text("Check this address against both phone builds. This Mac runs approvals and collects logs on the selected network.")
+          }
+          Text("Audio uses the provider in your private phones configuration.")
+            .foregroundStyle(.secondary)
         }
         if let build = s.library.serviceBuild {
           LabeledContent("Backend build", value: String(build.prefix(16)))
@@ -221,12 +251,7 @@ struct Setup: View {
       }
       Section("Private collection") {
         if s.profile == "phone" {
-          Picker("Mac interface", selection: $s.host) {
-            Text("Select trusted network").tag("")
-            ForEach(s.addresses.filter { $0 != "127.0.0.1" }, id: \.self) { Text($0).tag($0) }
-          }
-          Text("Choose this Mac’s address on the network both phones can reach.")
-            .foregroundStyle(.secondary)
+          Text("Use Start Backend alone for enrollment. For a test, get both participants’ permission for backend logs first. Each phone must also approve its own log in SecureCom → Logs. Screenshots, video and profiling each require separate permission.")
         }
         LabeledContent(
           "Log destination",
@@ -238,10 +263,13 @@ struct Setup: View {
         Stepper("Maximum recording \(s.minutes) min", value: $s.minutes, in: 1...240)
         Toggle("Launch together", isOn: $s.together)
         Text(launchHelp).foregroundStyle(.secondary)
-        Toggle("Include isolated timing probes", isOn: $s.probes)
-        Text("Optional extra requests help compare clocks. Leave off for an ordinary call.")
-          .foregroundStyle(.secondary)
+        if !s.externalOnly {
+          Toggle("Include isolated timing probes", isOn: $s.probes)
+          Text("Optional extra requests help compare clocks. Leave off for an ordinary call.")
+            .foregroundStyle(.secondary)
+        }
         Text(
+          s.externalOnly ? "The Mac samples app resource use and known interface states. No phone log, audio, video or screen text is saved." :
           "During this test the Mac exchanges controls, health and timing data. Stop Test collects diagnostic logs here. Copies remain on the phones. No audio, video, credentials or automatic sharing."
         )
         if s.library.damaged > 0 { Text("\(s.library.damaged) library entries need recovery.") }
@@ -266,7 +294,7 @@ struct Setup: View {
           }
           .buttonStyle(.borderedProminent).accessibilityIdentifier("start-test")
           .disabled(
-            s.busy || s.library.pairs == nil || !s.pairAvailable || s.host.isEmpty || s.approval.isEmpty
+            s.busy || s.library.pairs == nil || (s.managesBuild && (s.first.isEmpty || s.second.isEmpty || s.library.variants != true)) || !s.pairAvailable || s.host.isEmpty || s.backendSelectionIssue != nil
               || (!s.first.isEmpty && s.first == s.second) || s.library.available < 256_000_000
               || (s.together && s.library.ready
                 && (!s.backendMatches || s.library.serviceRecording == true))
@@ -285,6 +313,11 @@ struct Setup: View {
   }
 
   private var launchHelp: String {
+    if session.managesBuild {
+      return session.together
+        ? "Start the backend and open both apps in Device Hub. The Mac samples CPU, memory and known screen states."
+        : "Prepare both apps now, then launch each participant separately."
+    }
     if !session.together {
       return "Start Test opens a session. Choose when to launch or attach each participant."
     }
@@ -296,7 +329,7 @@ struct Setup: View {
         "Start Test launches the selected apps and joins the running backend. Earlier activity is unavailable, so coverage will be partial."
     }
     return
-      "Start Test starts the backend and opens the selected apps. If SecureCom is already running, use Logs → Join test now on that phone."
+      "Start Test starts the backend and opens the selected apps. On signed iPhones or already open apps, join from Logs on each phone."
   }
 }
 
@@ -312,6 +345,7 @@ struct RunView: View {
       HStack {
         VStack(alignment: .leading) {
           Text(run.numberLabel).font(.title2.bold()).help(run.label)
+          if let build = run.variant { Text(build.label).font(.headline) }
           Text(run.status + " · " + (run.mode == "simulator" ? "Simulators" : "Signed iPhones")
             + " · " + Date(ms: run.start).formatted()).foregroundStyle(.secondary)
             .help(run.destination)
@@ -452,7 +486,7 @@ struct Participants: View {
                 Text("\(max(0,30000-n)) events remaining at last contact")
               }
             }
-            if l.receipt == nil && run.stop != nil && run.retired != true {
+            if l.external != true && l.receipt == nil && run.stop != nil && run.retired != true {
               HStack {
                 Button("Authorize recovery") { state.perform("recover", ["launch": l.launch]) }
                 Button("Import saved log…") { state.load("import", ["launch": l.launch]) }
@@ -483,8 +517,14 @@ struct Participants: View {
           } else if run.stop == nil {
             HStack {
               Button("Launch " + source) { state.perform("launch", ["source": source]) }
-              Button("Attach " + source) {
-                state.perform("launch", ["source": source, "attach": true])
+              if run.variant == nil {
+                Button("Attach " + source) {
+                  state.perform("launch", ["source": source, "attach": true])
+                }
+              } else if run.variant != .standard, visits.last?.build != nil {
+                Button("Reopen and recover interrupted log") {
+                  state.perform("launch", ["source": source, "recoverInterrupted": true])
+                }
               }
             }
           }

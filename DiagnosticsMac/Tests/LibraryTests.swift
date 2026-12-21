@@ -4,6 +4,16 @@ import XCTest
 @testable import SecureComDiagnostics
 
 final class LibraryTests: XCTestCase {
+  func testScreenQualityAndLegacyMetrics() throws {
+    let decoder = JSONDecoder()
+    let old = try decoder.decode(Metric.self, from: Data(#"{"label":"old","a":"5 ms"}"#.utf8))
+    XCTAssertNil(old.observationNote)
+    let delayed = try decoder.decode(Metric.self, from: Data(
+      #"{"label":"new","a":"8800 ms","quality":["Delayed","Unavailable"]}"#.utf8))
+    XCTAssertEqual(delayed.observationNote, "A delayed, B unavailable")
+    XCTAssertTrue(delayed.value.contains("8800 ms"))
+  }
+
   @MainActor
   func testDefaultSimulatorUsesTerminalBackend() {
     let session = Session()
@@ -11,6 +21,112 @@ final class LibraryTests: XCTestCase {
     XCTAssertEqual(session.backendPort, 8787)
     XCTAssertEqual(session.simulatorPorts.media, 7880)
     XCTAssertEqual(session.simulatorPorts.udp, 7882)
+  }
+
+  @MainActor
+  func testConfigurationAndComparisonLayout() {
+    let session = Session()
+    XCTAssertTrue(session.managesBuild)
+    XCTAssertEqual(session.variant, .developer)
+    session.variant = .standard
+    XCTAssertTrue(session.externalOnly)
+    session.useInstalledDebug = true
+    XCTAssertFalse(session.externalOnly)
+    session.useInstalledDebug = false
+    session.profile = "phone"
+    XCTAssertFalse(session.managesBuild)
+    let builds: [TestBuild] = [.developer, .instrumented, .standard]
+    let reports = builds.map { build in
+      var report = Evidence()
+      report.variant = build
+      report.metrics = [Metric(label: "Call 1 · grant to SwiftUI update",
+        a: build == .standard ? nil : "10–20 ms", b: nil)]
+      return report
+    }
+    for n in 2...3 {
+      let view = NSHostingView(rootView: MetricComparison(
+        reports: Array(reports.prefix(n)), titles: (1...n).map { "Fixture \($0)" }))
+      view.frame = CGRect(x: 0, y: 0, width: 680, height: 540)
+      view.layoutSubtreeIfNeeded()
+      XCTAssertGreaterThan(view.fittingSize.height, 0)
+    }
+  }
+
+  @MainActor
+  func testSelectedPerformanceComparisonsReadOnly() async throws {
+    guard let requested = ProcessInfo.processInfo.environment["SC_VALIDATE_COMPARISONS"] else {
+      throw XCTSkip("Select finished simulator calls for comparison checks")
+    }
+    let session = Session()
+    await session.refresh()
+    XCTAssertNil(session.error)
+    var reports = [Evidence]()
+    for number in requested.split(separator: ",").compactMap({ Int($0) }) {
+      let run = try XCTUnwrap(session.library.runs.first { $0.number == number })
+      let rev = try XCTUnwrap(run.latest)
+      let report = try await Evidence.comparison(run, rev, session: session)
+      let cpu = try XCTUnwrap(report.metrics.first { $0.label.hasSuffix("first 7 s after grant") })
+      XCTAssertNotNil(cpu.a)
+      XCTAssertNotNil(cpu.b)
+      if report.variant == .standard {
+        XCTAssertFalse(report.metrics.contains {
+          $0.label.hasSuffix("mic published") && ($0.a != nil || $0.b != nil)
+        })
+      }
+      if run.launches.filter({ $0.source == "B" }).count == 2 {
+        let rejoin = try XCTUnwrap(report.metrics.first { $0.label.hasSuffix("rejoin request to observed Live") })
+        XCTAssertNotNil(rejoin.a)
+        XCTAssertNotNil(rejoin.b)
+      }
+      reports.append(report)
+    }
+    XCTAssertGreaterThanOrEqual(reports.count, 2)
+    for index in stride(from: 0, to: reports.count - 1, by: 2) {
+      let panel = NSHostingView(rootView: MetricComparison(
+        reports: Array(reports[index...index+1]), titles: ["Earlier", "Current"]))
+      panel.frame = CGRect(x: 0, y: 0, width: 820, height: 740)
+      panel.layoutSubtreeIfNeeded()
+      XCTAssertGreaterThan(panel.fittingSize.height, 0)
+    }
+  }
+
+  @MainActor
+  func testBackendSelectionGuidance() {
+    let s = Session()
+    s.approval = s.simulatorAddress
+    XCTAssertNil(s.backendSelectionIssue)
+    s.profile = "phone"
+    s.addresses = ["127.0.0.1", "192.168.10.5"]
+    s.approval = "https://securecom.example.test:8788"
+    XCTAssertNotNil(s.backendSelectionIssue)
+    s.host = "192.168.10.5"
+    XCTAssertNil(s.backendSelectionIssue)
+    for value in ["", "http://example.test", "https://example.test/other"] {
+      s.approval = value
+      XCTAssertNotNil(s.backendSelectionIssue)
+    }
+    s.approval = "https://securecom.example.test"
+    s.addresses = []
+    XCTAssertNotNil(s.backendSelectionIssue)
+  }
+
+  @MainActor
+  func testPhoneBackendMustMatchAddressAndApproval() {
+    let session = Session()
+    session.profile = "phone"
+    session.host = "192.168.10.5"
+    session.approval = "https://securecom.example.test:8788"
+    session.library.serviceMode = "phone"
+    session.library.servicePort = 8788
+    XCTAssertFalse(session.backendMatches)
+    session.library.serviceHost = session.host
+    session.library.serviceApproval = session.approval
+    XCTAssertTrue(session.backendMatches)
+    session.host = "192.168.10.6"
+    XCTAssertFalse(session.backendMatches)
+    session.host = "192.168.10.5"
+    session.approval = "https://different.example.test:8788"
+    XCTAssertFalse(session.backendMatches)
   }
 
   @MainActor

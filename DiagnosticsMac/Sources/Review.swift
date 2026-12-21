@@ -106,8 +106,14 @@ struct Retention: View {
         }
       }
       Section("On the phones") {
-        Text("Each phone keeps its own logs. To check them, open Logs on the phone and look for test ID \(run.run.prefix(8)).")
-        if run.stop != nil {
+        if run.variant == .standard {
+          Text("Standard Release did not create a log on either phone.")
+        } else if run.variant == .instrumented {
+          Text("Release with Diagnostics keeps logs in the same installation. To manage them, switch back to Developer on the same simulators and open Logs.")
+        } else {
+          Text("Each phone keeps its own logs. To check them, open Logs on the phone and look for test ID \(run.run.prefix(8)).")
+        }
+        if run.stop != nil && run.variant != .standard {
           DisclosureGroup("Phone cleanup checklist") {
             Text("Review each phone copy 7 days after verified collection. Verify deletion in Logs on each phone. These notes cannot delete or verify a phone copy.")
             ForEach(run.launches.filter { $0.source != "N" }) { l in
