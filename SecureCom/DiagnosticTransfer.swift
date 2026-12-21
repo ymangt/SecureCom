@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || SC_CAPTURE
   import Foundation
   import CryptoKit
   import Security

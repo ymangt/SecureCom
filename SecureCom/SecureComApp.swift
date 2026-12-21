@@ -20,7 +20,7 @@ struct SecureComApp: App {
         }
         .onChange(of: model.pollID, initial: true) { _, id in
             polling?.cancel()
-            #if DEBUG
+            #if DEBUG || SC_CAPTURE
             if polling != nil { Diagnostics.current?.record(.cancel, .poll) }
             #endif
             polling = id.map { id in Task { await model.poll(id) } }

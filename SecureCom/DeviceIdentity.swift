@@ -49,7 +49,7 @@ protocol CallIdentity {
     func ecdsaPublicKey() throws -> Data
     func sign(_ payload: String, includeECDSA: Bool,
               beforeSigning: @MainActor () async throws -> Void, record: (String, Duration) -> Void) async throws -> ApprovalSignatures
-    #if DEBUG
+    #if DEBUG || SC_CAPTURE
     func signingFingerprint() -> String?
     #endif
 }
@@ -64,14 +64,14 @@ struct DeviceIdentity: CallIdentity {
     #endif
 
     func checkEligibility() throws {
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         Diagnostics.current?.record(.eligibility, .started)
         #endif
         #if !targetEnvironment(simulator)
         let context = try faceIDContext()
         context.invalidate()
         #endif
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         Diagnostics.current?.record(.eligibility, .success)
         #endif
     }
@@ -250,7 +250,7 @@ struct DeviceIdentity: CallIdentity {
         return key.publicKey.derRepresentation
     }
 
-    #if DEBUG
+    #if DEBUG || SC_CAPTURE
     func signingFingerprint() -> String? {
         guard let data = try? read(mlDsaAccount) else { return nil }
         #if targetEnvironment(simulator)
@@ -278,7 +278,7 @@ struct DeviceIdentity: CallIdentity {
         guard let mlDsaData = try read(mlDsaAccount) else { throw IdentityError.keyUnavailable }
         let data = Data(payload.utf8)
         #if targetEnvironment(simulator)
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         Diagnostics.current?.record(.face, .simulator)
         #endif
         try await beforeSigning()
@@ -324,7 +324,7 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func measured<T>(_ label: String, record: (String, Duration) -> Void, _ work: () throws -> T) rethrows -> T {
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         let algorithm: Cause = label.hasPrefix("ML-DSA") ? .required : .optional
         Diagnostics.current?.record(.key, algorithm)
         var succeeded = false
@@ -333,7 +333,7 @@ struct DeviceIdentity: CallIdentity {
         defer {
             let duration = started.duration(to: .now)
             record(label, duration)
-            #if DEBUG
+            #if DEBUG || SC_CAPTURE
             Diagnostics.current?.record(.signature, algorithm) {
                 $0.durationMs = Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
                 $0.granted = succeeded
@@ -341,7 +341,7 @@ struct DeviceIdentity: CallIdentity {
             #endif
         }
         let value = try work()
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         succeeded = true
         #endif
         return value
@@ -357,7 +357,7 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func approveWithFaceID(_ context: LAContext, record: (String, Duration) -> Void) async throws {
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         Diagnostics.current?.record(.face, .started)
         #endif
         let started = ContinuousClock.now
@@ -367,12 +367,12 @@ struct DeviceIdentity: CallIdentity {
                 .deviceOwnerAuthenticationWithBiometrics,
                 localizedReason: "Approve this SecureCom call."
             )
-            #if DEBUG
+            #if DEBUG || SC_CAPTURE
             Diagnostics.current?.record(.face, confirmed ? .success : .canceled)
             #endif
             guard confirmed else { throw IdentityError.canceled }
         } catch let error as LAError {
-            #if DEBUG
+            #if DEBUG || SC_CAPTURE
             Diagnostics.current?.record(.face, Diagnostics.error(IdentityError.authentication(error.code)))
             #endif
             throw IdentityError.authentication(error.code)
@@ -397,7 +397,7 @@ struct DeviceIdentity: CallIdentity {
     }
 
     private func read(_ name: String) throws -> Data? {
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         let scope: Cause = name == mlDsaAccount ? .required : name == ecdsaAccount ? .optional :
             name == "approval-v2-registration" ? .registration : .session
         Diagnostics.current?.record(.storage, scope)
@@ -408,13 +408,13 @@ struct DeviceIdentity: CallIdentity {
         attributes[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(attributes as CFDictionary, &value)
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         if status == errSecItemNotFound { result = .missing }
         #endif
         if status == errSecItemNotFound { return nil }
         if status == errSecDecode { throw IdentityError.invalidBinding }
         guard status == errSecSuccess, let data = value as? Data else { throw IdentityError.storage }
-        #if DEBUG
+        #if DEBUG || SC_CAPTURE
         result = .success
         #endif
         return data

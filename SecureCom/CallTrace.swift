@@ -11,7 +11,7 @@ enum CallActivityStep: Equatable {
     case approval, verification, room, microphone, incomingAudio
 }
 
-#if DEBUG
+#if DEBUG || SC_DEVELOPER_UI
 extension Duration {
     var traceMilliseconds: String {
         let parts = components

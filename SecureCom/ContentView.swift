@@ -21,13 +21,13 @@ struct MicrophoneReadiness: View {
                         Button("Allow Microphone Access") {
                             requesting = true
                             Task {
-                                #if DEBUG
+                                #if DEBUG || SC_CAPTURE
                                 let logging = Diagnostics.current
                                 logging?.record(.readiness, .started)
                                 #endif
                                 _ = await AVAudioApplication.requestRecordPermission()
                                 permission = AVAudioApplication.shared.recordPermission
-                                #if DEBUG
+                                #if DEBUG || SC_CAPTURE
                                 logging?.record(.readiness, permission == .granted ? .success : .denied)
                                 #endif
                                 requesting = false
@@ -70,7 +70,7 @@ struct ContentView: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
     }
 
-    #if DEBUG
+    #if DEBUG || SC_DEVELOPER_UI
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
     @State private var microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
@@ -82,7 +82,7 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            #if DEBUG
+            #if DEBUG || SC_DEVELOPER_UI
             installationForm
             #else
             if let enrollment = model.enrollment {
@@ -93,7 +93,7 @@ struct ContentView: View {
             #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            #if DEBUG
+            #if DEBUG || SC_CAPTURE
             Diagnostics.current?.record(.unlock)
             #endif
             model.checkInstallation()
@@ -103,7 +103,7 @@ struct ContentView: View {
     private var installationForm: some View {
         NavigationStack {
             Form {
-                #if DEBUG
+                #if DEBUG || SC_DEVELOPER_UI
                 if scrollLogStatus, let log = Diagnostics.current {
                     CaptureStatus(log: log)
                 }
@@ -129,7 +129,7 @@ struct ContentView: View {
                     Section { errorLabel(message) }
                 }
 
-                #if DEBUG
+                #if DEBUG || SC_DEVELOPER_UI
                 if model.enrollment != nil {
                     RecentCallActivity(trace: model.trace) { showsFullTrace = true }
                 }
@@ -147,7 +147,7 @@ struct ContentView: View {
             .navigationTitle("SecureCom")
             #endif
             .navigationBarTitleDisplayMode(.inline)
-            #if DEBUG
+            #if DEBUG || SC_DEVELOPER_UI
             .onChange(of: phase) {
                 if phase == .active { microphoneDenied = AVAudioApplication.shared.recordPermission == .denied }
             }
@@ -253,7 +253,7 @@ struct ContentView: View {
             }
             if let message = model.message { errorLabel(message) }
             Button {
-                #if DEBUG
+                #if DEBUG || SC_CAPTURE
                 Diagnostics.current?.record(.tap, .register, call: model.state.callID)
                 #endif
                 Task { await model.register() }
@@ -264,14 +264,14 @@ struct ContentView: View {
             .accessibilityHint("Enrolls this phone as \(model.person.rawValue).")
             .disabled(model.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || missingServer || model.busy)
         }
-        #if DEBUG
+        #if DEBUG || SC_DEVELOPER_UI
         Section {
             Button("Full Trace") { showsFullTrace = true }
         }
         #endif
     }
 
-    #if DEBUG
+    #if DEBUG || SC_DEVELOPER_UI
     @ViewBuilder
     private func callSections(_ enrollment: Enrollment) -> some View {
         let call = CallPresentation(model: model, person: enrollment.person, microphoneDenied: microphoneDenied)

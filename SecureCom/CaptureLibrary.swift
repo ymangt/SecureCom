@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || SC_CAPTURE
   import SwiftUI
 
   extension Diagnostics {
