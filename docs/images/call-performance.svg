@@ -1,102 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="826" viewBox="0 0 1160 826" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1010" height="598" viewBox="0 0 1010 598" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
 <title id="title">How quickly the other phone responds</title>
-<desc id="desc">Before and after times in milliseconds for Tests 0004 to 0006 and their paired reruns 0007 to 0009. Squares and circles show upper bounds. The table gives both bounds.</desc>
-<rect x="0" y="0" width="1160" height="826" fill="#0D1829" rx="20"/>
-<text x="1117" y="48" fill="#B8C9DE" font-size="14.96" font-weight="600" text-anchor="end" letter-spacing="1.408">SIMULATOR RESULTS   /   3 PAIRED RUNS</text>
-<text x="40" y="106" fill="#F4F8FF" font-size="35.2" font-weight="700" text-anchor="start" letter-spacing="-0.704">How quickly the other phone responds</text>
-<text x="42" y="144" fill="#B8C9DE" font-size="19.36" font-weight="400" text-anchor="start" letter-spacing="0">Elapsed time from the backend decision to the event on the other phone, in milliseconds.</text>
-<path d="M42 172 L1118 172" stroke="#32455E" stroke-width="1"/>
-<text x="51" y="210" fill="#B8C9DE" font-size="17.6" font-weight="600" text-anchor="start" letter-spacing="0">Test pair</text>
-<text x="256" y="210" fill="#B8C9DE" font-size="15.84" font-weight="500" text-anchor="middle" letter-spacing="0">0</text>
-<text x="387" y="210" fill="#B8C9DE" font-size="15.84" font-weight="500" text-anchor="middle" letter-spacing="0">250</text>
-<text x="518" y="210" fill="#B8C9DE" font-size="15.84" font-weight="500" text-anchor="middle" letter-spacing="0">500</text>
-<text x="649" y="210" fill="#B8C9DE" font-size="15.84" font-weight="500" text-anchor="middle" letter-spacing="0">750</text>
-<text x="780" y="210" fill="#B8C9DE" font-size="15.84" font-weight="500" text-anchor="middle" letter-spacing="0">1000</text>
-<rect x="844" y="196" width="14" height="14" fill="#FDB978" rx="2"/>
-<text x="869" y="210" fill="#FDB978" font-size="17.6" font-weight="600" text-anchor="start" letter-spacing="0">Before</text>
-<circle cx="1010" cy="203" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="1028" y="210" fill="#55E3CE" font-size="17.6" font-weight="600" text-anchor="start" letter-spacing="0">After</text>
-<g id="approval">
-<rect x="32" y="230" width="1096" height="38" fill="#14243A" rx="7"/>
-<text x="50" y="256" fill="#F4F8FF" font-size="18.48" font-weight="600" text-anchor="start" letter-spacing="0">Final approval applied</text>
-<path d="M256 275 L256 391" stroke="#32455E" stroke-width="1.4"/>
-<path d="M387 275 L387 391" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M518 275 L518 391" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M649 275 L649 391" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M780 275 L780 391" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<text x="50" y="302" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0004  →  0007</text>
-<path d="M259.67 295 L709.78 295" stroke="#7390B1" stroke-width="3"/>
-<rect x="702.78" y="288" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="259.67" cy="295" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="302" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">861–866</text>
-<text x="1092" y="302" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">2–7</text>
-<text x="50" y="341" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0005  →  0008</text>
-<path d="M259.14 334 L746.99 334" stroke="#7390B1" stroke-width="3"/>
-<rect x="739.99" y="327" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="259.14" cy="334" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="341" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">933–937</text>
-<text x="1092" y="341" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">2–6</text>
-<text x="50" y="380" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0006  →  0009</text>
-<path d="M258.1 373 L691.44 373" stroke="#7390B1" stroke-width="3"/>
-<rect x="684.44" y="366" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="258.1" cy="373" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="380" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">827–831</text>
-<text x="1092" y="380" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">0–4</text>
-</g>
-<g id="revocation">
-<rect x="32" y="404" width="1096" height="38" fill="#14243A" rx="7"/>
-<text x="50" y="430" fill="#F4F8FF" font-size="18.48" font-weight="600" text-anchor="start" letter-spacing="0">Revocation applied</text>
-<path d="M256 449 L256 565" stroke="#32455E" stroke-width="1.4"/>
-<path d="M387 449 L387 565" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M518 449 L518 565" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M649 449 L649 565" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M780 449 L780 565" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<text x="50" y="476" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0004  →  0007</text>
-<path d="M259.14 469 L602.89 469" stroke="#7390B1" stroke-width="3"/>
-<rect x="595.89" y="462" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="259.14" cy="469" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="476" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">658–662</text>
-<text x="1092" y="476" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">2–6</text>
-<text x="50" y="515" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0005  →  0008</text>
-<path d="M260.72 508 L582.98 508" stroke="#7390B1" stroke-width="3"/>
-<rect x="575.98" y="501" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="260.72" cy="508" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="515" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">620–624</text>
-<text x="1092" y="515" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">4–9</text>
-<text x="50" y="554" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0006  →  0009</text>
-<path d="M260.19 547 L666.82 547" stroke="#7390B1" stroke-width="3"/>
-<rect x="659.82" y="540" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="260.19" cy="547" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="554" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">780–784</text>
-<text x="1092" y="554" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">3–8</text>
-</g>
-<g id="shutdown">
-<rect x="32" y="578" width="1096" height="38" fill="#14243A" rx="7"/>
-<text x="50" y="604" fill="#F4F8FF" font-size="18.48" font-weight="600" text-anchor="start" letter-spacing="0">Microphone stop confirmed after revocation</text>
-<path d="M256 623 L256 739" stroke="#32455E" stroke-width="1.4"/>
-<path d="M387 623 L387 739" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M518 623 L518 739" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M649 623 L649 739" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<path d="M780 623 L780 739" stroke="#32455E" stroke-width="1.4" stroke-dasharray="4 4"/>
-<text x="50" y="650" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0004  →  0007</text>
-<path d="M308.4 643 L465.6 643" stroke="#7390B1" stroke-width="3"/>
-<rect x="458.6" y="636" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="308.4" cy="643" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="650" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">395–400</text>
-<text x="1092" y="650" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">96–100</text>
-<text x="50" y="689" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0005  →  0008</text>
-<path d="M312.07 682 L400.62 682" stroke="#7390B1" stroke-width="3"/>
-<rect x="393.62" y="675" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="312.07" cy="682" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="689" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">271–276</text>
-<text x="1092" y="689" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">103–107</text>
-<text x="50" y="728" fill="#B8C9DE" font-size="17.6" font-weight="500" text-anchor="start" letter-spacing="0">0006  →  0009</text>
-<path d="M352.42 721 L562.54 721" stroke="#7390B1" stroke-width="3"/>
-<rect x="555.54" y="714" width="14" height="14" fill="#FDB978" rx="2"/>
-<circle cx="352.42" cy="721" r="8" fill="#55E3CE" stroke="#0D1829" stroke-width="2"/>
-<text x="944" y="728" fill="#FDB978" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">580–585</text>
-<text x="1092" y="728" fill="#55E3CE" font-size="18.48" font-weight="600" text-anchor="end" letter-spacing="0">179–184</text>
-</g>
-<path d="M42 759 L1118 759" stroke="#32455E" stroke-width="1"/>
-<text x="42" y="798" fill="#B8C9DE" font-size="17.6" font-weight="400" text-anchor="start" letter-spacing="0">Markers show the upper time bound. The ranges account for uncertainty between device clocks.</text>
+<desc id="desc">Three matched simulator calls, before and after the state synchronization changes. Grant to peer state went from 827–937 ms to 0–7 ms. Revocation to peer state went from 620–784 to 2–9 ms. Revocation to confirmed peer microphone shutdown went from 271–585 to 96–184 ms. Each dot and square marks the upper bound of its interval.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrid{fill:#37444a}.sgrid{stroke:#37444a}.fgrey{fill:#bbcad0}.sgrey{stroke:#bbcad0}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.fcolor{fill:#4acda9}.scolor{stroke:#4acda9}.flink{fill:#67817e}.slink{stroke:#67817e}}</style>
+<rect width="1010" height="598" rx="14" fill="#f9faf9" class="fbg"/>
+<text x="36" y="48" font-size="29" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Peer response time</text>
+<text x="974" y="46" font-size="18" fill="#485b60" class="fsub" font-weight="400" text-anchor="end">Milliseconds  ·  lower is faster</text>
+<path d="M36 73L974 73" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="36" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">Test pair</text>
+<text x="205" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">0</text>
+<text x="330.75" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">250</text>
+<text x="456.5" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">500</text>
+<text x="582.25" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">750</text>
+<text x="708" y="97" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">1000</text>
+<rect x="777" y="85" width="11" height="11" rx="1" fill="#596871" class="fgrey"/>
+<text x="846" y="97" font-size="17.2" fill="#596871" class="fgrey" font-weight="600" text-anchor="end">Before</text>
+<circle cx="917" cy="91" r="6" fill="#007864" class="faccent"/>
+<text x="971" y="97" font-size="17.2" fill="#007864" class="faccent" font-weight="600" text-anchor="end">After</text>
+<text x="36" y="136" font-size="20.8" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Approval to peer state update</text>
+<path d="M205 151L205 247" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M330.75 151L330.75 247" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M456.5 151L456.5 247" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M582.25 151L582.25 247" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M708 151L708 247" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<text x="36" y="176" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0004  →  0007</text>
+<path d="M208.52 170L640.6 170" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="634.6" y="164" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="208.52" cy="170" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="176" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">861–866</text>
+<text x="971" y="176" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">2–7</text>
+<text x="36" y="208" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0005  →  0008</text>
+<path d="M208.02 202L676.31 202" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="670.31" y="196" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="208.02" cy="202" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="208" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">933–937</text>
+<text x="971" y="208" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">2–6</text>
+<text x="36" y="240" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0006  →  0009</text>
+<path d="M207.01 234L622.99 234" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="616.99" y="228" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="207.01" cy="234" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="240" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">827–831</text>
+<text x="971" y="240" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">0–4</text>
+<text x="36" y="273" font-size="20.8" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Revocation to peer state update</text>
+<path d="M205 288L205 384" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M330.75 288L330.75 384" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M456.5 288L456.5 384" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M582.25 288L582.25 384" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M708 288L708 384" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<text x="36" y="313" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0004  →  0007</text>
+<path d="M208.02 307L537.99 307" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="531.99" y="301" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="208.02" cy="307" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="313" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">658–662</text>
+<text x="971" y="313" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">2–6</text>
+<text x="36" y="345" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0005  →  0008</text>
+<path d="M209.53 339L518.87 339" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="512.87" y="333" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="209.53" cy="339" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="345" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">620–624</text>
+<text x="971" y="345" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">4–9</text>
+<text x="36" y="377" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0006  →  0009</text>
+<path d="M209.02 371L599.35 371" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="593.35" y="365" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="209.02" cy="371" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="377" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">780–784</text>
+<text x="971" y="377" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">3–8</text>
+<text x="36" y="410" font-size="20.8" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Revocation to confirmed peer mic stop</text>
+<path d="M205 425L205 521" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M330.75 425L330.75 521" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M456.5 425L456.5 521" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M582.25 425L582.25 521" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<path d="M708 425L708 521" stroke="#d4dddc" class="sgrid" stroke-width="1"/>
+<text x="36" y="450" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0004  →  0007</text>
+<path d="M255.3 444L406.2 444" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="400.2" y="438" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="255.3" cy="444" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="450" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">395–400</text>
+<text x="971" y="450" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">96–100</text>
+<text x="36" y="482" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0005  →  0008</text>
+<path d="M258.82 476L343.83 476" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="337.83" y="470" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="258.82" cy="476" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="482" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">271–276</text>
+<text x="971" y="482" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">103–107</text>
+<text x="36" y="514" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">0006  →  0009</text>
+<path d="M297.55 508L499.25 508" stroke="#a2b7b4" class="slink" stroke-width="2.2"/>
+<rect x="493.25" y="502" width="12" height="12" rx="0.7" fill="#596871" class="fgrey"/>
+<circle cx="297.55" cy="508" r="6.8" fill="#00846c" class="fcolor"/>
+<text x="846" y="514" font-size="19" fill="#596871" class="fgrey" font-weight="400" text-anchor="end">580–585</text>
+<text x="971" y="514" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">179–184</text>
+<path d="M36 547L974 547" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="36" y="578" font-size="17.2" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">Markers show upper bounds. Ranges account for clock alignment between the server and phones.</text>
 </svg>

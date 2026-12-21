@@ -1,59 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="856" viewBox="0 0 400 856" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, sans-serif" text-anchor="middle" font-size="16" fill="#F4F8FF">
-  <title id="title">How call state reaches the other phone</title>
-  <desc id="desc">Previously an approval could wait until the next poll. Now the backend answers an authenticated change request when the version changes. Only a fresh state read can authorize joining.</desc>
-  <rect width="400" height="856" rx="16" fill="#0D1829"/>
-  <text x="378" y="30" text-anchor="end" fill="#B8C9DE" font-size="13" letter-spacing="1" font-weight="600">CALL SYNCHRONIZATION</text>
-  <text x="20" y="65" text-anchor="start" font-size="21" font-weight="700">How the other phone gets updates</text>
-  <g id="poll">
-    <rect x="12" y="85" width="376" height="314" rx="12" fill="#14243A"/>
-    <text x="30" y="116" text-anchor="start" font-size="19" font-weight="700" fill="#FDB978">Before   /   Poll every second</text>
-    <path d="M30 131H370" stroke="#32455E"/>
-    <g font-weight="600">
-      <text x="68" y="158">Peer iPhone</text>
-      <text x="332" y="158">Backend</text>
-    </g>
-    <path d="M68 169V381 M332 169V381" stroke="#536E8E" stroke-width="2"/>
-    <g stroke="#FDB978" stroke-width="2">
-      <path d="M68 202H326 M68 338H326"/>
-      <path d="M332 239H74 M332 375H74" stroke-dasharray="6 4"/>
-      <path d="M68 249V317" stroke-width="4"/>
-    </g>
-    <path fill="#FDB978" d="M332 202l-10 -5v10z M68 239l10 -5v10z M332 338l-10 -5v10z M68 375l10 -5v10z"/>
-    <text x="200" y="193">POST /state</text>
-    <text x="200" y="230">Still locked</text>
-    <rect x="185" y="251" width="166" height="30" rx="7" fill="#233F61"/>
-    <text x="254" y="271" fill="#8CC2FF" font-weight="600">Access granted</text>
-    <circle cx="332" cy="266" r="4" fill="#8CC2FF"/>
-    <text x="81" y="302" text-anchor="start" fill="#FDB978">Wait for the next poll</text>
-    <text x="200" y="329">POST /state</text>
-    <text x="200" y="366">Current state · granted</text>
-  </g>
-  <g id="wait">
-    <rect x="12" y="411" width="376" height="347" rx="12" fill="#14243A"/>
-    <text x="30" y="442" text-anchor="start" font-size="19" font-weight="700" fill="#55E3CE">After   /   Wait for a change</text>
-    <path d="M30 457H370" stroke="#32455E"/>
-    <g font-weight="600">
-      <text x="68" y="484">Peer iPhone</text>
-      <text x="332" y="484">Backend</text>
-    </g>
-    <path d="M68 495V740 M332 495V740" stroke="#536E8E" stroke-width="2"/>
-    <g stroke="#55E3CE" stroke-width="2">
-      <path d="M68 528H326 M68 697H326"/>
-      <path d="M332 660H74 M332 734H74" stroke-dasharray="6 4"/>
-    </g>
-    <path fill="#55E3CE" d="M332 528l-10 -5v10z M68 660l10 -5v10z M332 697l-10 -5v10z M68 734l10 -5v10z"/>
-    <text x="200" y="519">POST /changes with version</text>
-    <text x="81" y="560" text-anchor="start" fill="#55E3CE">Request stays open</text>
-    <rect x="185" y="578" width="166" height="30" rx="7" fill="#233F61"/>
-    <text x="254" y="598" fill="#8CC2FF" font-weight="600">Access granted</text>
-    <circle cx="332" cy="593" r="4" fill="#8CC2FF"/>
-    <text x="200" y="651">204 · state changed</text>
-    <text x="200" y="688">POST /state</text>
-    <text x="200" y="725">Current state · granted</text>
-  </g>
-  <g text-anchor="start">
-    <text x="21" y="787" font-weight="600">Joining still requires a fresh grant.</text>
-    <text x="21" y="813" fill="#B8C9DE">A heartbeat checks every seven seconds.</text>
-    <text x="21" y="835" fill="#B8C9DE">The fallback polls once a second.</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="408" height="700" viewBox="0 0 408 700" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">How the second approval reaches the peer</title>
+<desc id="desc">In v0.3 the peer sleeps for one second between polls. In v0.4 the server wakes an authenticated change wait, which prompts a fresh state request. The wake response alone cannot grant access. The sequences are schematic.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrid{fill:#37444a}.sgrid{stroke:#37444a}.fgrey{fill:#bbcad0}.sgrey{stroke:#bbcad0}.fbefore{fill:#788d9a}.sbefore{stroke:#788d9a}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.flink{fill:#67817e}.slink{stroke:#67817e}.ffaint{fill:#253037}.sfaint{stroke:#253037}}</style>
+<rect width="408" height="700" rx="9" fill="#f9faf9" class="fbg"/>
+<path d="M20 350L388 350" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="20" y="34" font-size="21" fill="#596871" class="fgrey" font-weight="600" text-anchor="start">v0.3  ·  One-second polling</text>
+<text x="45" y="74" font-size="15" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Peer</text>
+<path d="M45 86L45 323" stroke="#a2b7b4" class="slink" stroke-width="1.5"/>
+<text x="359" y="74" font-size="15" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Server</text>
+<path d="M359 86L359 323" stroke="#a2b7b4" class="slink" stroke-width="1.5"/>
+<path d="M45 118.68L352.6 118.68" stroke="#596871" class="sgrey" stroke-width="1.6"/>
+<path d="M359 118.68l-8 -3.92v7.84Z" fill="#596871" class="fgrey"/>
+<text x="202" y="109.68" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">POST /state</text>
+<path d="M359 156.26L51.4 156.26" stroke="#596871" class="sgrey" stroke-width="1.6"/>
+<path d="M45 156.26l8 -3.92v7.84Z" fill="#596871" class="fgrey"/>
+<text x="202" y="147.26" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Room locked</text>
+<path d="M48 183L356 183" stroke="#a2b7b4" class="slink" stroke-width="1.4" stroke-dasharray="4 4"/>
+<rect x="106" y="169" width="192" height="28" rx="4" fill="#eef2f1" class="ffaint"/>
+<text x="202" y="188" font-size="14.5" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Second approval verified</text>
+<circle cx="359" cy="183" r="4" fill="#162b2c" class="fink"/>
+<rect x="43" y="158" width="4" height="119" fill="#99a8af" class="fbefore"/>
+<text x="59" y="236" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">Wait for the next poll</text>
+<path d="M45 283.71L352.6 283.71" stroke="#596871" class="sgrey" stroke-width="1.6"/>
+<path d="M359 283.71l-8 -3.92v7.84Z" fill="#596871" class="fgrey"/>
+<text x="202" y="274.71" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">POST /state</text>
+<path d="M359 321.3L51.4 321.3" stroke="#596871" class="sgrey" stroke-width="1.6"/>
+<path d="M45 321.3l8 -3.92v7.84Z" fill="#596871" class="fgrey"/>
+<text x="202" y="312.3" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Room access granted</text>
+<text x="20" y="384" font-size="21" fill="#007864" class="faccent" font-weight="600" text-anchor="start">v0.4  ·  Change notification</text>
+<text x="45" y="424" font-size="15" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Peer</text>
+<path d="M45 436L45 657" stroke="#a2b7b4" class="slink" stroke-width="1.5"/>
+<text x="359" y="424" font-size="15" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Server</text>
+<path d="M359 436L359 657" stroke="#a2b7b4" class="slink" stroke-width="1.5"/>
+<path d="M45 468.68L352.6 468.68" stroke="#596871" class="sgrey" stroke-width="1.6"/>
+<path d="M359 468.68l-8 -3.92v7.84Z" fill="#596871" class="fgrey"/>
+<text x="202" y="459.68" font-size="15" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">POST /changes + version</text>
+<path d="M48 533L356 533" stroke="#a2b7b4" class="slink" stroke-width="1.4" stroke-dasharray="4 4"/>
+<rect x="106" y="519" width="192" height="28" rx="4" fill="#eef2f1" class="ffaint"/>
+<text x="202" y="538" font-size="14.5" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Second approval verified</text>
+<circle cx="359" cy="533" r="4" fill="#162b2c" class="fink"/>
+<path d="M359 572.44L51.4 572.44" stroke="#007864" class="saccent" stroke-width="1.6"/>
+<path d="M45 572.44l8 -3.92v7.84Z" fill="#007864" class="faccent"/>
+<text x="202" y="563.44" font-size="15" fill="#007864" class="faccent" font-weight="400" text-anchor="middle">204  ·  State changed</text>
+<path d="M45 610.02L352.6 610.02" stroke="#007864" class="saccent" stroke-width="1.6"/>
+<path d="M359 610.02l-8 -3.92v7.84Z" fill="#007864" class="faccent"/>
+<text x="202" y="601.02" font-size="15" fill="#007864" class="faccent" font-weight="400" text-anchor="middle">POST /state</text>
+<path d="M359 647.6L51.4 647.6" stroke="#007864" class="saccent" stroke-width="1.6"/>
+<path d="M45 647.6l8 -3.92v7.84Z" fill="#007864" class="faccent"/>
+<text x="202" y="638.6" font-size="15" fill="#007864" class="faccent" font-weight="400" text-anchor="middle">Room access granted</text>
 </svg>

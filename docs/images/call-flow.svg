@@ -1,54 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="428" height="624" viewBox="0 0 428 624" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, sans-serif" text-anchor="middle" font-size="16" fill="#F4F8FF">
-  <title id="title">From signed approvals to live audio</title>
-  <desc id="desc">John and Mark sign their challenges. The backend checks both ML-DSA-65 signatures. A missing or invalid approval keeps the room locked. A restored session requires Join Audio. If microphone permission is denied, the microphone stays off. Otherwise the backend rechecks access before issuing a token to join LiveKit and publish audio.</desc>
-  <rect width="428" height="624" rx="16" fill="#0D1829"/>
-  <g fill="#14243A">
-    <rect x="16" y="18" width="190" height="62" rx="9"/>
-    <rect x="222" y="18" width="190" height="62" rx="9"/>
-    <rect x="16" y="108" width="396" height="62" rx="9"/>
-    <rect x="16" y="373" width="190" height="60" rx="9"/>
-    <rect x="16" y="472" width="396" height="60" rx="9"/>
-  </g>
-  <g fill="none" stroke="#8CC2FF" stroke-width="2">
-    <path d="M111 80V103 M317 80V103 M111 170V214 M317 170V214 M111 270V368 M111 433V467 M214 532V555"/>
-    <path d="M206 244H214V279H317V290 M317 345V357H180V368 M206 403H246"/>
-  </g>
-  <path fill="#8CC2FF" d="M105 100h12l-6 8z M311 100h12l-6 8z M105 211h12l-6 8z M311 211h12l-6 8z M105 365h12l-6 8z M174 365h12l-6 8z M105 464h12l-6 8z M208 552h12l-6 8z M311 287h12l-6 8z M243 397v12l8-6z"/>
-  <g font-weight="600">
-    <text x="111" y="45">John signs</text>
-    <text x="317" y="45">Mark signs</text>
-    <text x="214" y="134">Backend verifies both</text>
-    <text x="214" y="155">ML-DSA-65 signatures</text>
-    <text x="111" y="399">Check microphone</text>
-    <text x="111" y="420">permission</text>
-    <text x="214" y="498">Backend rechecks room access</text>
-    <text x="214" y="519">and issues a token</text>
-  </g>
-  <g fill="#B8C9DE">
-    <text x="111" y="65">his challenge</text>
-    <text x="317" y="65">his challenge</text>
-  </g>
-  <rect x="16" y="219" width="190" height="51" rx="9" fill="#123936"/>
-  <rect x="16" y="560" width="396" height="46" rx="9" fill="#123936"/>
-  <g fill="#55E3CE" font-weight="600">
-    <text x="111" y="250">Room unlocked</text>
-    <text x="214" y="589">Join LiveKit and publish audio</text>
-  </g>
-  <rect x="222" y="219" width="190" height="51" rx="9" fill="#3B2B24"/>
-  <rect x="222" y="295" width="190" height="50" rx="9" fill="#233F61"/>
-  <rect x="251" y="373" width="161" height="60" rx="9" fill="#3B2B24"/>
-  <g fill="#FDB978" font-weight="600">
-    <text x="317" y="250">Room stays locked</text>
-    <text x="331" y="399">Denied</text>
-    <text x="331" y="420">Mic stays off</text>
-  </g>
-  <g font-size="15" font-weight="500">
-    <text x="100" y="199" text-anchor="end" fill="#55E3CE">Both valid</text>
-    <text x="307" y="199" text-anchor="end" fill="#FDB978">Missing or invalid</text>
-    <text x="101" y="315" text-anchor="end" fill="#B8C9DE">Same</text>
-    <text x="101" y="334" text-anchor="end" fill="#B8C9DE">session</text>
-    <text x="317" y="315" fill="#B8C9DE">After relaunch</text>
-    <text x="317" y="335" font-weight="600">Tap Join Audio</text>
-    <text x="123" y="457" text-anchor="start" fill="#55E3CE">Allowed</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="446" viewBox="0 0 1000 446" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">Two approvals, one audio room</title>
+<desc id="desc">Each enrolled phone signs a different single-use challenge. The approval service requires both ML-DSA-65 signatures for this call. After microphone permission and a fresh check, each phone receives its own token. The two encrypted media connections terminate at LiveKit.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrey{fill:#bbcad0}.sgrey{stroke:#bbcad0}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.ftint{fill:#163930}.stint{stroke:#163930}.flink{fill:#67817e}.slink{stroke:#67817e}}</style>
+<rect width="1000" height="446" rx="14" fill="#f9faf9" class="fbg"/>
+<text x="110" y="45" font-size="23" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">John’s phone</text>
+<text x="500" y="45" font-size="23" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Approval service</text>
+<text x="890" y="45" font-size="23" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Mark’s phone</text>
+<path d="M110 72L110 388" stroke="#a2b7b4" class="slink" stroke-width="1.6" stroke-dasharray="4 5"/>
+<circle cx="110" cy="67" r="4" fill="#596871" class="fgrey"/>
+<path d="M500 72L500 331" stroke="#a2b7b4" class="slink" stroke-width="1.6" stroke-dasharray="4 5"/>
+<circle cx="500" cy="67" r="4" fill="#596871" class="fgrey"/>
+<path d="M890 72L890 388" stroke="#a2b7b4" class="slink" stroke-width="1.6" stroke-dasharray="4 5"/>
+<circle cx="890" cy="67" r="4" fill="#596871" class="fgrey"/>
+<path d="M497 105L121 105" stroke="#596871" class="sgrey" stroke-width="2"/>
+<path d="M113 105l10 -4.9v9.8Z" fill="#596871" class="fgrey"/>
+<text x="305" y="94" font-size="19" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Single-use challenge</text>
+<path d="M113 156L489 156" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M497 156l-10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="305" y="145" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">Signed approval</text>
+<path d="M113 280L489 280" stroke="#596871" class="sgrey" stroke-width="2"/>
+<path d="M497 280l-10 -4.9v9.8Z" fill="#596871" class="fgrey"/>
+<text x="305" y="269" font-size="19" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Request room access</text>
+<path d="M497 331L121 331" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M113 331l10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="305" y="320" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">60 s room token</text>
+<path d="M503 105L879 105" stroke="#596871" class="sgrey" stroke-width="2"/>
+<path d="M887 105l-10 -4.9v9.8Z" fill="#596871" class="fgrey"/>
+<text x="695" y="94" font-size="19" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Single-use challenge</text>
+<path d="M887 156L511 156" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M503 156l10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="695" y="145" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">Signed approval</text>
+<path d="M887 280L511 280" stroke="#596871" class="sgrey" stroke-width="2"/>
+<path d="M503 280l10 -4.9v9.8Z" fill="#596871" class="fgrey"/>
+<text x="695" y="269" font-size="19" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Request room access</text>
+<path d="M503 331L879 331" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M887 331l-10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="695" y="320" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">60 s room token</text>
+<rect x="277" y="176" width="446" height="50" rx="7" fill="#dbf2ea" class="ftint"/>
+<text x="500" y="208" font-size="21" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">Both ML-DSA-65 signatures required</text>
+<text x="500" y="394" font-size="23" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">LiveKit</text>
+<path d="M123 388L426 388" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M434 388l-10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<path d="M113 388l10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="273.5" y="377" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">DTLS-SRTP</text>
+<path d="M576 388L879 388" stroke="#007864" class="saccent" stroke-width="2"/>
+<path d="M887 388l-10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<path d="M566 388l10 -4.9v9.8Z" fill="#007864" class="faccent"/>
+<text x="726.5" y="377" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">DTLS-SRTP</text>
+<text x="500" y="423" font-size="17.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">LiveKit can access both audio streams.</text>
 </svg>
