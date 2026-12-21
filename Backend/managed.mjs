@@ -30,12 +30,13 @@ export function managed(root, phones, describe, initial, isReady = () => true, l
     function commandHandler(command) {
         const { action, run, launch, until } = command;
         const base = { protocol:1, boot, build, phones, ready:isReady(),
+            ...(phones ? {host:lifecycle?.bind, approval:lifecycle?.approval} : {}),
             port:lifecycle?.port, enrollment:phones?undefined:lifecycle?.enrollment, canStop:!!lifecycle };
         if (action === 'shutdown') {
             requireOK(lifecycle && command.boot===boot && isReady(),'backend-changed');
             return lifecycle.shutdown().then(drained=>({boot,drained,last}));
         }
-        if (action === 'status') return { ...base, active:active && {...active.info,...active.log.health()}, last };
+        if (action === 'status') return { ...base, callRunning:describe().running, active:active && {...active.info,...active.log.health()}, last };
         requireOK(hex(run) && hex(launch));
         if (active) requireOK(active.info.launch === launch && active.info.run === run, 'busy');
         if (action === 'mark' && active && Number.isSafeInteger(command.mark) && command.mark>0) {

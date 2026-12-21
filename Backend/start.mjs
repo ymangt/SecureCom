@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createMedia } from './media.mjs';
 import { capture } from './diagnostics.mjs';
 import { managed } from './managed.mjs';
+import { phoneProfile } from './phone-policy.mjs';
 import { createService } from './server.mjs';
 
 const phones = process.argv[2] === 'phones';
@@ -64,16 +65,13 @@ async function start() {
     if (process.versions.node !== required) throw new Error(`SecureCom requires Node ${required}. Run bash scripts/install-node.sh and use npm start.`);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const approvalDirectory = enrollmentDirectory();
-    let settings, tls;
+    let settings, tls, approval, bind = '127.0.0.1';
     if (phones) {
         try {
-            settings = JSON.parse(readFileSync(`${directory}livekit.json`, 'utf8'));
-            const url = new URL(settings.url);
-            if (url.protocol !== 'wss:' || url.username || url.password || url.search || url.hash
-                || !settings.apiKey || !settings.apiSecret) throw new Error();
-            tls = { key: readFileSync(`${directory}https-key.pem`), cert: readFileSync(`${directory}https-cert.pem`) };
+            const selection = control ? {host: process.env.SC_BIND, approval: process.env.SC_APPROVAL_ORIGIN} : undefined;
+            ({settings, tls, approval, bind} = phoneProfile(directory, port, selection));
         } catch {
-            throw new Error('Provide private/phones/livekit.json, https-key.pem, and https-cert.pem in the private phone profile directory.');
+            throw new Error('Provide private/phones deployment.json, matching livekit.json and HTTPS files. Check private address, owner and permissions.');
         }
     } else {
         const apiKey = `demo-${randomBytes(8).toString('hex')}`;
@@ -116,7 +114,7 @@ async function start() {
         process.umask(0o077);
         diagnostics = managed(control,phones,()=>diagnosticState?.() ?? {},process.env.SC_ARM,
             ()=>!!server?.listening && !stopping,
-            process.env.SC_MANAGED_BY_APP==='1' ? {port,enrollment,shutdown:()=>stop(0)} : undefined);
+            process.env.SC_MANAGED_BY_APP==='1' ? {port,enrollment,bind,approval,shutdown:()=>stop(0)} : undefined);
     } else if (process.env.SC_RUN) {
         const failed = () => console.error('Diagnostic writer unavailable. Check the private output folder.');
         try {
@@ -129,11 +127,11 @@ async function start() {
         directory: approvalDirectory, media, tls, diagnostics,
         reportCleanup: event => console.info('Media cleanup', JSON.stringify(event)),
     }));
-    server.listen(port, phones ? '0.0.0.0' : '127.0.0.1');
+    server.listen(port, bind);
     try { await once(server, 'listening'); }
     catch { throw new Error(`Could not open the approval service port ${phones ? 8788 : 8787}.`); }
     console.log(control ? "Managed service ready." : phones
-        ? 'SecureCom phone approval service on HTTPS port 8788. Leave this tab open.'
+        ? 'SecureCom phone approval service on HTTPS port ' + port + '. Leave this tab open.'
         : 'SecureCom on http://127.0.0.1:8787, with local LiveKit. Simulator profile ' + enrollment + '. Leave this tab open.');
 }
 

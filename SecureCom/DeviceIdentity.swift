@@ -4,10 +4,13 @@ import LocalAuthentication
 import Security
 
 enum IdentityError: LocalizedError, Equatable {
+    case pendingMismatch, legacyPending
     case faceIDRequired, canceled, keyUnavailable, storage
     case invalidBinding, lockedOut, biometryUnavailable, passcodeRequired, unsupportedDevice
     var errorDescription: String? {
         switch self {
+        case .pendingMismatch: "Setup is pending. Select the original person and server to retry, or ask the test operator to recover this installation."
+        case .legacyPending: "This unfinished setup has no verified destination. Ask the test operator to recover it before continuing."
         case .faceIDRequired: "Set up Face ID in Settings to approve calls."
         case .canceled: "Face ID approval canceled."
         case .keyUnavailable: "The required signing key is missing or invalid. Ask the test operator to restore this enrollment."
@@ -41,7 +44,7 @@ protocol CallIdentity {
     func checkEligibility() throws
     func enrollment() throws -> Enrollment?
     func save(_ enrollment: Enrollment) throws
-    func registrationSession() throws -> String
+    func registrationSession(server: URL, person: Person) throws -> String
     func mlDsaPublicKey() throws -> Data
     func ecdsaPublicKey() throws -> Data
     func sign(_ payload: String, includeECDSA: Bool,
@@ -116,7 +119,7 @@ struct DeviceIdentity: CallIdentity {
             guard !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
             // A pending registration can retry with the original key and session.
             if let pending = try read("approval-v2-registration") {
-                _ = try validatedSession(pending)
+                _ = try registration(pending)
                 try checkRequiredKey()
             }
             return nil
@@ -125,8 +128,13 @@ struct DeviceIdentity: CallIdentity {
               !stored.session.isEmpty, CallModel.allowedServer(stored.server) else {
             throw IdentityError.invalidBinding
         }
-        if let pending = try read("approval-v2-registration"), try validatedSession(pending) != stored.session {
-            throw IdentityError.invalidBinding
+        if let pending = try read("approval-v2-registration") {
+            // A completed legacy enrollment already contains the origin and participant.
+            if pending.count == 64 {
+                guard try validatedSession(pending) == stored.session else { throw IdentityError.invalidBinding }
+            } else {
+                try match(pending, stored)
+            }
         }
         try checkRequiredKey()
         defaults.set(true, forKey: savedEnrollmentKey)
@@ -142,28 +150,66 @@ struct DeviceIdentity: CallIdentity {
         #endif
     }
 
+    private struct RegistrationBinding: Codable {
+        let version: Int
+        let installation: String
+        let origin: String
+        let person: Person
+        let session: String
+    }
+
+    private func registration(_ data: Data) throws -> RegistrationBinding {
+        if data.count == 64 {
+            _ = try validatedSession(data)
+            throw IdentityError.legacyPending
+        }
+        guard let record = try? JSONDecoder().decode(RegistrationBinding.self, from: data),
+              record.version == 1, record.installation == (try installationID()),
+              let server = URL(string: record.origin), CallModel.allowedServer(server),
+              server.absoluteString == record.origin else { throw IdentityError.invalidBinding }
+        _ = try validatedSession(Data(record.session.utf8))
+        return record
+    }
+
+    private func match(_ data: Data, _ enrollment: Enrollment) throws {
+        let record = try registration(data)
+        guard record.origin == enrollment.server.absoluteString, record.person == enrollment.person,
+              record.session == enrollment.session else { throw IdentityError.invalidBinding }
+    }
+
     func save(_ enrollment: Enrollment) throws {
+        guard let pending = try read("approval-v2-registration") else { throw IdentityError.invalidBinding }
+        try match(pending, enrollment)
         try write(JSONEncoder().encode(enrollment), as: "approval-v2-session")
         defaults.set(true, forKey: savedEnrollmentKey)
     }
 
     private func validatedSession(_ data: Data) throws -> String {
         let session = String(decoding: data, as: UTF8.self)
-        guard session.utf8.count == 64, session.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
+        guard session.utf8.count == 64, session.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw IdentityError.invalidBinding
         }
         return session
     }
 
-    func registrationSession() throws -> String {
-        if let existing = try read("approval-v2-registration") { return try validatedSession(existing) }
+    func registrationSession(server: URL, person: Person) throws -> String {
+        guard CallModel.allowedServer(server) else { throw IdentityError.invalidBinding }
+        if let existing = try read("approval-v2-registration") {
+            let record = try registration(existing)
+            guard record.origin == server.absoluteString, record.person == person else {
+                throw IdentityError.pendingMismatch
+            }
+            return record.session
+        }
         var bytes = [UInt8](repeating: 0, count: 32)
         let result = bytes.withUnsafeMutableBytes { buffer in
             SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
         }
         guard result == errSecSuccess else { throw IdentityError.storage }
         let session = bytes.map { String(format: "%02x", $0) }.joined()
-        try write(Data(session.utf8), as: "approval-v2-registration")
+        let record = RegistrationBinding(version: 1, installation: try installationID(),
+                                         origin: server.absoluteString, person: person, session: session)
+        try write(JSONEncoder().encode(record), as: "approval-v2-registration")
         return session
     }
 

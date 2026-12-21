@@ -335,7 +335,7 @@ final class Diagnostics {
         }
         guard let issue = error as? IdentityError else { return .unknown }
         switch issue {
-        case .invalidBinding: return .invalidBinding
+        case .invalidBinding, .pendingMismatch, .legacyPending: return .invalidBinding
         case .storage: return .storage
         case .keyUnavailable: return .keyUnavailable
         case .unsupportedDevice: return .unsupportedDevice

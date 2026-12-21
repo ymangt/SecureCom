@@ -1,3 +1,4 @@
+import { phoneAdmission, phoneTransport } from './phone-policy.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID, createPublicKey, verify, createHash } from 'node:crypto';
@@ -90,9 +91,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             return enrolled.mlDsaPublicKey && enrolled.sessionHash === fingerprint;
         });
     }
-    function watch(req, res) {
+    function watch(req, res, user) {
         // One bounded wait per installation. No credentials in the URL or payload.
-        const user = authenticate(req.headers.authorization);
         if (stopping || !user || req.method !== 'POST' || req.headers['transfer-encoding']
             || Number(req.headers['content-length'] ?? 0) !== 0) {
             res.writeHead(stopping ? 503 : !user ? 401 : 400).end();
@@ -357,11 +357,16 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         return { session, ecdsaEnrolled: Boolean(ecdsaPublicKey) };
     }
 
-    async function handle(route, body, authorization, timings = [], event) {
+    function principal(route, authorization) {
+        return route === '/register' || route === '/calibrate' ? undefined : authenticate(authorization);
+    }
+    function handle(route, body, authorization, timings = [], event) {
+        return authorizedRequest(route, body, principal(route, authorization), timings, event);
+    }
+    async function authorizedRequest(route, body, user, timings, event) {
         if (stopping) fail(503, 'Service shutting down');
         if (route === '/calibrate') fail(404, 'Unknown endpoint');
         if (route === '/register') return register(body, event);
-        const user = authenticate(authorization);
         if (!user) fail(401, 'Installation not registered');
         expirePendingCall(call, event);
         event?.('auth', { slot: slot(user) });
@@ -463,10 +468,19 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         fail(404, 'Unknown endpoint');
     }
 
+    const admit = tls && phoneAdmission();
     async function respond(req, res) {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
-        if (req.url === '/changes') return watch(req, res);
+        const wait = req.url === '/changes';
+        const user = admit || wait ? principal(req.url, req.headers.authorization) : undefined;
+        if (admit && !admit(req.url, req.socket.remoteAddress, user)) {
+            // Load shedding is temporary.
+            res.writeHead(wait ? 503 : 429, {'Retry-After':'10', Connection:'close'})
+                .end('{"error":"Please retry later"}');
+            return;
+        }
+        if (req.url === '/changes') return watch(req, res, user);
         if (req.url === '/calibrate') {
             // Never enter authentication, lazy expiry or call handling, even outside capture.
             if (!diagnostics?.calibrating || req.method !== 'POST' || req.headers.authorization ||
@@ -495,7 +509,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); }
             catch { fail(400, 'Invalid JSON'); }
             if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'Invalid request');
-            result = await handle(req.url, body, req.headers.authorization, timings, event);
+            result = admit ? await authorizedRequest(req.url, body, user, timings, event)
+                : await handle(req.url, body, req.headers.authorization, timings, event);
         } catch (error) {
             res.statusCode = error.status || 500;
             const reason = {
@@ -522,7 +537,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     }
 
     const dispatch = diagnostics?.scope ? (req,res) => diagnostics.scope(()=>respond(req,res)) : respond;
-    const server = tls ? https.createServer(tls, dispatch) : http.createServer(dispatch);
+    const server = tls ? https.createServer({ ...tls, ...phoneTransport }, dispatch) : http.createServer(dispatch);
+    if (tls) server.maxConnections = 48;
     return { server, handle, shutdown, diagnosticState: () => ({
         count:pending.size, running:!!call && !call.ended, granted:!!call && !call.ended && approvedByBoth(call),
     }) };

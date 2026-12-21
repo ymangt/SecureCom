@@ -352,6 +352,117 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPhoneDeploymentRequiresExactOrigins() throws {
+        let approval = "https://calls.example.test:8788"
+        let media = "wss://media.example.test"
+        let policy = try XCTUnwrap(DeploymentPolicy(approval: approval, media: media))
+        XCTAssertTrue(policy.matchesApproval(try XCTUnwrap(URL(string: approval))))
+        XCTAssertTrue(policy.matchesMedia(media))
+        XCTAssertFalse(policy.matchesApproval(try XCTUnwrap(URL(string: "https://calls.example.test:8789"))))
+        XCTAssertFalse(policy.matchesMedia(media + ".other.test"))
+        XCTAssertFalse(policy.matchesMedia(media + ":9443"))
+        XCTAssertNil(DeploymentPolicy(approval: "https://calls.example.test", media: media))
+        for suffix in ["/", "/path", "#", "?x", ":00443", "@other.test", "/..", "%2F"] {
+            XCTAssertNil(DeploymentPolicy(approval: approval + suffix, media: media))
+            XCTAssertNil(DeploymentPolicy(approval: approval, media: media + suffix))
+        }
+        XCTAssertNil(DeploymentPolicy(approval: "", media: media))
+        XCTAssertNil(DeploymentPolicy(approval: approval, media: "ws://media.example.test"))
+        XCTAssertNil(DeploymentPolicy(approval: "http://127.0.0.1:8787", media: media))
+        XCTAssertTrue(DeploymentPolicy.allowsMedia("ws://127.0.0.1:17880"))
+        XCTAssertFalse(DeploymentPolicy.allowsMedia("ws://localhost.example.test"))
+        XCTAssertFalse(DeploymentPolicy.allowsMedia("ws://127.0.0.1@other.test"))
+    }
+
+    @MainActor
+    func testChallengeContextAndExpiry() throws {
+        let id = UUID().uuidString.lowercased()
+        let call = UUID().uuidString.lowercased()
+        let now = Date(timeIntervalSince1970: 100)
+        let payload = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(call)\nMark\n\(id)\n160000\n" + String(repeating: "_", count: 42) + "8"
+        let good = Challenge(challengeID: id, payload: payload, expires: 160000)
+        try good.validate(callID: call, person: .mark, now: now)
+        XCTAssertThrowsError(try good.validate(callID: call, person: .john, now: now))
+        XCTAssertThrowsError(try good.validate(callID: "other", person: .mark, now: now))
+        XCTAssertThrowsError(try good.validate(callID: call, person: .mark, now: now.addingTimeInterval(60)))
+        XCTAssertThrowsError(try good.validate(callID: call, person: .mark, now: now.addingTimeInterval(-10)))
+        for bad in [payload + "\n", String(payload.dropLast()) + "9", payload.replacingOccurrences(of: id, with: call),
+                    payload.replacingOccurrences(of: "160000", with: "159999"),
+                    payload.replacingOccurrences(of: "required", with: "optional")] {
+            XCTAssertThrowsError(try Challenge(challengeID: id, payload: bad, expires: 160000)
+                .validate(callID: call, person: .mark, now: now))
+        }
+    }
+
+    @MainActor
+    func testBoundRetryAfterRestartKeepsKeysAndRequiresOriginalSelection() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        func launch() -> CallModel {
+            CallModel(audio: fixture.audio, defaults: fixture.defaults,
+                      identity: DeviceIdentity(defaults: fixture.defaults, service: service),
+                      requestData: fixture.backend.response)
+        }
+        let first = launch()
+        first.person = .mark
+        first.code = "first"
+        fixture.backend.loseRegistrationResponse = true
+        await first.register()
+        XCTAssertNil(first.enrollment)
+        let next = launch()
+        next.person = .john
+        next.code = "corrected"
+        fixture.backend.loseRegistrationResponse = false
+        await next.register()
+        XCTAssertEqual(next.message, IdentityError.pendingMismatch.errorDescription)
+        XCTAssertNil(next.installationIssue)
+        next.person = .mark
+        next.serverAddress = "http://localhost:18787"
+        await next.register()
+        XCTAssertEqual(fixture.backend.registrations.count, 1)
+        next.serverAddress = first.serverAddress
+        await next.register()
+        let attempts = fixture.backend.registrations
+        XCTAssertEqual(attempts.count, 2)
+        for field in ["session","mlDsaPublicKey","ecdsaPublicKey"] {
+            XCTAssertNotNil(attempts.first?[field])
+            XCTAssertEqual(attempts.first?[field], attempts.last?[field])
+        }
+        XCTAssertEqual(attempts.last?["code"], "corrected")
+        let restored = launch()
+        XCTAssertEqual(restored.enrollment?.person, .mark)
+        XCTAssertEqual(restored.enrollment?.session, attempts.first?["session"])
+        XCTAssertEqual(restored.enrollment?.server.absoluteString, first.serverAddress)
+    }
+
+    @MainActor
+    func testLegacyPendingRequiresRecoveryAndCompletedEnrollmentStillLoads() throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
+        _ = try identity.mlDsaPublicKey()
+        let id = try XCTUnwrap(fixture.defaults.string(forKey: "installation.id"))
+        let session = String(repeating: "c", count: 64)
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        var item: [String: Any] = query
+        item[kSecAttrAccount as String] = "\(id).approval-v2-registration"
+        item[kSecValueData as String] = Data(session.utf8)
+        XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        XCTAssertThrowsError(try identity.enrollment()) { XCTAssertEqual($0 as? IdentityError, .legacyPending) }
+        XCTAssertThrowsError(try identity.registrationSession(server: server, person: .john))
+        item[kSecAttrAccount as String] = "\(id).approval-v2-session"
+        item[kSecValueData as String] = try JSONEncoder().encode(Enrollment(person: .john, server: server, session: session, ecdsaEnrolled: false))
+        XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        XCTAssertEqual(try identity.enrollment()?.person, .john)
+    }
+
+    @MainActor
     func testKeychainPreservesPendingBindingAndRejectsOrphanedAndDamagedItems() throws {
         let fixture = try CallFixture(enrolled: false)
         defer { fixture.clear() }
@@ -361,11 +472,20 @@ final class CallModelTests: XCTestCase {
         let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
         XCTAssertNil(try identity.enrollment())
         let key = try identity.mlDsaPublicKey()
-        let session = try identity.registrationSession()
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let session = try identity.registrationSession(server: server, person: .john)
         let retry = DeviceIdentity(defaults: fixture.defaults, service: service)
         XCTAssertNil(try retry.enrollment())
         XCTAssertEqual(try retry.mlDsaPublicKey(), key)
-        XCTAssertEqual(try retry.registrationSession(), session)
+        XCTAssertEqual(try retry.registrationSession(server: server, person: .john), session)
+        XCTAssertThrowsError(try retry.registrationSession(server: server, person: .mark)) {
+            XCTAssertEqual($0 as? IdentityError, .pendingMismatch)
+        }
+        let other = try XCTUnwrap(URL(string: "http://localhost:18787"))
+        XCTAssertThrowsError(try retry.registrationSession(server: other, person: .john)) {
+            XCTAssertEqual($0 as? IdentityError, .pendingMismatch)
+        }
+        XCTAssertThrowsError(try retry.save(Enrollment(person: .mark, server: server, session: session, ecdsaEnrolled: false)))
         let id = try XCTUnwrap(fixture.defaults.string(forKey: "installation.id"))
         fixture.defaults.removeObject(forKey: "installation.id")
         XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
@@ -377,7 +497,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
         XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
         XCTAssertEqual(try retry.mlDsaPublicKey(), key)
-        XCTAssertEqual(try retry.registrationSession(), session)
+        XCTAssertEqual(try retry.registrationSession(server: server, person: .john), session)
     }
 
     @MainActor
@@ -388,7 +508,9 @@ final class CallModelTests: XCTestCase {
         let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
         defer { SecItemDelete(query as CFDictionary) }
         let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
-        try identity.save(XCTUnwrap(fixture.identity.saved))
+        let server = try XCTUnwrap(fixture.identity.saved?.server)
+        let session = try identity.registrationSession(server: server, person: .john)
+        try identity.save(Enrollment(person: .john, server: server, session: session, ecdsaEnrolled: false))
         let blocked = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: identity,
                                 requestData: fixture.backend.response)
         XCTAssertEqual(blocked.installationIssue, .keyUnavailable)
@@ -773,7 +895,7 @@ final class CallModelTests: XCTestCase {
         let model = fixture.model
         let backend = fixture.backend
         model.person = .john
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = " first "
         backend.beforeRegistrationResponse = {
             XCTAssertTrue(model.busy)
@@ -791,7 +913,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(model.code, "")
         let restored = CallModel(defaults: fixture.defaults, identity: fixture.identity,
                                  requestData: backend.response)
-        XCTAssertEqual(restored.enrollment?.server.absoluteString, "https://example.test")
+        XCTAssertEqual(restored.enrollment?.server.absoluteString, "http://127.0.0.1:8787")
         XCTAssertEqual(restored.enrollment?.person, .john)
         XCTAssertEqual(restored.enrollment?.person.peer, .mark)
         XCTAssertEqual(restored.enrollment?.session, backend.registrations.first?["session"])
@@ -809,7 +931,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertTrue(fixture.backend.registrations.isEmpty)
         XCTAssertFalse(model.busy)
         model.person = .mark
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = "corrected"
         await model.register()
         XCTAssertEqual(fixture.backend.registrations.first?["code"], "corrected")
@@ -822,7 +944,7 @@ final class CallModelTests: XCTestCase {
         let fixture = try CallFixture(enrolled: false)
         defer { fixture.clear() }
         let model = fixture.model
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = "first"
         fixture.backend.loseRegistrationResponse = true
         await model.register()
@@ -1497,7 +1619,7 @@ private final class CallFixture {
         self.suite = suite
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         if enrolled {
-            identity.saved = Enrollment(person: .john, server: URL(string: "https://example.test")!,
+            identity.saved = Enrollment(person: .john, server: URL(string: "http://127.0.0.1:8787")!,
                                         session: "test-enrollment", ecdsaEnrolled: false)
         }
         model = CallModel(audio: client ?? audio, defaults: defaults, identity: identity,
@@ -1524,7 +1646,7 @@ private final class IdentityStub: CallIdentity {
         return saved
     }
     func save(_ enrollment: Enrollment) { saved = enrollment }
-    func registrationSession() -> String { "test-session" }
+    func registrationSession(server: URL, person: Person) -> String { "test-session" }
     func mlDsaPublicKey() -> Data {
         keyRequests += 1
         return Data([1])
@@ -1547,6 +1669,8 @@ private final class ApprovalServiceStub {
     var watches = 0
     var failWatch = false
     var beforeRegistrationResponse: (() async -> Void)?
+    var invalidChallenge = false
+    var mediaURL = "ws://127.0.0.1:7880"
     var loseRegistrationResponse = false
     private(set) var registrations: [[String: String]] = []
     var idle = false
@@ -1597,7 +1721,11 @@ private final class ApprovalServiceStub {
             throw URLError(.timedOut)
         case "challenge":
             challengeRequests += 1
-            body = ["challengeID": "challenge", "payload": "test", "expires": 1_000]
+            let id = UUID().uuidString.lowercased()
+            let expires = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+            let participant = invalidChallenge ? "Mark" : "John"
+            let payload = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(callID)\n\(participant)\n\(id)\n\(expires)\n" + String(repeating: "A", count: 43)
+            body = ["challengeID": id, "payload": payload, "expires": expires]
         case "approve":
             approvalRequests += 1
             await beforeApprovalResponse?()

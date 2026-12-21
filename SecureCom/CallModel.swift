@@ -87,10 +87,31 @@ nonisolated struct CallState: Decodable {
     #endif
 }
 
-private nonisolated struct Challenge: Decodable {
+nonisolated struct Challenge: Decodable {
     let challengeID: String
     let payload: String
     let expires: Int64
+
+    func validate(callID: String, person: Person, now: Date = Date()) throws {
+        let milliseconds = Int64(now.timeIntervalSince1970 * 1_000)
+        // The server issues a 60 s challenge. Allow a small clock offset on issuance only.
+        guard expires > milliseconds, expires <= milliseconds + 65_000 else {
+            throw ServiceError(error: "Challenge expired")
+        }
+        guard payload.utf8.count <= 512, UUID(uuidString: challengeID) != nil,
+              !callID.isEmpty, callID.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw ServiceError(error: "Unknown challenge")
+        }
+        let prefix = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(callID)\n\(person.rawValue)\n\(challengeID)\n\(expires)\n"
+        // A 32-byte unpadded base64url nonce has 43 characters and two zero padding bits.
+        let bytes = payload.utf8
+        guard bytes.count == prefix.utf8.count + 43, bytes.starts(with: prefix.utf8),
+              bytes.suffix(43).allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                  (48...57).contains($0) || $0 == 45 || $0 == 95 }),
+              let last = bytes.last, "AEIMQUYcgkosw048".utf8.contains(last) else {
+            throw ServiceError(error: "Unknown challenge")
+        }
+    }
 }
 private nonisolated struct Registration: Decodable {
     let session: String
@@ -117,6 +138,7 @@ private nonisolated struct ServiceError: Decodable, LocalizedError {
         case "Audio service not configured": "The audio service is unavailable."
         case "Can’t reach the audio service. Try again.": "Can’t reach the audio service. Try again."
         case Self.closureUnconfirmed: Self.closureUnconfirmed
+        case "Please retry later": "Too many requests. Wait 10 seconds and try again."
         case "Service shutting down": "The approval service is shutting down. Try again later."
         default: "The approval service did not accept the request."
         }
@@ -161,7 +183,7 @@ final class CallModel {
     #if targetEnvironment(simulator)
     var serverAddress = "http://127.0.0.1:8787"
     #else
-    var serverAddress = ""
+    let serverAddress = DeploymentPolicy.phone?.approval ?? ""
     #endif
     var person = Person.john
     var code = ""
@@ -503,7 +525,7 @@ final class CallModel {
                 "user": submittedPerson.rawValue,
                 "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
                 "mlDsaPublicKey": publicKey.base64EncodedString(),
-                "session": try identity.registrationSession()
+                "session": try identity.registrationSession(server: url, person: submittedPerson)
             ]
             if let ecdsa = try? identity.ecdsaPublicKey() {
                 body["ecdsaPublicKey"] = ecdsa.base64EncodedString()
@@ -582,6 +604,7 @@ final class CallModel {
             let background = backgroundRevision
             func stillPending() -> Bool {
                 revision == callRevision && background == backgroundRevision &&
+                    state.callID == callID && self.enrollment?.person == enrollment.person &&
                     active && !awaitingEndConfirmation && !localApprovalVerified
             }
             #if DEBUG
@@ -600,8 +623,9 @@ final class CallModel {
             }
             #endif
             try await waitForForeground()
-            guard stillPending(), hasCurrentState else { throw CancellationError() }
-            #if DEBUG
+            guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
+            try challenge.validate(callID: callID, person: enrollment.person)
+            #if DEBUG || SC_DEVELOPER_UI
             let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
             trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
             #endif
@@ -619,6 +643,7 @@ final class CallModel {
                 Diagnostics.current?.record(.revalidate, stillPending() && self.hasCurrentState && !Task.isCancelled ? .success : .stale, call:callID)
                 #endif
                 guard stillPending(), self.hasCurrentState, !Task.isCancelled else { throw CancellationError() }
+                try challenge.validate(callID: callID, person: enrollment.person)
             }) {
                 #if DEBUG
                 if stillPending() { self.recordSigningTime($0, $1) }
@@ -880,7 +905,7 @@ final class CallModel {
             #endif
             guard !Task.isCancelled, !(error is CancellationError), revision == callRevision else { return }
             if case .approve = action, background != backgroundRevision { return }
-            if case .register = action, let issue = error as? IdentityError {
+            if case .register = action, let issue = error as? IdentityError, issue != .pendingMismatch {
                 installationIssue = issue
                 return
             }
@@ -1165,18 +1190,16 @@ final class CallModel {
     }
 
     static func allowedServer(_ url: URL) -> Bool {
-        guard let host = url.host, url.user == nil, url.password == nil,
-              url.query == nil, url.fragment == nil else { return false }
-        #if targetEnvironment(simulator)
-        if url.scheme == "http", ["127.0.0.1", "localhost"].contains(host) { return true }
-        #endif
-        return url.scheme == "https"
+        DeploymentPolicy.allowsApproval(url)
     }
 
     private func userMessage(_ error: Error) -> String {
         if let error = error as? ServiceError { return error.localizedDescription }
         if let error = error as? IdentityError { return error.errorDescription ?? "Signing failed." }
-        if error is URLError { return "Can’t reach the approval server. Check the address and connection." }
+        if error is URLError {
+            return enrollment == nil ? "Can’t reach the approval server. Check the address and connection."
+                                     : "Can’t reach the approval server. Check your connection."
+        }
         return "SecureCom couldn’t complete the request."
     }
 }

@@ -3,13 +3,14 @@ import { mkdtempSync, copyFileSync, symlinkSync, writeFileSync, readFileSync, re
 import { join } from 'node:path';
 import { randomInt } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { requireOK, directory } from '../DiagnosticsCollector/private.mjs';
+import { backendBuild } from '../Backend/diagnostics.mjs';
+import { requireOK, directory, atomic } from '../DiagnosticsCollector/private.mjs';
 const root=directory(process.env.SC_LIBRARY);
 requireOK(root.startsWith('/private/tmp/') && !existsSync(join(root,'approval.sock')));
 const source=fileURLToPath(new URL('../Backend/',import.meta.url));
 const lab=mkdtempSync(join(root,'fixture-'));
 const backend=directory(join(lab,'Backend'));
-for (const file of ['start.mjs','server.mjs','media.mjs','managed.mjs','diagnostics.mjs','evidence.mjs','package.json','package-lock.json'])
+for (const file of ['start.mjs','server.mjs','media.mjs','managed.mjs','phone-policy.mjs','diagnostics.mjs','evidence.mjs','package.json','package-lock.json'])
     copyFileSync(join(source,file),join(backend,file));
 symlinkSync(join(source,'node_modules'),join(backend,'node_modules'));
 symlinkSync(fileURLToPath(new URL('../DiagnosticsCollector/',import.meta.url)),join(lab,'DiagnosticsCollector'));
@@ -30,6 +31,8 @@ const after=before.replace('    async function respond(req, res) {','    const p
     ].join('\n'));
 requireOK(after.includes('plans.shift') && after.includes('const plans='));
 writeFileSync(file,after);
+// Identify this disposable backend without recording the blind test cases.
+atomic(join(root,'fixture-build.json'),JSON.stringify({baseline:backendBuild(source),build:backendBuild(backend)}));
 Object.assign(process.env,{SC_CONTROL:root,SC_SERVICE_DIR:directory(join(root,'simulator')),SC_PORTS:'18787,17880,17882',
     SECURECOM_LIVEKIT_BIN:join(source,'private/bin/livekit-server')});
 await import(join(backend,'start.mjs'));

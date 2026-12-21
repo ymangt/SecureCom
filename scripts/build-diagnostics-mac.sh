@@ -21,7 +21,7 @@ cp "$bin/SecureComDiagnostics" "$contents/MacOS/"
 # A local development bundle runs the same simulator entry point as npm start.
 # Only the project location is embedded. Enrollment remains in Backend/private.
 printf '%s' "$root/Backend" > "$resources/project-backend.txt"
-cp Backend/{server,managed,media,start,evidence,diagnostics}.mjs Backend/package{,-lock}.json "$resources/Backend/"
+cp Backend/{server,managed,media,start,evidence,diagnostics,phone-policy}.mjs Backend/package{,-lock}.json "$resources/Backend/"
 # Install the locked production tree in staging. Never copy local extras.
 node_path=$(node -p 'process.execPath')
 printf '%s' "$node_path" > "$resources/node-path.txt"
