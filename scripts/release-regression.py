@@ -138,13 +138,13 @@ class Trial:
 
     def advance(self, phone, label):
         key = self.token(label)
-        for attempt in range(3):
+        for _ in range(3):
             version = self.wait(phone, label, 12, reserve=True)
             try:
-                # AXe's simulator tap can succeed without delivering a button
-                # action. Retry with a touch down/up only on fresh observations.
+                # Simulator tapAt can report success without delivering the tap.
+                # Use touch down/up and still require fresh UI evidence.
                 self.axe(phone, "tap", "--label", label, "--element-type", "Button",
-                         "--tap-style", "physical" if attempt else "automatic",
+                         "--tap-style", "physical",
                          "--wait-timeout", "2", "--post-delay", "0.25")
                 self.event(phone, "tapped " + label)
             except sp.SubprocessError:
@@ -152,7 +152,9 @@ class Trial:
             finally:
                 self.after[phone] = int(time.time() * 1000)
                 self.observe(phone, "release", version=version)
-            end = time.monotonic() + 9
+            # Allow a fresh read after two 4.2 s observer timeouts and their
+            # backoffs. This only bounds the wait, never the acceptance checks.
+            end = time.monotonic() + 16
             unchanged = set()
             while time.monotonic() < end:
                 hit = self.observe(phone)

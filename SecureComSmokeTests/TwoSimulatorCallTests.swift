@@ -174,6 +174,14 @@ final class TwoSimulatorCallTests: XCTestCase {
             let start = app.buttons["Start call with Mark"]
             #endif
             XCTAssertTrue(start.waitForExistence(timeout: 12), "Start with no active call")
+            // Release replaces the idle identity label with the incoming countdown.
+            // Wait for Mark's identity check, even when his runner launches later.
+            let ready = marker.appendingPathExtension("ready")
+            let peerReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                FileManager.default.fileExists(atPath: ready.path)
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [peerReady], timeout: 35), .completed,
+                           "Mark did not confirm his idle installation")
             start.tap()
             tap("Approve", in: app)
 
@@ -199,6 +207,13 @@ final class TwoSimulatorCallTests: XCTestCase {
         let rounds = managed && ProcessInfo.processInfo.environment["SC_REPEAT"] == "1" ? 2 : 1
         for round in 0..<rounds {
             let marker = try markReadyFile().appendingPathExtension(String(round))
+            #if DEBUG
+            let start = app.buttons["start-call"]
+            #else
+            let start = app.buttons["Start call with John"]
+            #endif
+            XCTAssertTrue(start.waitForExistence(timeout: 12), "Mark must be idle before John calls")
+            try Data().write(to: marker.appendingPathExtension("ready"), options: .atomic)
             expect("Required ML-DSA-65 · Verified", in: "approval-John", app: app, timeout: 45)
             expect("Required ML-DSA-65 · Pending", in: "approval-Mark", app: app)
             expect("Optional ECDSA", in: "approval-Mark", app: app)

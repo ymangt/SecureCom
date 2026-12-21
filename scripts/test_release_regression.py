@@ -30,6 +30,59 @@ class ReleaseDriverTests(unittest.TestCase):
         project.start()
         self.addCleanup(project.stop)
 
+    def drive_hangup(self, read):
+        # Replay a single launch with virtual time and the real wait/advance loop.
+        trial = object.__new__(driver.Trial)
+        trial.after = {"A": 0}
+        self.taps = []
+        self.claims = []
+        self.elapsed = 0
+
+        def tick(seconds):
+            self.elapsed += seconds
+
+        def observe(phone, operation="read", control="", version=0):
+            if operation != "read":
+                self.claims.append((operation, version))
+                return {"version": version}
+            if not self.taps:
+                return self.live(1)
+            return read(self.elapsed, len(self.taps))
+
+        trial.observe = observe
+        trial.event = lambda *_: None
+        trial.axe = lambda *args: self.taps.append(args[args.index("--tap-style") + 1])
+        with patch.object(driver.time, "monotonic", lambda: self.elapsed), patch.object(driver.time, "sleep", tick):
+            trial.advance("A", "Hang Up")
+
+    @staticmethod
+    def live(version):
+        return dict(states=["active", "live"], controls=["hangup"], version=version)
+
+    def test_hangup_survives_two_observer_timeouts_without_retapping(self):
+        # Two 4.2 s reads plus backoff can exceed nine seconds.
+        ready = dict(states=["ended", "ready"], controls=["start"], version=2)
+        self.drive_hangup(lambda elapsed, _: {} if elapsed < 10 else ready)
+        self.assertEqual(self.taps, ["physical"])
+        self.assertEqual(self.claims, [("reserve", 1), ("release", 1)])
+
+    def test_retry_requires_two_distinct_unchanged_observations(self):
+        def read(elapsed, taps):
+            if taps == 1:
+                return self.live(2 if elapsed < 1 else 3)
+            return dict(states=["ready"], controls=["start"], version=4)
+
+        self.drive_hangup(read)
+        self.assertEqual(self.taps, ["physical", "physical"])
+        self.assertEqual(self.claims[-2:], [("reserve", 3), ("release", 3)])
+
+    def test_missing_or_repeated_read_never_confirms_a_tap(self):
+        for hit in ({}, self.live(2)):
+            with self.subTest(hit=hit), self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+                self.drive_hangup(lambda *_: hit)
+            self.assertEqual(len(self.taps), 1)
+            self.assertLess(self.elapsed, 20)
+
     def test_enrollment_changes_and_missing_files(self):
         original = driver.enrollment_snapshot(self.private)
         self.assertEqual(driver.enrollment_result(original, driver.enrollment_snapshot(self.private)), "pass")
