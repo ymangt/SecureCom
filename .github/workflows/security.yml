@@ -1,0 +1,50 @@
+name: Mobile and dependency security
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  mobsfscan:
+    name: mobsfscan (iOS)
+    # Standard hosted runners are free while the repository is public.
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # mobsfscan discovers the plist by exact filename. Use a runner-only
+      # symlink so the SARIF formatter resolves it back to the tracked file.
+      - name: Expose the app plist as Info.plist
+        run: ln -s SecureCom-Info.plist Info.plist
+      - name: Check iOS sources and Info.plist
+        uses: MobSF/mobsfscan@e48f780d04c4fdd38ec07c1de3d2210513f48ecd # 1.2.0
+        with:
+          args: SecureCom "$GITHUB_WORKSPACE/Info.plist" --type ios --sarif --output mobsfscan.sarif
+      - name: Publish results even when findings fail the check
+        if: ${{ !cancelled() && hashFiles('mobsfscan.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: mobsfscan.sarif
+          category: mobsfscan-ios
+
+  osv:
+    name: OSV-Scanner (backend)
+    if: github.event.repository.visibility == 'public'
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      runs-on: ubuntu-24.04
+      scan-args: |-
+        -L
+        Backend/package-lock.json
