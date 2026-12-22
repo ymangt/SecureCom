@@ -1,11 +1,341 @@
 import Foundation
 import LocalAuthentication
 import Security
-import enum SwiftUI.ScenePhase
+import SwiftUI
+import UIKit
 import XCTest
 @testable import SecureCom
 
 final class CallModelTests: XCTestCase {
+    @MainActor
+    func testRecoveryPresentationWaitsForConfirmationWithoutRepeatingPacketUpdates() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        fixture.backend.recovering = true
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.activity = AudioActivity(attempt: attempt)
+        let track = ObjectIdentifier(fixture.audio)
+        for count in 0...1 {
+            fixture.audio.activity?.sample(microphone: true, track: track, packets: UInt64(count))
+        }
+        XCTAssertNil(call.liveAttempt)
+        XCTAssertEqual(call.subtitle, "Mic on · Confirming recovery")
+        XCTAssertTrue(call.audioDescription.contains("Mark may already hear you"))
+        let confirming = call.announcements
+        XCTAssertEqual(confirming, ["Your mic is on", "Confirming recovery"])
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 2)
+        XCTAssertEqual(call.announcements, confirming)
+        fixture.backend.awaitingAudio = []
+        await model.refresh()
+        XCTAssertEqual(call.liveAttempt, attempt)
+        XCTAssertEqual(call.newAnnouncements(previous: confirming, next: call.announcements), ["Live with Mark"])
+        XCTAssertTrue(call.newAnnouncements(previous: call.announcements, next: call.announcements).isEmpty)
+        XCTAssertEqual(fixture.backend.tokenRequests, 0)
+    }
+
+    #if targetEnvironment(simulator)
+    // Only synthetic session data. Never capture the app window or a real installation.
+    @MainActor
+    func testCallLayoutSamples() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        func render(_ name: String, width: CGFloat, height: CGFloat, type: DynamicTypeSize, scheme: ColorScheme) {
+            let view = ReleaseCallView(model: model, person: .john)
+                .environment(\.dynamicTypeSize, type)
+                .environment(\.colorScheme, scheme)
+                .frame(width: width, height: height)
+                .ignoresSafeArea()
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            window.rootViewController = host
+            window.isHidden = false
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: host.view.bounds.size, format: format).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        fixture.backend.initiator = "Mark"
+        fixture.backend.localApproved = false
+        fixture.backend.remaining = 55_000
+        await model.refresh()
+        render("Approval", width: 390, height: 760, type: .large, scheme: .light)
+        render("Large text", width: 320, height: 568, type: .accessibility3, scheme: .dark)
+        fixture.backend.localApproved = true
+        fixture.backend.remaining = nil
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.activity = AudioActivity(attempt: attempt)
+        for count in 0...1 {
+            fixture.audio.activity?.sample(microphone: true, track: ObjectIdentifier(fixture.audio), packets: UInt64(count))
+        }
+        XCTAssertTrue(model.callConnected)
+        render("Live", width: 320, height: 540, type: .large, scheme: .dark)
+        fixture.audio.activity?.pause()
+        render("Paused", width: 390, height: 760, type: .large, scheme: .light)
+        fixture.backend.ended = true
+        fixture.backend.closurePending = true
+        fixture.backend.removalPending = true
+        await model.refresh()
+        fixture.audio.stopState = .unconfirmed
+        render("Cleanup", width: 390, height: 760, type: .large, scheme: .dark)
+        XCTAssertEqual(fixture.backend.tokenRequests, 0)
+        XCTAssertEqual(fixture.backend.approvalRequests, 0)
+    }
+    #endif
+
+    @MainActor
+    func testApprovalPresentationFollowsRequiredEvidenceAndCallRevision() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        fixture.backend.initiator = "Mark"
+        fixture.backend.localApproved = false
+        await model.refresh()
+        XCTAssertEqual(call.heading, "Mark is calling")
+        XCTAssertTrue(call.approval(.mark).verified)
+        XCTAssertFalse(call.approval(.john).verified)
+        XCTAssertEqual(call.primary, .approve)
+        XCTAssertEqual(call.endTitle, "Decline")
+        fixture.identity.duringAuthentication = {
+            XCTAssertEqual(call.heading, "Approving…")
+            XCTAssertEqual(call.approval(.john).status, "Checking…")
+            fixture.backend.callID = "replacement"
+            await model.refresh()
+            XCTAssertTrue(model.busy)
+            XCTAssertFalse(model.approvalInProgress)
+            XCTAssertEqual(call.approval(.john).status, "Pending")
+        }
+        await model.approve()
+        XCTAssertFalse(model.approvalInProgress)
+        XCTAssertEqual(fixture.backend.approvalRequests, 0)
+        for result in [SignatureResult.invalid, .missing, .expired, .pending, .notChecked, .unavailable] {
+            let row = CallPresentation.Approval(owner: .john, result: .init(mlDsa: result, ecdsa: .verified),
+                                                current: true, checking: false)
+            XCTAssertEqual(row.status, result.title)
+            XCTAssertFalse(row.verified)
+        }
+        let absent = CallPresentation.Approval(owner: .mark, result: nil, current: true, checking: false)
+        XCTAssertEqual(absent.status, "Unknown")
+        XCTAssertFalse(absent.verified)
+    }
+
+    @MainActor
+    func testPresentationTracksPublicationProgressAndStaleAudioIndependently() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        await model.refresh()
+        XCTAssertEqual(call.primary, .join)
+        XCTAssertEqual(call.endTitle, "End Call")
+        XCTAssertEqual(call.notices.first, "Joining audio turns on your mic.")
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(call.microphone, .off)
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        XCTAssertEqual(call.microphone, .pending("Starting audio…"))
+        let track = ObjectIdentifier(fixture.audio)
+        let now = ContinuousClock.now
+        fixture.audio.activity = AudioActivity(attempt: attempt)
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 0, now: now)
+        XCTAssertNil(call.liveAttempt)
+        XCTAssertEqual(call.heading, "Your mic is on")
+        XCTAssertEqual(call.endTitle, "Hang Up")
+        XCTAssertEqual(model.endAction, .canceled)
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 1, now: now)
+        XCTAssertEqual(call.liveAttempt, attempt)
+        XCTAssertEqual(call.heading, "Live with Mark")
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 1, now: now + .seconds(4))
+        XCTAssertNil(call.liveAttempt)
+        XCTAssertEqual(call.endTitle, "Hang Up")
+        fixture.audio.activity?.reconnect()
+        XCTAssertEqual(call.microphone, .pending("Reconnecting audio…"))
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 2)
+        fixture.audio.activity?.sample(microphone: true, track: track, packets: 3)
+        fixture.backend.offline = true
+        await model.refresh()
+        XCTAssertNil(call.liveAttempt)
+        XCTAssertFalse(call.approval(.john).verified)
+        XCTAssertEqual(call.microphone, .published)
+        XCTAssertEqual(call.room, "Granted (last known)")
+        XCTAssertEqual(call.endTitle, "Hang Up")
+        XCTAssertTrue(call.notices.isEmpty)
+        await model.endCall()
+        XCTAssertEqual(call.endTitle, "Retry Ending Call")
+        XCTAssertNil(call.primary)
+        XCTAssertFalse(call.approval(.mark).verified)
+    }
+
+    @MainActor
+    func testPauseExplainsAutomaticRecoveryWithoutChangingIntent() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.activity = AudioActivity(attempt: attempt)
+        fixture.audio.activity?.pause()
+        XCTAssertEqual(call.microphone, .off)
+        XCTAssertTrue(call.subtitle.contains("automatically"))
+        XCTAssertTrue(call.subtitle.contains("Mark"))
+        XCTAssertEqual(call.audioDescription, "Mic off · Waiting for peer audio")
+        fixture.audio.activity?.beginPublication()
+        XCTAssertNil(call.resumeNotice)
+        XCTAssertEqual(call.microphoneAnnouncement, "Restoring microphone…")
+        fixture.audio.activity?.resume()
+        XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+        XCTAssertFalse(model.callConnected)
+        XCTAssertNil(call.resumeNotice)
+        XCTAssertEqual(model.audioAttempt, attempt)
+        XCTAssertEqual(fixture.backend.tokenRequests, 0)
+    }
+
+    @MainActor
+    func testPendingCallActionsFollowRoleAndRequiredApproval() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let call = CallPresentation(model: fixture.model, person: .john)
+        fixture.backend.localApproved = false
+        fixture.backend.peerApproved = false
+        await fixture.model.refresh()
+        XCTAssertEqual(call.endTitle, "Cancel")
+        XCTAssertEqual(call.primary, .approve)
+        XCTAssertEqual(call.subtitle, "Both must approve within one minute of each other.")
+        fixture.backend.initiator = "Mark"
+        await fixture.model.refresh()
+        XCTAssertEqual(call.endTitle, "Decline")
+        await fixture.model.approve()
+        XCTAssertTrue(call.approval(.john).verified)
+        XCTAssertEqual(call.endTitle, "Withdraw")
+        XCTAssertNil(call.primary)
+        XCTAssertEqual(call.microphone, .off)
+        fixture.backend.offline = true
+        await fixture.model.refresh()
+        XCTAssertFalse(call.approval(.john).verified)
+        XCTAssertEqual(call.endTitle, "Withdraw")
+        XCTAssertEqual(call.room, "Locked (last known)")
+    }
+
+    @MainActor
+    func testPublishedBeforePacketsKeepsCancelRequestAndRetryReason() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        fixture.audio.activity = AudioActivity(attempt: attempt)
+        fixture.audio.activity?.sample(microphone: true, track: nil, packets: nil)
+        XCTAssertEqual(call.endTitle, "Hang Up")
+        await model.endCall()
+        XCTAssertEqual(fixture.backend.endActions, ["cancel"])
+        XCTAssertEqual(call.endTitle, "Retry Ending Call")
+        XCTAssertNil(call.primary)
+        XCTAssertFalse(call.approval(.john).verified)
+        fixture.backend.confirmHangUp = true
+        await model.endCall()
+        XCTAssertEqual(fixture.backend.endActions, ["cancel", "cancel"])
+        XCTAssertEqual(call.microphone, .off)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testEndedPresentationSeparatesRevocationFromAllThreeCleanupWarnings() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let call = CallPresentation(model: fixture.model, person: .john)
+        fixture.backend.ended = true
+        fixture.backend.closurePending = true
+        fixture.backend.removalPending = true
+        fixture.audio.stopState = .unconfirmed
+        await fixture.model.refresh()
+        XCTAssertEqual(call.heading, "Call ended")
+        XCTAssertEqual(call.revocation, "Both approvals ended.")
+        fixture.backend.termination = ["reason": "canceled", "by": "Mark"]
+        await fixture.model.refresh()
+        XCTAssertEqual(call.heading, "Mark ended the call")
+        XCTAssertEqual(call.microphone, .stopping(.unconfirmed))
+        XCTAssertEqual(call.warnings.map(\.id), ["room-closure-warning", "participant-removal-warning"])
+        XCTAssertTrue(call.announcements.contains(MicrophoneStop.unconfirmed.rawValue))
+        XCTAssertTrue(call.warnings.allSatisfy { call.announcements.contains($0.text) })
+        let beforeStop = call.announcements
+        fixture.audio.stopState = nil
+        XCTAssertEqual(call.newAnnouncements(previous: beforeStop, next: call.announcements), ["Microphone off"])
+        fixture.audio.stopState = .unconfirmed
+        XCTAssertFalse(call.approval(.mark).verified)
+        fixture.backend.peerApproved = false
+        await fixture.model.refresh()
+        XCTAssertEqual(call.revocation, "Your approval was revoked.")
+        XCTAssertEqual(call.heading, "Mark canceled the call")
+        fixture.backend.localApproved = false
+        await fixture.model.refresh()
+        XCTAssertNil(call.revocation)
+        fixture.backend.peerApproved = true
+        await fixture.model.refresh()
+        XCTAssertEqual(call.revocation, "Mark’s approval was revoked.")
+    }
+
+    @MainActor
+    func testCountdownOnlyForCurrentUnmatchedApprovalAndNeverAuthorizesAudio() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        fixture.backend.localApproved = false
+        await model.refresh()
+        XCTAssertNil(call.approvalExpiry)
+        fixture.backend.remaining = 55_000
+        await model.refresh()
+        let expiry = try XCTUnwrap(call.approvalExpiry)
+        XCTAssertEqual(call.approvalCountdown(until: expiry, now: expiry - .seconds(1)), "You have 1 second left to approve")
+        XCTAssertEqual(call.approvalCountdown(until: expiry, now: expiry), "Checking approval status…")
+        XCTAssertEqual(CallPresentation.countdown(until: expiry, now: expiry - .milliseconds(1001)), "2 seconds left to approve")
+        XCTAssertEqual(CallPresentation.countdown(until: expiry, now: expiry - .milliseconds(1)), "1 second left to approve")
+        XCTAssertEqual(CallPresentation.countdown(until: expiry, now: expiry), "Checking approval status…")
+        XCTAssertEqual(call.primary, .approve)
+        XCTAssertNil(model.audioAttempt)
+        fixture.backend.offline = true
+        await model.refresh()
+        XCTAssertNil(call.approvalExpiry)
+        fixture.backend.offline = false
+        fixture.backend.remaining = 60_001
+        await model.refresh()
+        XCTAssertNil(call.approvalExpiry)
+        fixture.backend.remaining = 1000
+        fixture.backend.peerApproved = false
+        await model.refresh()
+        XCTAssertNil(call.approvalExpiry)
+        fixture.backend.localApproved = true
+        await model.refresh()
+        XCTAssertNotNil(call.approvalExpiry)
+        fixture.backend.peerApproved = true
+        await model.refresh()
+        XCTAssertNil(call.approvalExpiry)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(fixture.backend.tokenRequests, 0)
+    }
+
     #if DEBUG
     @MainActor
     func testBoundedBurstAndLateOwner() async throws {
@@ -114,7 +444,7 @@ final class CallModelTests: XCTestCase {
                         let status=try await wire.control(Health(state:"recording",build:active.build,mode:"simulator",seq:active.sequence,drops:0))
                         let command=try XCTUnwrap(status.command)
                         _ = try await wire.control(Health(state:"ack",command:command))
-                        _ = try await wire.transfer(active.epochFile,command:command)
+                        _ = try await wire.transfer(active.epochFile,command:command,consent:TransferConsent())
                         row["upload"]=now()-start
                     }
                     await active.deleteRun()
@@ -149,7 +479,7 @@ final class CallModelTests: XCTestCase {
         let url = dir.appending(path: "A-\(log.epoch).ndjson")
         let data = try Data(contentsOf: url)
         let text = String(decoding: data, as: UTF8.self)
-        for secret in ["test-enrollment", "test-room-access", "approved-call", "FAKE-SECRET", "example.test", "test-session"] {
+        for secret in ["test-enrollment", "test-room-access", "approved-call", "FAKE-SECRET", "example.test", "127.0.0.1", "test-session"] {
             XCTAssertFalse(text.contains(secret))
         }
         let events = try data.split(separator: 10).map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]) }
@@ -226,6 +556,111 @@ final class CallModelTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(kinds.firstIndex(of: "suspend")), try XCTUnwrap(kinds.lastIndex(of: "publish")))
         let owners = events.filter { ["suspend","publish","stopped"].contains($0["kind"] as? String ?? "") }
         XCTAssertEqual(Set(owners.compactMap { $0["op"] as? Int }).count, 1)
+    }
+
+    @MainActor
+    func testDiagnosticLaunchRequiresExistingEnrollmentAndExplicitPhoneConsent() async throws {
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let run = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let args = ["app", "--sc-run", run, "A", server.absoluteString]
+        let setup = CaptureRegistry()
+        setup.prepareLaunch(server: nil, args: args)
+        setup.prepareLaunch(server: server, args: args)
+        XCTAssertNil(setup.active)
+        XCTAssertNil(setup.manual)
+        let wrong = CaptureRegistry()
+        wrong.prepareLaunch(server: URL(string: "http://127.0.0.1:8788"), args: args)
+        XCTAssertNil(wrong.active)
+        XCTAssertNil(wrong.manual)
+        let phone = CaptureRegistry()
+        phone.prepareLaunch(server: server, args: args, allowSimulatorAutomation: false)
+        XCTAssertNil(phone.active)
+        XCTAssertEqual(phone.manual?.run, run)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+        phone.startManual(server: server)
+        XCTAssertNil(phone.manual)
+        let log = try XCTUnwrap(phone.active)
+        log.stop()
+        await log.drain()
+        XCTAssertFalse(log.failed)
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+    }
+
+    @MainActor
+    func testDiagnosticSimulatorLaunchAndOfflineStop() async throws {
+        #if targetEnvironment(simulator)
+        let run = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let registry = CaptureRegistry()
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        registry.prepareLaunch(server: server, args: ["app", "--sc-run", run, "A"])
+        let log = try XCTUnwrap(registry.active)
+        log.connection = "Offline · saving locally"
+        var request = URLRequest(url: server)
+        XCTAssertNotNil(log.link(&request, server: server))
+        log.stop()
+        log.stop(.remote)
+        XCTAssertNil(log.automaticTransfer)
+        XCTAssertNil(log.link(&request, server: server))
+        await log.drain()
+        XCTAssertFalse(log.failed)
+        XCTAssertEqual(log.loggingDetail, "Saved on this phone")
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        #endif
+    }
+
+    @MainActor
+    func testDiagnosticManagedTicketNeedsConsentAndMatchingServer() throws {
+        #if targetEnvironment(simulator)
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let until = Int(Date().timeIntervalSince1970 * 1000) + 60000
+        let ticket = CollectionTicket(v: 1, run: id, source: "B", epoch: id, launch: id,
+            token: id+id, pin: id+id, destination: URL(string: "https://127.0.0.1:18444")!,
+            approval: server, until: until, expires: until+900000, probes: true, recovery: false, command: nil)
+        let file = URL.temporaryDirectory.appending(path: "sc-\(id).json")
+        try JSONEncoder().encode(ticket).write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let registry = CaptureRegistry()
+        registry.prepareLaunch(server: server, args: ["app", "--sc-managed", id], allowSimulatorAutomation: false)
+        XCTAssertNil(registry.active)
+        XCTAssertNil(Diagnostics.join(ticket, server: URL(string: "http://127.0.0.1:8788")!, attached: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        #endif
+    }
+
+    @MainActor
+    func testDiagnosticLocalVetoDuringMacDrainAndAfterSend() async throws {
+        let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for attempted in [false, true] {
+            let log = try XCTUnwrap(Diagnostics(run: String(repeating: "d", count: 32), source: "B", directory: dir))
+            log.stop(.remote)
+            let permit = try XCTUnwrap(log.automaticTransfer)
+            if attempted {
+                await log.drain()
+                try permit.authorizeFile()
+            }
+            XCTAssertTrue(log.canStop)
+            log.stop()
+            log.stop()
+            XCTAssertThrowsError(try permit.authorizeFile())
+            XCTAssertFalse(log.canStop)
+            XCTAssertEqual(log.connection, attempted ? "Transfer cancelled" : "Kept locally")
+            await log.drain()
+            XCTAssertFalse(log.failed)
+            let data = try Data(contentsOf: dir.appending(path: "B-\(log.epoch).ndjson"))
+            let events = try data.split(separator: 10).map { try JSONDecoder().decode(RunEvent.self, from: Data($0)) }
+            XCTAssertEqual(events.filter { $0.kind == .end }.count, 1)
+            XCTAssertEqual(events.last?.kind, .end)
+        }
+        let complete = TransferConsent()
+        complete.finish()
+        complete.cancel()
+        XCTAssertFalse(complete.cancelled)
+        XCTAssertThrowsError(try complete.authorizeFile())
     }
 
     @MainActor
@@ -352,6 +787,141 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPhoneDeploymentRequiresExactOrigins() throws {
+        let approval = "https://calls.example.test:8788"
+        let media = "wss://media.example.test"
+        let policy = try XCTUnwrap(DeploymentPolicy(approval: approval, media: media))
+        XCTAssertTrue(policy.matchesApproval(try XCTUnwrap(URL(string: approval))))
+        XCTAssertTrue(policy.matchesMedia(media))
+        XCTAssertFalse(policy.matchesApproval(try XCTUnwrap(URL(string: "https://calls.example.test:8789"))))
+        XCTAssertFalse(policy.matchesMedia(media + ".other.test"))
+        XCTAssertFalse(policy.matchesMedia(media + ":9443"))
+        XCTAssertNil(DeploymentPolicy(approval: "https://calls.example.test", media: media))
+        for suffix in ["/", "/path", "#", "?x", ":00443", "@other.test", "/..", "%2F"] {
+            XCTAssertNil(DeploymentPolicy(approval: approval + suffix, media: media))
+            XCTAssertNil(DeploymentPolicy(approval: approval, media: media + suffix))
+        }
+        XCTAssertNil(DeploymentPolicy(approval: "", media: media))
+        XCTAssertNil(DeploymentPolicy(approval: approval, media: "ws://media.example.test"))
+        XCTAssertNil(DeploymentPolicy(approval: "http://127.0.0.1:8787", media: media))
+        XCTAssertTrue(DeploymentPolicy.allowsMedia("ws://127.0.0.1:17880"))
+        XCTAssertFalse(DeploymentPolicy.allowsMedia("ws://localhost.example.test"))
+        XCTAssertFalse(DeploymentPolicy.allowsMedia("ws://127.0.0.1@other.test"))
+    }
+
+    @MainActor
+    func testChallengeContextAndExpiry() throws {
+        let id = UUID().uuidString.lowercased()
+        let call = UUID().uuidString.lowercased()
+        let now = Date(timeIntervalSince1970: 100)
+        let payload = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(call)\nMark\n\(id)\n160000\n" + String(repeating: "_", count: 42) + "8"
+        let good = Challenge(challengeID: id, payload: payload, expires: 160000)
+        try good.validate(callID: call, person: .mark, now: now)
+        XCTAssertThrowsError(try good.validate(callID: call, person: .john, now: now))
+        XCTAssertThrowsError(try good.validate(callID: "other", person: .mark, now: now))
+        XCTAssertThrowsError(try good.validate(callID: call, person: .mark, now: now.addingTimeInterval(60)))
+        XCTAssertThrowsError(try good.validate(callID: call, person: .mark, now: now.addingTimeInterval(-10)))
+        for bad in [payload + "\n", String(payload.dropLast()) + "9", payload.replacingOccurrences(of: id, with: call),
+                    payload.replacingOccurrences(of: "160000", with: "159999"),
+                    payload.replacingOccurrences(of: "required", with: "optional")] {
+            XCTAssertThrowsError(try Challenge(challengeID: id, payload: bad, expires: 160000)
+                .validate(callID: call, person: .mark, now: now))
+        }
+    }
+
+    @MainActor
+    func testWrongChallengeNeverPromptsAndWrongMediaNeverPublishes() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        fixture.backend.localApproved = false
+        fixture.backend.invalidChallenge = true
+        fixture.identity.duringAuthentication = { XCTFail("Unexpected authentication") }
+        let model = fixture.model
+        await model.refresh()
+        await model.approve()
+        XCTAssertEqual(fixture.identity.signatures, 0)
+        XCTAssertEqual(fixture.backend.approvalRequests, 0)
+        fixture.backend.localApproved = true
+        fixture.backend.mediaURL = "ws://localhost.invalid:7880"
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(attempt)
+        XCTAssertEqual(model.audioAuthorizationIssue, .incompatible)
+        XCTAssertEqual(room.publications, 0)
+        XCTAssertFalse(model.callConnected)
+    }
+
+    @MainActor
+    func testBoundRetryAfterRestartKeepsKeysAndRequiresOriginalSelection() async throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        func launch() -> CallModel {
+            CallModel(audio: fixture.audio, defaults: fixture.defaults,
+                      identity: DeviceIdentity(defaults: fixture.defaults, service: service),
+                      requestData: fixture.backend.response)
+        }
+        let first = launch()
+        first.person = .mark
+        first.code = "first"
+        fixture.backend.loseRegistrationResponse = true
+        await first.register()
+        XCTAssertNil(first.enrollment)
+        let next = launch()
+        next.person = .john
+        next.code = "corrected"
+        fixture.backend.loseRegistrationResponse = false
+        await next.register()
+        XCTAssertEqual(next.message, IdentityError.pendingMismatch.errorDescription)
+        XCTAssertNil(next.installationIssue)
+        next.person = .mark
+        next.serverAddress = "http://localhost:18787"
+        await next.register()
+        XCTAssertEqual(fixture.backend.registrations.count, 1)
+        next.serverAddress = first.serverAddress
+        await next.register()
+        let attempts = fixture.backend.registrations
+        XCTAssertEqual(attempts.count, 2)
+        for field in ["session","mlDsaPublicKey","ecdsaPublicKey"] {
+            XCTAssertNotNil(attempts.first?[field])
+            XCTAssertEqual(attempts.first?[field], attempts.last?[field])
+        }
+        XCTAssertEqual(attempts.last?["code"], "corrected")
+        let restored = launch()
+        XCTAssertEqual(restored.enrollment?.person, .mark)
+        XCTAssertEqual(restored.enrollment?.session, attempts.first?["session"])
+        XCTAssertEqual(restored.enrollment?.server.absoluteString, first.serverAddress)
+    }
+
+    @MainActor
+    func testLegacyPendingRequiresRecoveryAndCompletedEnrollmentStillLoads() throws {
+        let fixture = try CallFixture(enrolled: false)
+        defer { fixture.clear() }
+        let service = "SecureComTests.\(UUID().uuidString)"
+        let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
+        defer { SecItemDelete(query as CFDictionary) }
+        let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
+        _ = try identity.mlDsaPublicKey()
+        let id = try XCTUnwrap(fixture.defaults.string(forKey: "installation.id"))
+        let session = String(repeating: "c", count: 64)
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        var item: [String: Any] = query
+        item[kSecAttrAccount as String] = "\(id).approval-v2-registration"
+        item[kSecValueData as String] = Data(session.utf8)
+        XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        XCTAssertThrowsError(try identity.enrollment()) { XCTAssertEqual($0 as? IdentityError, .legacyPending) }
+        XCTAssertThrowsError(try identity.registrationSession(server: server, person: .john))
+        item[kSecAttrAccount as String] = "\(id).approval-v2-session"
+        item[kSecValueData as String] = try JSONEncoder().encode(Enrollment(person: .john, server: server, session: session, ecdsaEnrolled: false))
+        XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        XCTAssertEqual(try identity.enrollment()?.person, .john)
+    }
+
+    @MainActor
     func testKeychainPreservesPendingBindingAndRejectsOrphanedAndDamagedItems() throws {
         let fixture = try CallFixture(enrolled: false)
         defer { fixture.clear() }
@@ -361,11 +931,20 @@ final class CallModelTests: XCTestCase {
         let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
         XCTAssertNil(try identity.enrollment())
         let key = try identity.mlDsaPublicKey()
-        let session = try identity.registrationSession()
+        let server = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let session = try identity.registrationSession(server: server, person: .john)
         let retry = DeviceIdentity(defaults: fixture.defaults, service: service)
         XCTAssertNil(try retry.enrollment())
         XCTAssertEqual(try retry.mlDsaPublicKey(), key)
-        XCTAssertEqual(try retry.registrationSession(), session)
+        XCTAssertEqual(try retry.registrationSession(server: server, person: .john), session)
+        XCTAssertThrowsError(try retry.registrationSession(server: server, person: .mark)) {
+            XCTAssertEqual($0 as? IdentityError, .pendingMismatch)
+        }
+        let other = try XCTUnwrap(URL(string: "http://localhost:18787"))
+        XCTAssertThrowsError(try retry.registrationSession(server: other, person: .john)) {
+            XCTAssertEqual($0 as? IdentityError, .pendingMismatch)
+        }
+        XCTAssertThrowsError(try retry.save(Enrollment(person: .mark, server: server, session: session, ecdsaEnrolled: false)))
         let id = try XCTUnwrap(fixture.defaults.string(forKey: "installation.id"))
         fixture.defaults.removeObject(forKey: "installation.id")
         XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
@@ -377,7 +956,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
         XCTAssertThrowsError(try retry.enrollment()) { XCTAssertEqual($0 as? IdentityError, .invalidBinding) }
         XCTAssertEqual(try retry.mlDsaPublicKey(), key)
-        XCTAssertEqual(try retry.registrationSession(), session)
+        XCTAssertEqual(try retry.registrationSession(server: server, person: .john), session)
     }
 
     @MainActor
@@ -388,7 +967,9 @@ final class CallModelTests: XCTestCase {
         let query = [kSecClass as String: kSecClassGenericPassword as String, kSecAttrService as String: service]
         defer { SecItemDelete(query as CFDictionary) }
         let identity = DeviceIdentity(defaults: fixture.defaults, service: service)
-        try identity.save(XCTUnwrap(fixture.identity.saved))
+        let server = try XCTUnwrap(fixture.identity.saved?.server)
+        let session = try identity.registrationSession(server: server, person: .john)
+        try identity.save(Enrollment(person: .john, server: server, session: session, ecdsaEnrolled: false))
         let blocked = CallModel(audio: fixture.audio, defaults: fixture.defaults, identity: identity,
                                 requestData: fixture.backend.response)
         XCTAssertEqual(blocked.installationIssue, .keyUnavailable)
@@ -711,9 +1292,9 @@ final class CallModelTests: XCTestCase {
         XCTAssertFalse(activity.isLive)
         activity.sample(microphone: true, track: track, packets: 31, now: now)
         XCTAssertTrue(activity.isLive)
-        activity.sample(microphone: true, track: track, packets: 31, now: now + .seconds(2))
+        activity.sample(microphone: true, track: track, packets: 31, now: now + .milliseconds(1900))
         XCTAssertTrue(activity.isLive)
-        activity.sample(microphone: true, track: track, packets: 31, now: now + .seconds(4))
+        activity.sample(microphone: true, track: track, packets: 31, now: now + .seconds(2))
         XCTAssertFalse(activity.isLive)
         XCTAssertTrue(activity.microphonePublished)
         XCTAssertFalse(activity.canRetry)
@@ -773,7 +1354,7 @@ final class CallModelTests: XCTestCase {
         let model = fixture.model
         let backend = fixture.backend
         model.person = .john
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = " first "
         backend.beforeRegistrationResponse = {
             XCTAssertTrue(model.busy)
@@ -791,7 +1372,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(model.code, "")
         let restored = CallModel(defaults: fixture.defaults, identity: fixture.identity,
                                  requestData: backend.response)
-        XCTAssertEqual(restored.enrollment?.server.absoluteString, "https://example.test")
+        XCTAssertEqual(restored.enrollment?.server.absoluteString, "http://127.0.0.1:8787")
         XCTAssertEqual(restored.enrollment?.person, .john)
         XCTAssertEqual(restored.enrollment?.person.peer, .mark)
         XCTAssertEqual(restored.enrollment?.session, backend.registrations.first?["session"])
@@ -809,7 +1390,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertTrue(fixture.backend.registrations.isEmpty)
         XCTAssertFalse(model.busy)
         model.person = .mark
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = "corrected"
         await model.register()
         XCTAssertEqual(fixture.backend.registrations.first?["code"], "corrected")
@@ -822,7 +1403,7 @@ final class CallModelTests: XCTestCase {
         let fixture = try CallFixture(enrolled: false)
         defer { fixture.clear() }
         let model = fixture.model
-        model.serverAddress = "https://example.test"
+        model.serverAddress = "http://127.0.0.1:8787"
         model.code = "first"
         fixture.backend.loseRegistrationResponse = true
         await model.register()
@@ -929,12 +1510,22 @@ final class CallModelTests: XCTestCase {
         fixture.audio.denyPermission = true
         await model.runAudio(denied)
         XCTAssertTrue(model.currentAudio?.canRetry == true)
+        let call = CallPresentation(model: model, person: .john)
+        let blocked = CallPresentation(model: model, person: .john, microphoneDenied: true)
+        XCTAssertEqual(blocked.primary, .settings)
+        XCTAssertEqual(blocked.audioDescription, "Microphone access is off.")
+        XCTAssertTrue(blocked.notices.contains(CallPresentation.settingsHelp))
+        XCTAssertEqual(blocked.endTitle, "End Call")
+        XCTAssertEqual(call.primary, .retry)
+        XCTAssertNil(call.liveAttempt)
         XCTAssertEqual(fixture.backend.tokenRequests, 0)
 
         fixture.audio.denyPermission = false
         model.retryAudio()
         let retry = try XCTUnwrap(model.audioAttempt)
         XCTAssertNotEqual(retry, denied)
+        XCTAssertNil(call.primary)
+        XCTAssertEqual(call.microphone, .pending("Starting audio…"))
         await model.runAudio(denied)
         await model.runAudio(retry)
         XCTAssertEqual(fixture.backend.tokenRequests, 1)
@@ -977,12 +1568,302 @@ final class CallModelTests: XCTestCase {
         XCTAssertFalse(model.hasReceivedState)
         XCTAssertNotNil(model.connectionIssue)
         XCTAssertEqual(model.roomAccessStatus, "Unknown")
+        let call = CallPresentation(model: model, person: .john)
+        XCTAssertNil(call.primary)
+        XCTAssertNil(call.revocation)
+        XCTAssertEqual(call.warnings.map(\.id), ["connection-issue"])
+        XCTAssertFalse(call.warnings[0].text.contains("address"))
         await model.start()
         XCTAssertEqual(fixture.backend.startRequests, 0)
         fixture.backend.offline = false
         await model.refresh()
         XCTAssertTrue(model.hasCurrentState)
         XCTAssertEqual(model.roomAccessStatus, "Granted")
+    }
+
+    @MainActor
+    func testLeaseApprovalStartsAudioWithoutAnAdditionalLookup() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        fixture.backend.localApproved = false
+        fixture.backend.returnApproval = true
+        let model = fixture.model
+        await model.refresh()
+        await model.approve()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(attempt)
+        XCTAssertTrue(model.callConnected)
+        XCTAssertEqual(fixture.backend.stateRequests, 2) // Initial and pre-signature.
+        XCTAssertEqual(fixture.backend.approvalRequests, 1)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+    }
+
+    @MainActor
+    func testLeaseExpiryDuringRestorationPreservesUnconfirmedStop() async throws {
+        let room = AudioRoomStub()
+        let time = ManualLeaseClock()
+        let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        let call = CallPresentation(model: model, person: .john)
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel(); room.resume() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.paused == true }
+        room.pauseAt = .publish
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        for count in 11...12 {
+            room.packets += 1
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.receivedPackets == UInt64(count) }
+        }
+        try await waitUntil { room.paused }
+        XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+        XCTAssertNil(fixture.backend.lastStateAudioCall)
+        room.confirmStop = false
+        time.advance(35_000)
+        try await waitUntil { room.inputBlocked }
+        XCTAssertFalse(room.capturing)
+        XCTAssertEqual(call.microphone, .stopping(.stopping))
+        room.resume()
+        await work.value
+        try await waitUntil { model.audio.stopState == .unconfirmed }
+        XCTAssertEqual(call.microphoneAnnouncement, "Microphone stop unconfirmed")
+        XCTAssertEqual(model.audioStatus, "Microphone stop unconfirmed")
+        XCTAssertNil(call.liveAttempt)
+        room.confirmStop = true
+        model.retryMicrophoneStop()
+        try await waitUntil { model.audio.stopState == nil }
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertEqual(room.publications, 2)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+    }
+
+    @MainActor
+    func testLeaseRealClockStopsInputWithoutPolling() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        let model = fixture.model
+        fixture.backend.leaseRemaining = 500
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.microphonePublished == true }
+        fixture.backend.offline = true
+        await model.refresh()
+        XCTAssertTrue(room.capturing)
+        try await waitUntil { room.inputBlocked && model.audio.stopState == nil }
+        XCTAssertFalse(room.capturing)
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertEqual(model.roomAccessStatus, "Unconfirmed")
+        XCTAssertEqual(fixture.backend.stateRequests, 2)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+    }
+
+    @MainActor
+    func testLeaseStopsLiveAudioOfflineAndRequiresDeliberateRejoin() async throws {
+        let time = ManualLeaseClock()
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.microphonePublished == true }
+        fixture.backend.offline = true
+        await model.refresh()
+        time.advance(34_999)
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.callConnected }
+        XCTAssertTrue(room.capturing)
+        time.advance(1)
+        try await waitUntil { room.inputBlocked && model.audio.stopState == nil }
+        XCTAssertFalse(room.capturing)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertTrue(CallPresentation(model: model, person: .john).warnings.contains { $0.id == "audio-authorization" })
+        XCTAssertEqual(fixture.backend.stateRequests, 2)
+        XCTAssertEqual(fixture.backend.endRequests, 0)
+        fixture.backend.offline = false
+        await model.refresh()
+        XCTAssertTrue(model.needsAudioJoin)
+        XCTAssertNil(model.audioAttempt)
+        model.joinAudio()
+        XCTAssertNotNil(model.audioAttempt)
+        XCTAssertNotEqual(model.audioAttempt, attempt)
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+    }
+
+    @MainActor
+    func testLeaseOnlyConfirmedRenewalExtendsAndCountsResponseTime() async throws {
+        let time = ManualLeaseClock()
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.microphonePublished == true }
+        time.advance(30_000)
+        fixture.backend.leaseRemaining = 8_000
+        fixture.backend.beforeStateResponse = { time.advance(2_000) }
+        await model.refresh()
+        XCTAssertEqual(fixture.backend.lastStateAudioCall, attempt.callID)
+        time.advance(3_000)
+        fixture.backend.renew = false
+        fixture.backend.leaseRemaining = 35_000
+        await model.refresh()
+        time.advance(2_999)
+        XCTAssertEqual(model.audioAttempt, attempt)
+        XCTAssertTrue(room.capturing)
+        time.advance(1)
+        try await waitUntil { room.inputBlocked }
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertEqual(room.publications, 1)
+    }
+
+    @MainActor
+    func testLeaseLateReplyAndSuspendedForegroundCannotRestoreIntent() async throws {
+        let time = ManualLeaseClock()
+        let fixture = try CallFixture(leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        fixture.backend.beforeStateResponse = { time.advance(35_000, wake: false) }
+        await model.refresh()
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        XCTAssertFalse(model.needsAudioJoin)
+        await model.refresh()
+        XCTAssertTrue(model.needsAudioJoin)
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        await model.runAudio(attempt)
+        model.sceneChanged(.background)
+        time.advance(35_000, wake: false)
+        model.sceneChanged(.active)
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        fixture.backend.ended = true
+        fixture.backend.termination = ["reason": "reconnectExpired"]
+        await model.refresh()
+        XCTAssertNil(model.audioAuthorizationIssue)
+        XCTAssertFalse(model.needsAudioJoin)
+        XCTAssertEqual(model.callHeading, "Call timed out")
+    }
+
+    @MainActor
+    func testLeaseRejectsMissingEvidenceInvalidBoundsAndDenial() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        let model = fixture.model
+        for remaining in [nil, -1, 35_001, 0] as [Int?] {
+            fixture.backend.leaseRemaining = remaining
+            await model.refresh()
+            XCTAssertEqual(model.audioAuthorizationIssue, remaining == 0 ? .expired : .incompatible)
+            model.joinAudio()
+            XCTAssertNil(model.audioAttempt)
+        }
+        fixture.backend.leaseRemaining = 35_000
+        await model.refresh()
+        model.joinAudio()
+        XCTAssertNotNil(model.audioAttempt)
+        fixture.backend.forceGrant = true
+        fixture.backend.peerApproved = false
+        await model.refresh()
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertFalse(model.needsAudioJoin)
+        XCTAssertTrue(CallPresentation(model: model, person: .john).inconsistentGrant)
+        fixture.backend.peerApproved = true
+        await model.refresh()
+        XCTAssertTrue(model.needsAudioJoin)
+        model.joinAudio()
+        fixture.backend.denyState = true
+        await model.refresh()
+        XCTAssertNil(model.audioAttempt)
+        XCTAssertEqual(model.audioAuthorizationIssue, .denied)
+        XCTAssertEqual(fixture.backend.tokenRequests, 0)
+    }
+
+    @MainActor
+    func testLeaseExpiryDuringTokenAndPublishUsesExistingStop() async throws {
+        for stage in [AudioRoomStub.Stage.token, .publish] {
+            let time = ManualLeaseClock()
+            let room = AudioRoomStub()
+            room.pauseAt = stage
+            let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+            defer { fixture.clear() }
+            let model = fixture.model
+            fixture.backend.beforeTokenResponse = { await room.reach(.token) }
+            await model.refresh()
+            model.joinAudio()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            let work = Task { await model.runAudio(attempt) }
+            try await waitUntil { room.paused }
+            time.advance(35_000)
+            try await waitUntil { room.inputBlocked }
+            XCTAssertFalse(room.capturing)
+            XCTAssertEqual(model.audio.stopState, .stopping)
+            XCTAssertEqual(model.audioStatus, "Stopping microphone…")
+            XCTAssertNil(model.audioAttempt)
+            room.resume()
+            await work.value
+            try await waitUntil { model.audio.stopState == nil }
+            XCTAssertEqual(room.publications, stage == .publish ? 1 : 0)
+            XCTAssertEqual(room.disconnects, 1)
+            XCTAssertEqual(model.audioAuthorizationIssue, .expired)
+        }
+    }
+
+    @MainActor
+    func testLeaseSessionReplacementAndOldTimerCannotStopNewCall() async throws {
+        let time = ManualLeaseClock()
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room }, leaseClock: time.clock)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.microphonePublished == true }
+        fixture.backend.sessionCurrent = false
+        await model.refresh()
+        try await waitUntil { room.inputBlocked && model.audio.stopState == nil }
+        XCTAssertEqual(model.audioAuthorizationIssue, .replaced)
+        time.advance(10_000)
+        fixture.backend.callID = "new-call"
+        await model.refresh()
+        model.joinAudio()
+        let next = try XCTUnwrap(model.audioAttempt)
+        time.advance(25_000)
+        await Task.yield()
+        XCTAssertEqual(model.audioAttempt, next)
+        fixture.backend.confirmHangUp = true
+        await model.endCall()
+        time.advance(35_000)
+        await Task.yield()
+        XCTAssertNil(model.audioAuthorizationIssue)
+        XCTAssertEqual(model.audioStatus, "Ended")
     }
 
     @MainActor
@@ -1001,6 +1882,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertEqual(model.audioAttempt, attempt)
         XCTAssertTrue(model.callConnected)
         await model.endCall()
+        XCTAssertEqual(fixture.backend.endActions, ["hangup"])
         XCTAssertTrue(model.awaitingEndConfirmation)
         XCTAssertNil(model.audioAttempt)
         XCTAssertNotNil(model.connectionIssue)
@@ -1284,6 +2166,321 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testAbsentPeerPausesAndOnlyFreshProgressCanRepublish() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let join = Task { await model.runAudio(attempt) }
+        defer { join.cancel(); room.resume() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.paused == true }
+        XCTAssertFalse(room.capturing)
+        XCTAssertEqual(CallPresentation(model: model, person: .john).microphone, .off)
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        XCTAssertFalse(room.capturing)
+        try await waitUntil { room.resumeChecks > 0 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 11 }
+        XCTAssertFalse(room.capturing)
+        let call = CallPresentation(model: model, person: .john)
+        XCTAssertEqual(call.microphone, .off)
+        room.pauseAt = .publish
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { room.paused }
+        XCTAssertTrue(room.capturing)
+        XCTAssertEqual(model.currentAudio?.paused, true)
+        XCTAssertEqual(model.currentAudio?.microphonePublished, false)
+        XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+        XCTAssertEqual(call.audioDescription, "Restoring microphone…")
+        XCTAssertEqual(call.microphoneAnnouncement, call.audioDescription)
+        XCTAssertEqual(model.audioActionStatus, "Restoring…")
+        XCTAssertNil(call.resumeNotice)
+        XCTAssertFalse(call.subtitle.contains("mic is off"))
+        XCTAssertNil(call.liveAttempt)
+        await model.refresh()
+        XCTAssertNil(fixture.backend.lastStateAudioCall, "A pending restore must not renew the audio lease")
+        let events = try await captured {
+            room.resume()
+            try await waitUntil { model.callConnected }
+            model.recordAudioRender()
+        }
+        let resumed = try XCTUnwrap(events.firstIndex { $0["kind"] as? String == "peerResume" })
+        let afterResume = events.dropFirst(resumed + 1)
+        XCTAssertFalse(afterResume.contains { $0["mic"] as? Bool == false })
+        XCTAssertTrue(afterResume.contains { $0["kind"] as? String == "render" && $0["mic"] as? Bool == true })
+        await model.refresh()
+        XCTAssertEqual(fixture.backend.lastStateAudioCall, attempt.callID)
+        XCTAssertEqual(call.microphone, .published)
+        XCTAssertEqual(call.microphoneAnnouncement, "Your mic is on")
+        XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        XCTAssertEqual(room.publications, 2)
+        room.peerPresent = false
+        room.signals.wake()
+        try await waitUntil { !room.capturing }
+        fixture.backend.ended = true
+        room.peerPresent = true
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 12 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 13 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { !model.active }
+        XCTAssertEqual(room.publications, 2)
+    }
+
+    @MainActor
+    func testHangupDuringAutomaticRestorationOverridesActivation() async throws {
+        let events = try await captured {
+            let room = AudioRoomStub()
+            let audio = CallAudio { room }
+            let fixture = try CallFixture(client: audio)
+            defer { fixture.clear() }
+            let model = fixture.model
+            let call = CallPresentation(model: model, person: .john)
+            await model.refresh()
+            model.joinAudio()
+            let attempt = try XCTUnwrap(model.audioAttempt)
+            room.pauseAt = .publish
+            let work = Task { await model.runAudio(attempt) }
+            defer { work.cancel(); room.resume() }
+            try await waitUntil { room.paused }
+            XCTAssertTrue(room.capturing)
+            XCTAssertEqual(call.microphone, .pending("Starting microphone…"))
+            XCTAssertEqual(call.microphoneAnnouncement, "Starting microphone…")
+            XCTAssertEqual(model.audioActionStatus, "Starting…")
+            XCTAssertNil(call.liveAttempt)
+            model.recordAudioRender()
+            room.resume()
+            try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+            room.peerPresent = false
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.paused == true }
+            XCTAssertEqual(call.microphone, .off)
+            model.recordAudioRender()
+            room.pauseAt = .publish
+            room.peerPresent = true
+            room.signals.wake()
+            try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+            for count in 11...12 {
+                room.packets += 1
+                room.signals.wake()
+                try await waitUntil { model.currentAudio?.receivedPackets == UInt64(count) }
+            }
+            try await waitUntil { room.paused }
+            XCTAssertTrue(room.capturing)
+            XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+            model.recordAudioRender()
+            await model.endCall()
+            try await waitUntil { room.inputBlocked }
+            XCTAssertFalse(room.capturing)
+            XCTAssertEqual(call.microphone, .stopping(.stopping))
+            XCTAssertEqual(call.microphoneAnnouncement, "Stopping microphone…")
+            room.resume()
+            await work.value
+            try await waitUntil { audio.stopState == nil }
+            XCTAssertEqual(call.microphone, .off)
+            XCTAssertNil(call.liveAttempt)
+            XCTAssertEqual(room.publications, 2)
+            XCTAssertEqual(fixture.backend.tokenRequests, 1)
+        }
+        let renders = events.filter { $0["kind"] as? String == "render" }
+        XCTAssertEqual(renders.compactMap { $0["reason"] as? String }, ["started", "automatic"])
+        XCTAssertEqual(renders.compactMap { $0["mic"] as? Bool }, [false])
+        XCTAssertFalse(events.contains { $0["kind"] as? String == "peerResume" })
+    }
+
+    @MainActor
+    func testRecoveryChecksInOnceOnMonitoringAndWaitsForPeer() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        let model = fixture.model
+        fixture.backend.recovering = true
+        await model.refresh()
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        XCTAssertNil(model.audioAttempt)
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        room.pauseAt = .publish
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { room.paused }
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        room.resume()
+        try await waitUntil { fixture.backend.checkIns == 1 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.isLive == true }
+        XCTAssertFalse(model.callConnected)
+        XCTAssertFalse(model.audioStatus.hasPrefix("Live"))
+        room.signals.wake()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(fixture.backend.checkIns, 1)
+        fixture.backend.awaitingAudio = []
+        await model.refresh()
+        XCTAssertTrue(model.callConnected)
+        fixture.backend.ended = true
+        await model.refresh()
+        XCTAssertFalse(model.callConnected)
+        try await waitUntil { !room.capturing }
+    }
+
+    @MainActor
+    func testExpiredRejoinDuringConnectionCannotPublish() async throws {
+        let room = AudioRoomStub()
+        let fixture = try CallFixture(client: CallAudio { room })
+        defer { fixture.clear() }
+        fixture.backend.recovering = true
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        room.pauseAt = .connect
+        let work = Task { await model.runAudio(attempt) }
+        try await waitUntil { room.paused }
+        fixture.backend.ended = true
+        room.resume()
+        await work.value
+        XCTAssertEqual(room.publications, 0)
+        XCTAssertEqual(fixture.backend.checkIns, 0)
+        XCTAssertNil(model.audioAttempt)
+    }
+
+    @MainActor
+    func testSilentPeerDeadlineParksInputWithoutPollingOrHangup() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.callConnected }
+        let start = ContinuousClock.now
+        try await Task.sleep(for: .milliseconds(950))
+        room.signals.wake() // Still the same count. This cannot extend the deadline.
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertTrue(room.capturing)
+        try await waitUntil { model.currentAudio?.paused == true }
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(2450))
+        XCTAssertFalse(room.capturing)
+        XCTAssertTrue(model.active)
+        XCTAssertEqual(room.publications, 1)
+    }
+
+    @MainActor
+    func testControlLossBlocksProgressAndControlReturnCannotRestoreMic() async throws {
+        let room = AudioRoomStub()
+        let audio = CallAudio { room }
+        let fixture = try CallFixture(client: audio)
+        defer { fixture.clear() }
+        let model = fixture.model
+        await model.refresh()
+        model.joinAudio()
+        let attempt = try XCTUnwrap(model.audioAttempt)
+        let work = Task { await model.runAudio(attempt) }
+        defer { work.cancel() }
+        try await waitUntil { model.currentAudio?.receivedPackets == 10 }
+        audio.peerLinkChanged(down: true, attempt: AudioAttempt(callID: "old", retry: 0))
+        XCTAssertFalse(room.signals.peerLinkDown)
+        audio.peerLinkChanged(down: true, attempt: attempt)
+        try await waitUntil { model.currentAudio?.paused == true }
+        for _ in 0..<4 {
+            room.packets += 1
+            room.signals.wake()
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(room.capturing)
+        audio.peerLinkChanged(down: false, attempt: attempt)
+        try await waitUntil { model.currentAudio?.receivedPackets == 14 }
+        XCTAssertFalse(room.capturing)
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.currentAudio?.receivedPackets == 15 }
+        XCTAssertFalse(room.capturing)
+        room.packets += 1
+        room.signals.wake()
+        try await waitUntil { model.callConnected }
+        XCTAssertEqual(room.publications, 2)
+    }
+
+    @MainActor
+    func testPauseRequiresNewReadingsOnOneStream() {
+        let owner = NSObject()
+        let id = ObjectIdentifier(owner)
+        var activity = AudioActivity(attempt: AudioAttempt(callID: "call", retry: 0))
+        activity.sample(microphone: true, track: id, packets: 10, stamp: 5, stream: "original")
+        activity.sample(microphone: true, track: id, packets: 11, stamp: 6, stream: "original")
+        XCTAssertTrue(activity.isLive)
+        activity.pause()
+        activity.sample(microphone: false, track: id, packets: 15, stamp: 6, stream: "original")
+        activity.sample(microphone: false, track: id, packets: 16, stamp: 7, stream: "original")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 18, stamp: 8, stream: "original")
+        XCTAssertFalse(activity.progressed, "one late burst on a paused track")
+        activity.sample(microphone: false, track: id, packets: 24, stamp: 110_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 25, stamp: 110_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 26, stamp: 270_000, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 27, stamp: 270_001, stream: "replacement")
+        XCTAssertFalse(activity.progressed)
+        activity.sample(microphone: false, track: id, packets: 28, stamp: 430_000, stream: "replacement")
+        XCTAssertTrue(activity.progressed)
+        XCTAssertFalse(activity.isLive)
+        XCTAssertTrue(activity.paused)
+    }
+
+    @MainActor
+    func testOlderStreamReadingMustProveForwardProgress() async throws {
+        let fixture = try CallFixture()
+        defer { fixture.clear() }
+        await fixture.model.refresh()
+        fixture.model.joinAudio()
+        let attempt = try XCTUnwrap(fixture.model.audioAttempt)
+        for prior in [PacketReading(count: 3, stamp: 20), .init(count: 6, stamp: 19),
+                      .init(count: 5, stamp: 19), .init(count: 2, stamp: 19)] {
+            var activity = AudioActivity(attempt: attempt)
+            activity.sample(microphone: true, track: ObjectIdentifier(fixture.audio), packets: 5,
+                            stamp: 20, previous: prior)
+            XCTAssertEqual(activity.isLive, prior.count == 2)
+        }
+    }
+
+    #if DEBUG
+    @MainActor
+    func testSampleFilterPreservesChangesNewCaptureAndHeartbeats() {
+        var filter = SampleFilter<Int>()
+        let now = ContinuousClock.now
+        XCTAssertTrue(filter.accepts(1, epoch: "first", now: now))
+        XCTAssertFalse(filter.accepts(1, epoch: "first", now: now + .seconds(1)))
+        XCTAssertTrue(filter.accepts(1, epoch: "first", now: now + .seconds(2)))
+        XCTAssertTrue(filter.accepts(2, epoch: "first", now: now + .seconds(2)))
+        XCTAssertTrue(filter.accepts(2, epoch: "next", now: now + .seconds(2)))
+    }
+    #endif
+
+    @MainActor
     func testRoomClosureStopsInputAndOnlyOffersRetryForAnActiveCall() async throws {
         for ended in [true, false] {
             let room = AudioRoomStub()
@@ -1328,6 +2525,7 @@ final class CallModelTests: XCTestCase {
             catch { XCTFail("Local cleanup waited for hang-up confirmation") }
             XCTAssertFalse(room.capturing)
             XCTAssertTrue(model.awaitingEndConfirmation)
+            XCTAssertEqual(room.muteRequests, 1)
             XCTAssertEqual(room.disconnects, 1)
         }
         await model.endCall()
@@ -1392,6 +2590,9 @@ final class CallModelTests: XCTestCase {
         let attempt = try XCTUnwrap(model.audioAttempt)
         await model.runAudio(attempt)
         try await waitUntil { audio.stopState == .unconfirmed }
+        let call = CallPresentation(model: model, person: .john)
+        XCTAssertEqual(call.microphone, .stopping(.unconfirmed))
+        XCTAssertEqual(call.microphoneAnnouncement, MicrophoneStop.unconfirmed.rawValue)
         XCTAssertFalse(room.capturing)
         room.confirmStop = true
         model.retryMicrophoneStop()
@@ -1484,6 +2685,31 @@ final class CallModelTests: XCTestCase {
 }
 
 @MainActor
+private final class ManualLeaseClock {
+    private var instant = ContinuousClock.now
+    private var waits: [UUID: (ContinuousClock.Instant, AsyncStream<Void>.Continuation)] = [:]
+
+    var clock: AudioLeaseClock {
+        AudioLeaseClock(now: { self.instant }, sleepUntil: { deadline in
+            guard deadline > self.instant else { return }
+            let id = UUID()
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            self.waits[id] = (deadline, continuation)
+            defer { self.waits[id] = nil }
+            for await _ in stream {}
+            try Task.checkCancellation()
+        })
+    }
+
+    func advance(_ milliseconds: Int, wake: Bool = true) {
+        instant += .milliseconds(milliseconds)
+        if wake {
+            for (deadline, continuation) in waits.values where instant >= deadline { continuation.finish() }
+        }
+    }
+}
+
+@MainActor
 private final class CallFixture {
     private let suite: String
     let defaults: UserDefaults
@@ -1492,16 +2718,17 @@ private final class CallFixture {
     let identity = IdentityStub()
     let model: CallModel
 
-    init(enrolled: Bool = true, client: (any CallAudioClient)? = nil) throws {
+    init(enrolled: Bool = true, client: (any CallAudioClient)? = nil,
+         leaseClock: AudioLeaseClock? = nil) throws {
         let suite = "SecureComTests.\(UUID().uuidString)"
         self.suite = suite
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         if enrolled {
-            identity.saved = Enrollment(person: .john, server: URL(string: "https://example.test")!,
+            identity.saved = Enrollment(person: .john, server: URL(string: "http://127.0.0.1:8787")!,
                                         session: "test-enrollment", ecdsaEnrolled: false)
         }
-        model = CallModel(audio: client ?? audio, defaults: defaults, identity: identity,
-                          requestData: backend.response)
+        model = CallModel(audio: client ?? audio, defaults: defaults, leaseClock: leaseClock ?? AudioLeaseClock(),
+                          identity: identity, requestData: backend.response)
     }
 
     func clear() { defaults.removePersistentDomain(forName: suite) }
@@ -1524,7 +2751,7 @@ private final class IdentityStub: CallIdentity {
         return saved
     }
     func save(_ enrollment: Enrollment) { saved = enrollment }
-    func registrationSession() -> String { "test-session" }
+    func registrationSession(server: URL, person: Person) -> String { "test-session" }
     func mlDsaPublicKey() -> Data {
         keyRequests += 1
         return Data([1])
@@ -1547,6 +2774,8 @@ private final class ApprovalServiceStub {
     var watches = 0
     var failWatch = false
     var beforeRegistrationResponse: (() async -> Void)?
+    var invalidChallenge = false
+    var mediaURL = "ws://127.0.0.1:7880"
     var loseRegistrationResponse = false
     private(set) var registrations: [[String: String]] = []
     var idle = false
@@ -1555,7 +2784,15 @@ private final class ApprovalServiceStub {
     var offline = false
     var localApproved = true
     var peerApproved = true
+    var remaining: Int?
+    var leaseRemaining: Int? = 35_000
+    var sessionCurrent = true
+    var renew = true
+    var forceGrant = false
+    var denyState = false
+    var termination: [String: String]?
     var rejectApproval = false
+    var returnApproval = false
     var rejectionDetail = "ML-DSA-65 signature rejected"
     var failClosure = false
     var closurePending: Bool?
@@ -1564,6 +2801,10 @@ private final class ApprovalServiceStub {
     var ended = false
     var confirmHangUp = false
     // One-shot hooks allow an intervening action while the captured response is pending.
+    var recovering = false
+    var awaitingAudio = ["John", "Mark"]
+    var checkIns = 0
+    private(set) var lastStateAudioCall: String?
     var beforeTokenResponse: (() async -> Void)?
     var beforeApprovalResponse: (() async -> Void)?
     private(set) var approvalRequests = 0
@@ -1572,6 +2813,7 @@ private final class ApprovalServiceStub {
     var beforeStateResponse: (() async -> Void)?
     var beforeHangUpResponse: (() async -> Void)?
     private(set) var endRequests = 0
+    private(set) var endActions: [String] = []
     private(set) var tokenRequests = 0
 
     func response(_ request: URLRequest) async throws -> (Data, URLResponse) {
@@ -1597,8 +2839,13 @@ private final class ApprovalServiceStub {
             throw URLError(.timedOut)
         case "challenge":
             challengeRequests += 1
-            body = ["challengeID": "challenge", "payload": "test", "expires": 1_000]
+            let id = UUID().uuidString.lowercased()
+            let expires = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+            let participant = invalidChallenge ? "Mark" : "John"
+            let payload = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(callID)\n\(participant)\n\(id)\n\(expires)\n" + String(repeating: "A", count: 43)
+            body = ["challengeID": id, "payload": payload, "expires": expires]
         case "approve":
+            XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: XCTUnwrap(request.httpBody))["audioLease"], "v2")
             approvalRequests += 1
             await beforeApprovalResponse?()
             if rejectApproval {
@@ -1606,7 +2853,8 @@ private final class ApprovalServiceStub {
                 body = ["error": rejectionDetail]
             } else {
                 localApproved = true
-                throw URLError(.timedOut)
+                guard returnApproval else { throw URLError(.timedOut) }
+                body = state
             }
         case "register":
             let registration = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
@@ -1618,6 +2866,8 @@ private final class ApprovalServiceStub {
             body = ["session": try XCTUnwrap(registration["session"]), "ecdsaEnrolled": true]
         case "hangup":
             endRequests += 1
+            let submission = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
+            endActions.append(try XCTUnwrap(submission["action"]))
             let pending = beforeHangUpResponse
             beforeHangUpResponse = nil
             await pending?()
@@ -1630,17 +2880,43 @@ private final class ApprovalServiceStub {
             guard confirmHangUp else { throw URLError(.notConnectedToInternet) }
             ended = true
             body = state
+        case "presence":
+            try await Task.sleep(for: .seconds(20))
+            throw URLError(.timedOut)
         case "state":
+            let fields = try JSONDecoder().decode([String:String].self, from: XCTUnwrap(request.httpBody))
+            lastStateAudioCall = fields["audioCall"]
+            if recovering, lastStateAudioCall == callID && fields["recoveryID"] == "recovery" && fields["audioSession"] != nil {
+                checkIns += 1
+                awaitingAudio.removeAll { $0 == "John" }
+            }
             stateRequests += 1
             if offline { throw URLError(.notConnectedToInternet) }
-            body = state
+            if denyState {
+                status = 401
+                body = ["error": "Installation not registered"]
+                break
+            }
+            var snapshot = state
+            if fields["audioSession"] != nil {
+                snapshot["audioSessionCurrent"] = sessionCurrent
+                snapshot["audioLeaseRenewed"] = renew && sessionCurrent && lastStateAudioCall == callID
+                    && (!recovering || fields["recoveryID"] == "recovery")
+            }
+            body = snapshot
             let pending = beforeStateResponse
             beforeStateResponse = nil
             await pending?()
         case "token":
             tokenRequests += 1
             await beforeTokenResponse?()
-            body = ["url": "wss://example.test", "token": "test-room-access"]
+            var access = ["url": mediaURL, "token": "test-room-access"]
+            XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: XCTUnwrap(request.httpBody))["audioLease"], "v2")
+            access["presenceID"] = UUID().uuidString
+            if recovering {
+                access["recoveryID"] = "recovery"
+            }
+            body = access
         default:
             XCTFail("Unexpected approval service request")
             throw URLError(.unsupportedURL)
@@ -1655,9 +2931,16 @@ private final class ApprovalServiceStub {
         let pending = ["mlDsa": "pending", "ecdsa": "pending"]
         var snapshot: [String: Any] = [
             "callID": callID, "initiator": initiator, "ended": ended,
-            "roomAccess": !ended && localApproved && peerApproved,
+            "roomAccess": forceGrant || (!ended && localApproved && peerApproved),
             "results": ["John": localApproved ? verified : pending, "Mark": peerApproved ? verified : pending]
         ]
+        if recovering {
+            snapshot["recoveryID"] = "recovery"
+            snapshot["awaitingAudio"] = awaitingAudio
+        }
+        if !ended && localApproved && peerApproved { snapshot["audioLeaseRemainingMs"] = leaseRemaining }
+        snapshot["approvalRemainingMs"] = remaining
+        snapshot["termination"] = termination
         snapshot["roomClosurePending"] = closurePending
         snapshot["participantRemovalPending"] = removalPending
         return snapshot
@@ -1733,9 +3016,18 @@ private final class AudioRoomStub: AudioRoom {
 
     let signals = RoomSignals()
     var closed = false
+    var peerPresent = true
+    var packets: UInt64 = 10
+    private var sampleTime: Double = 0
+    private(set) var resumeChecks = 0
+    private(set) var muteRequests = 0
+    func pauseInput() async throws { capturing = false }
+    func prepareResume() async throws { resumeChecks += 1 }
+    func blockTransmission() async -> Bool { muteRequests += 1; return true }
     var sample: AudioRoomSample {
         if closed { return .disconnected }
-        return .connected(microphone: capturing, track: ObjectIdentifier(self), packets: 10)
+        sampleTime += 160_000
+        return .connected(microphone: capturing, track: ObjectIdentifier(self), packets: packets, stamp: sampleTime)
     }
 
     func suspendCapture() async {

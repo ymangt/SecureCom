@@ -5,6 +5,7 @@ extension Evidence {
   var countMatches: Bool { count == highlights.calls.count }
   var coverageNote: String? {
     if highlights.sources.isEmpty { return "No logs could be verified. Check Participants for recovery options." }
+    if coverage == "external" { return "Standard Release · Backend and Mac observations only. Phone logs are off by design." }
     if !highlights.missing.isEmpty { return "Missing logs from " + highlights.missing.joined(separator: " and ") + ". Some events may be missing." }
     if coverage != "complete" { return "Some activity may be missing. Check Participants for log details." }
     return nil
@@ -41,6 +42,7 @@ struct ReportOverview: View {
           metric("Logs available", "\(highlights.sources.count) of 3")
         }.fixedSize(horizontal: false, vertical: true).padding(14).reportPanel()
 
+        if let build = report.variant { Text(build.label).font(.headline) }
         if let note = report.coverageNote {
           Label(note, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         }

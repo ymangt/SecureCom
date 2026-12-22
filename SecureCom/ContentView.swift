@@ -1,7 +1,7 @@
 import SwiftUI
 import AVFAudio
 
-private struct MicrophoneReadiness: View {
+struct MicrophoneReadiness: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
     @State private var permission = AVAudioApplication.shared.recordPermission
@@ -12,30 +12,38 @@ private struct MicrophoneReadiness: View {
             if permission != .granted {
                 Section {
                     if permission == .denied {
-                        Button("Open Microphone Settings") {
+                        Button("Open Settings") {
                             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                         }
+                        .frame(minHeight: 44)
+                        .accessibilityHint(CallPresentation.settingsHelp)
                     } else {
-                        Button("Enable Microphone") {
+                        Button("Allow Microphone Access") {
                             requesting = true
                             Task {
-                                #if DEBUG
+                                #if DEBUG || SC_CAPTURE
                                 let logging = Diagnostics.current
                                 logging?.record(.readiness, .started)
                                 #endif
                                 _ = await AVAudioApplication.requestRecordPermission()
                                 permission = AVAudioApplication.shared.recordPermission
-                                #if DEBUG
+                                #if DEBUG || SC_CAPTURE
                                 logging?.record(.readiness, permission == .granted ? .success : .denied)
                                 #endif
                                 requesting = false
                             }
                         }
+                        .frame(minHeight: 44)
+                        .accessibilityHint("Asks for permission. Audio stays off.")
                         .disabled(requesting)
                         .accessibilityIdentifier("prepare-microphone")
                     }
                 } footer: {
-                    Text("Allow microphone access now to avoid a prompt during your first call. Your microphone stays off until you both approve.")
+                    if permission == .denied {
+                        Text("Microphone access is off. \(CallPresentation.settingsHelp)")
+                    } else {
+                        Text("You can also allow access during your first call. Granting permission doesn’t start audio.")
+                    }
                 }
             }
         }
@@ -62,7 +70,10 @@ struct ContentView: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
     }
 
-    #if DEBUG
+    #if DEBUG || SC_DEVELOPER_UI
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+    @State private var microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
     @State private var showsLogs = false
     @Environment(\.verticalSizeClass) private var heightClass
     private var scrollLogStatus: Bool { heightClass == .compact || typeSize.isAccessibilitySize }
@@ -70,62 +81,99 @@ struct ContentView: View {
     #endif
 
     var body: some View {
+        Group {
+            #if DEBUG || SC_DEVELOPER_UI
+            installationForm
+            #else
+            if let enrollment = model.enrollment {
+                ReleaseCallView(model: model, person: enrollment.person)
+            } else {
+                installationForm
+            }
+            #endif
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            #if DEBUG || SC_CAPTURE
+            Diagnostics.current?.record(.unlock)
+            #endif
+            model.checkInstallation()
+        }
+    }
+
+    private var installationForm: some View {
         NavigationStack {
             Form {
-                #if DEBUG
+                #if DEBUG || SC_DEVELOPER_UI
                 if scrollLogStatus, let log = Diagnostics.current {
                     CaptureStatus(log: log)
                 }
-                #endif
                 if let enrollment = model.enrollment {
                     callSections(enrollment)
                     if !model.active && !model.busy { MicrophoneReadiness() }
-                } else if let issue = model.installationIssue {
+                }
+                #endif
+                if let issue = model.installationIssue, model.enrollment == nil {
                     Section("Installation unavailable") {
                         Label(issue.localizedDescription, systemImage: "exclamationmark.triangle")
                             .accessibilityIdentifier("installation-issue")
                         if issue != .unsupportedDevice {
                             Button("Retry", action: model.checkInstallation)
+                                .accessibilityHint("Checks this phone’s existing installation again.")
                         }
                     }
-                } else {
+                } else if model.enrollment == nil {
                     setupSection
                 }
 
-                if let message = model.message {
-                    Section {
-                        Label(message, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(warningRed)
-                            .accessibilityIdentifier("call-error")
-                    }
+                if model.enrollment != nil, let message = model.message {
+                    Section { errorLabel(message) }
                 }
 
-                #if DEBUG
+                #if DEBUG || SC_DEVELOPER_UI
                 if model.enrollment != nil {
                     RecentCallActivity(trace: model.trace) { showsFullTrace = true }
                 }
                 #endif
             }
+            .onChange(of: model.message) { _, message in
+                if let message { AccessibilityNotification.Announcement(message).post() }
+            }
             .scrollDismissesKeyboard(.interactively)
             .listSectionSpacing(12)
             .tint(colorScheme == .dark ? Color.cyan : actionBlue)
+            #if DEBUG && !targetEnvironment(simulator)
+            .navigationTitle("SecureCom · Developer")
+            #else
             .navigationTitle("SecureCom")
+            #endif
             .navigationBarTitleDisplayMode(.inline)
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                #if DEBUG
-                Diagnostics.current?.record(.unlock)
-                #endif
-                model.checkInstallation()
+            #if DEBUG || SC_DEVELOPER_UI
+            .onChange(of: phase) {
+                if phase == .active { microphoneDenied = AVAudioApplication.shared.recordPermission == .denied }
             }
-            #if DEBUG
+            .onChange(of: model.currentAudio?.canRetry) {
+                microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
+            }
             .toolbar {
+                if let log = Diagnostics.current, log.canStop {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { log.stop() } label: {
+                            let label = Label(log.closing ? "Cancel transfer" : "Stop logging", systemImage: "stop.circle.fill")
+                            if typeSize >= .xxLarge { label.labelStyle(.iconOnly) }
+                            else { label.labelStyle(.titleAndIcon) }
+                        }
+                        .tint(warningRed)
+                        .accessibilityHint("Stops this phone’s log and cancels any pending transfer. Your call continues.")
+                        .accessibilityIdentifier("capture-stop-now")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Logs") { showsLogs = true }
                         .accessibilityHint("View diagnostic logs and manage phone copies.")
                         .accessibilityIdentifier("diagnostic-library")
                 }
             }
-            .sheet(isPresented: $showsLogs) { CaptureLibrary() }
+            .sheet(isPresented: $showsLogs) { CaptureLibrary(enrolledServer: model.enrollment?.server) }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !scrollLogStatus, let log = Diagnostics.current {
                     CaptureStatus(log: log)
@@ -135,12 +183,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: model.callHeading + model.audioStatus, initial: true) {
-                Diagnostics.current?.record(.render, call: model.state.callID) {
-                    $0.fresh = model.hasCurrentState
-                    $0.live = model.callConnected
-                    $0.mic = model.currentAudio?.microphonePublished
-                    $0.state(model.state, person: model.enrollment?.person)
-                }
+                model.recordAudioRender()
             }
             .sheet(isPresented: $showsFullTrace) {
                 FullCallTrace(trace: model.trace)
@@ -149,60 +192,101 @@ struct ContentView: View {
         }
     }
 
+    private func errorLabel(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.circle")
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(warningRed)
+            .accessibilityIdentifier("call-error")
+    }
+
     @ViewBuilder
     private var setupSection: some View {
         @Bindable var model = model
-        Section("Set up this installation") {
+        let missingServer = model.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let participant = Picker("Who is using this phone?", selection: $model.person) {
+            ForEach(Person.allCases) { person in
+                Text(person.rawValue).tag(person)
+            }
+        }.disabled(model.busy)
+        Section("Set up SecureCom") {
             Label(DeviceIdentity.requirements, systemImage: "key.horizontal")
                 .font(.subheadline)
                 .foregroundStyle(.primary.opacity(0.78))
                 .accessibilityIdentifier("signing-requirements")
-            Picker("Test user", selection: $model.person) {
-                ForEach(Person.allCases) { person in
-                    Text(person.rawValue).tag(person)
+            if typeSize >= .xxLarge {
+                participant.pickerStyle(.inline)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Who is using this phone?").font(.subheadline.weight(.medium)).accessibilityHidden(true)
+                    participant.pickerStyle(.segmented).frame(minHeight: 44)
                 }
             }
-            .pickerStyle(.segmented)
-            .disabled(model.busy)
             VStack(alignment: .leading, spacing: 5) {
                 Text("Approval server").font(.subheadline.weight(.medium)).accessibilityHidden(true)
+                #if targetEnvironment(simulator)
                 TextField("Server URL", text: $model.serverAddress)
                     .accessibilityLabel("Approval server")
+                    .frame(minHeight: 44)
                     .disabled(model.busy)
                     .keyboardType(.URL)
                     .textContentType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                #else
+                if let server = DeploymentPolicy.phone?.approval {
+                    Text(server)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Approval server, configured by this build")
+                        .accessibilityValue(server)
+                    Text("Fixed for this build. Check the address with the test operator before entering your code.")
+                        .font(.footnote)
+                } else {
+                    Label("Server settings missing. Ask the test operator for a build with approval and audio servers configured.",
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(warningRed)
+                        .accessibilityIdentifier("deployment-missing")
+                }
+                #endif
             }
             VStack(alignment: .leading, spacing: 5) {
                 Text("One-time setup code").font(.subheadline.weight(.medium)).accessibilityHidden(true)
                 SecureField("Enter code", text: $model.code)
+                    .privacySensitive()
+                    .frame(minHeight: 44)
                     .accessibilityLabel("One-time setup code")
-                    .disabled(model.busy)
+                    .accessibilityHint("Enter the code for \(model.person.rawValue).")
+                    .disabled(model.busy || missingServer)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("setup-code")
+                Text("Use the code your server administrator provided for \(model.person.rawValue).")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
+            if let message = model.message { errorLabel(message) }
             Button {
-                #if DEBUG
+                #if DEBUG || SC_CAPTURE
                 Diagnostics.current?.record(.tap, .register, call: model.state.callID)
                 #endif
                 Task { await model.register() }
             } label: {
-                actionLabel("Register installation")
+                actionLabel(model.busy ? "Setting up…" : "Complete Setup")
             }
             .buttonStyle(.borderedProminent).tint(actionBlue)
-            .disabled(model.code.isEmpty || model.busy)
+            .accessibilityHint("Enrolls this phone as \(model.person.rawValue).")
+            .disabled(model.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || missingServer || model.busy)
         }
-        #if DEBUG
+        #if DEBUG || SC_DEVELOPER_UI
         Section {
             Button("Full Trace") { showsFullTrace = true }
         }
         #endif
     }
 
+    #if DEBUG || SC_DEVELOPER_UI
     @ViewBuilder
     private func callSections(_ enrollment: Enrollment) -> some View {
+        let call = CallPresentation(model: model, person: enrollment.person, microphoneDenied: microphoneDenied)
         Section {
             rowLayout {
                 Text("You · \(enrollment.person.rawValue)")
@@ -233,8 +317,8 @@ struct ContentView: View {
                         .font(.title3.bold())
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("call-heading")
-                    if model.state.ended {
-                        Text("Call approvals revoked")
+                    if let revocation = call.revocation {
+                        Text(revocation)
                             .font(.subheadline)
                             .accessibilityIdentifier("call-approvals-revoked")
                     }
@@ -252,8 +336,12 @@ struct ContentView: View {
                 if model.audio.stopState == .unconfirmed {
                     Button("Retry microphone stop", action: model.retryMicrophoneStop)
                 }
-                callActions(enrollment)
-                if model.active && model.endAction == .canceled && !model.awaitingEndConfirmation {
+                if let notice = call.resumeNotice { Text(notice) }
+                if call.primary != nil {
+                    ForEach(call.notices, id: \.self) { Text($0).font(.subheadline) }
+                }
+                callActions(enrollment, call: call)
+                if model.active && call.endTitle == CallEndReason.canceled.actionTitle {
                     Text("Cancel ends the call for both of you.")
                         .font(.footnote)
                 }
@@ -278,7 +366,7 @@ struct ContentView: View {
                 Label("Audio participant removal unconfirmed", systemImage: "exclamationmark.triangle")
                     .accessibilityIdentifier("participant-removal-warning")
             }
-            #if DEBUG && targetEnvironment(simulator)
+            #if targetEnvironment(simulator)
             LabeledContent(
                 "Audio packets received",
                 value: model.audioAttempt == nil ? "—" : (model.currentAudio?.receivedPackets ?? 0).formatted()
@@ -324,7 +412,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func callActions(_ enrollment: Enrollment) -> some View {
+    private func callActions(_ enrollment: Enrollment, call: CallPresentation) -> some View {
         if model.active {
             let actions = typeSize >= .xxLarge || model.awaitingEndConfirmation
                 ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 12))
@@ -335,15 +423,21 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if !model.localApprovalVerified {
                     Button {
-                        #if DEBUG
                         Diagnostics.current?.record(.tap, .approve, call: model.state.callID)
-                        #endif
                         Task { await model.approve() }
                     } label: {
                         actionLabel("Approve")
                     }
                     .buttonStyle(.borderedProminent).tint(actionBlue)
                     .disabled(!model.hasCurrentState)
+                } else if call.primary == .settings {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    } label: {
+                        actionLabel("Open Settings")
+                    }
+                    .buttonStyle(.borderedProminent).tint(actionBlue)
+                    .disabled(!model.hasCurrentState || model.audio.stopState != nil)
                 } else if model.needsAudioJoin {
                     Button(action: model.joinAudio) {
                         actionLabel("Join Audio")
@@ -362,32 +456,28 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 Button(role: .destructive) {
-                    #if DEBUG
                     Diagnostics.current?.record(.tap, .end, call: model.state.callID)
-                    #endif
                     Task { await model.endCall() }
                 } label: {
-                    actionLabel(model.awaitingEndConfirmation ? "Retry \(model.endAction.actionTitle)" : model.endAction.actionTitle)
+                    actionLabel(call.endTitle)
                 }
                 .buttonStyle(.bordered).tint(warningRed)
             }
             .disabled(model.busy)
         } else {
             Button {
-                #if DEBUG
                 Diagnostics.current?.record(.tap, .start, call: model.state.callID)
-                #endif
                 Task { await model.start() }
             } label: {
                 actionLabel("Start call with \(enrollment.person.peer.rawValue)")
             }
             .buttonStyle(.borderedProminent).tint(actionBlue)
             .disabled(model.busy || !model.hasCurrentState)
-            #if DEBUG
             .accessibilityIdentifier("start-call")
-            #endif
         }
     }
+
+    #endif
 
     private func actionLabel(_ title: String) -> some View {
         Text(title)

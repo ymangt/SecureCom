@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || SC_CAPTURE
   import SwiftUI
 
   extension Diagnostics {
@@ -18,6 +18,7 @@
       if invitation == nil { return "Saved on this phone" }
       switch connection {
       case "Kept locally": return "Saved on this phone only"
+      case "Transfer cancelled": return "Transfer cancelled · Some data may have reached the Mac"
       case "Transferring": return "Sending log to Mac…"
       case "Recovery pending": return "Saved here · Mac transfer unconfirmed"
       default:
@@ -36,14 +37,14 @@
         : AnyLayout(HStackLayout(spacing: 12))
       layout {
         VStack(alignment: .leading, spacing: 2) {
-          Text(log.loggingTitle).font(.headline)
+          Text(log.loggingTitle).font(.headline).accessibilityAddTraits(.isHeader)
           Text(log.loggingDetail).font(.subheadline).foregroundStyle(.secondary)
             .accessibilityIdentifier("capture-result")
           if log.mark > 0 && !log.closing && !log.finished {
             Text("Last marker \(log.source)\(log.mark)").font(.subheadline.monospacedDigit())
           }
           if log.drops > 0 {
-            Text("\(log.drops) events lost").foregroundStyle(.orange)
+            Label("\(log.drops) events lost", systemImage: "exclamationmark.triangle").foregroundStyle(CallStyle.destructive)
           }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -61,6 +62,7 @@
   }
 
   struct CaptureLibrary: View {
+    let enrolledServer: URL?
     @Environment(\.dismiss) private var dismiss
     @State private var invitations = [CollectionTicket]()
     @State private var runs = [String]()
@@ -79,12 +81,14 @@
                 Text(log.loggingDetail)
                 Text("iPhone \(log.source) · Test ID \(log.run.prefix(8))").foregroundStyle(.secondary)
               }
-              if log.drops > 0 { Text("\(log.drops) events lost").foregroundStyle(.orange) }
-              if !log.closing && !log.finished {
+              if log.drops > 0 { Label("\(log.drops) events lost", systemImage: "exclamationmark.triangle").foregroundStyle(CallStyle.destructive) }
+              if log.canStop {
                 if log.invitation != nil {
-                  Text("For automatic transfer, use Stop Test on the Mac. Stopping here keeps this log on this phone.")
+                  Text("Stop here to cancel automatic transfer. Data already sent to the Mac cannot be recalled.")
                 }
-                Button("Stop logging on this phone…", role: .destructive) { stopping = log }
+                Button(log.closing ? "Cancel log transfer" : "Stop logging on this phone…", role: .destructive) {
+                  if log.closing { log.stop() } else { stopping = log }
+                }
                   .accessibilityIdentifier("capture-stop")
               }
               DisclosureGroup("Log details") {
@@ -100,32 +104,68 @@
               }
             }
           }
+          if let enrolledServer, let manual = registry.manual {
+            Section("Local recording · \(manual.source) · \(manual.run.prefix(8))") {
+              Text("Log call timing, approval outcomes, device and network events on this phone until you stop or quit. No automatic transfer, audio or video.")
+              Button("Allow local logging for this run") { registry.startManual(server: enrolledServer) }
+                .disabled(registry.active?.finished == false || !registry.recovering.isEmpty)
+            }
+          }
           Section("Private Mac invitations") {
-            Text(
-              "Logs can start during setup. They exclude setup codes, audio and video. Stopping a log leaves your call running."
-            )
+            if enrolledServer == nil {
+              Text("Logging is off during setup. Finish enrollment before joining a test.")
+                .accessibilityIdentifier("capture-setup-off")
+            } else {
+              VStack(alignment: .leading, spacing: 8) {
+                Text("Joining records call timing, approval outcomes, device and network events. No audio or video.")
+                Text("Stop Test on the Mac sends this log to the Mac and keeps a phone copy.")
+                Text("To keep the log here, stop logging on this phone before the Mac stops the test. Your call continues.")
+                Text("Screenshots, video and profiling require separate permission.").font(.subheadline)
+              }.fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(registry.recoveryTransfers.keys.sorted(), id: \.self) { run in
+              Button("Cancel transfer · \(run.prefix(8))") { registry.recoveryTransfers[run]?.cancel() }
+                .disabled(registry.recoveryTransfers[run]?.isPending != true)
+            }
             ForEach(invitations, id: \.launch) { t in
               VStack(alignment: .leading) {
                 Text("\(t.source) · \(t.run.prefix(8)) · \(t.epoch.prefix(8))")
                 Text(t.destination.absoluteString)
-                if t.recovery {
+                  .fixedSize(horizontal: false, vertical: true)
+                  .accessibilityLabel("Mac destination")
+                  .accessibilityValue(t.destination.absoluteString)
+                if t.approval != enrolledServer {
+                  Text("Requires enrollment with the matching approval server.")
+                } else if t.recovery {
                   Button("Allow transfer of this file") { recover(t) }
+                    .accessibilityHint("Sends this saved phone log to the Mac shown above.")
                     .disabled(
                       registry.recovering.contains(t.run)
-                        || (registry.active?.epoch == t.epoch && registry.active?.finished != true))
+                        || (registry.active?.run == t.run && registry.active?.finished != true))
                 } else {
                   Text("Until \(t.deadline.formatted())")
-                  Button("Join test now") {
-                    registry.active = Diagnostics.join(t, attached: true)
+                  if t.probes { Text("Includes extra timing requests to your approval server.") }
+                  Button(t.probes ? "Join test with timing probes" : "Join test now") {
+                    guard let enrolledServer, registry.active?.finished != false,
+                          registry.recovering.isEmpty,
+                          let log = Diagnostics.join(t, server: enrolledServer, attached: true)
+                    else { message = "Invitation unavailable. Request a fresh invitation."; refresh(); return }
+                    registry.active = log
+                    message = ""
                     refresh()
-                  }.disabled(registry.active?.finished == false || registry.recovering.contains(t.run))
+                  }
+                  .accessibilityIdentifier("capture-join")
+                  .disabled(registry.active?.finished == false || !registry.recovering.isEmpty)
                 }
               }
             }
             Button("Check for invitations") { refresh() }
-            if !message.isEmpty { Text(message) }
+            if !message.isEmpty {
+              Label(message, systemImage: "info.circle").fixedSize(horizontal: false, vertical: true)
+            }
           }
           Section("Saved on this phone") {
+            Text("Review phone copies 7 days after verified collection. Keep interrupted and uncollected logs until recovery or explicit deletion. Check each phone separately.")
             if runs.isEmpty { Text("No phone copies") }
             ForEach(runs, id: \.self) { run in
               VStack(alignment: .leading, spacing: 6) {
@@ -162,7 +202,7 @@
         } message: { log in
           Text(log.invitation == nil
             ? "The log stays on this phone. Your call continues."
-            : "This phone won’t automatically send its log to the Mac. Your call and the rest of the test will continue.")
+            : "Cancels pending transfer. Data already sent cannot be recalled. Your call and the rest of the test will continue.")
         }
         .alert(
           "Delete the phone copy of test \(deletion?.prefix(8) ?? "")?",
@@ -206,15 +246,18 @@
     }
 
     private func recover(_ t: CollectionTicket) {
-      guard !registry.recovering.contains(t.run),
-            registry.active?.epoch != t.epoch || registry.active?.finished == true,
+      guard t.recovery, t.valid, t.approval == enrolledServer, !registry.recovering.contains(t.run),
+            registry.active?.run != t.run || registry.active?.finished == true,
             let command = t.command, (try? t.consume()) != nil
       else { return }
       registry.recovering.insert(t.run)
       if registry.active?.epoch == t.epoch { registry.active?.connection = "Transferring" }
       message = "Transferring retained file"
-      Task {
-        message = await Diagnostics.upload(t, command: command)
+      let consent = TransferConsent()
+      registry.recoveryTransfers[t.run] = consent
+      consent.recoveryTask = Task {
+        message = await Diagnostics.upload(t, command: command, consent: consent)
+        registry.recoveryTransfers[t.run] = nil
         if registry.active?.epoch == t.epoch { registry.active?.connection = message }
         registry.recovering.remove(t.run)
         refresh()

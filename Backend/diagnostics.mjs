@@ -37,6 +37,8 @@ export function capture(directory, run, source = 'N', onFailure = () => {}) {
         } catch { failure(); }
     }
     function request(req, res) {
+        // Exclude the entire exchange, including rejected and retried setup.
+        if (req.url === '/register') return;
         const path = req.url.slice(1);
         const route = routes.has(path) ? path : 'other';
         const raw = req.headers['x-sc-observation'];
@@ -63,10 +65,10 @@ export function capture(directory, run, source = 'N', onFailure = () => {}) {
     emit('begin', { build, os: process.versions.node, mode: source === 'N' ? 'node' : 'fixture' });
     return { file, run, epoch, build, request, emit, close, health:()=>({seq,drops}), call: id => id && alias(run, id) };
 }
-export function backendBuild() {
+export function backendBuild(directory = import.meta.dirname) {
     const hash = createHash('sha256');
-    for (const path of ['server.mjs','media.mjs','start.mjs','diagnostics.mjs','evidence.mjs','managed.mjs','package-lock.json']) {
-        hash.update(readFileSync(new URL(path, import.meta.url)));
+    for (const path of ['server.mjs','media.mjs','start.mjs','diagnostics.mjs','evidence.mjs','managed.mjs','phone-policy.mjs','package-lock.json']) {
+        hash.update(readFileSync(join(directory, path)));
     }
     return hash.digest('hex');
 }

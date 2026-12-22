@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || SC_CAPTURE
 import CryptoKit
 import MachO
 import Foundation
@@ -11,7 +11,7 @@ nonisolated enum RunEventKind: String, Codable {
     case begin, end, onset, cutoff, marker, challenge, signatureBytes, scene, unlock, installation, eligibility, storage, binding, restoredEnd
     case tap, intent, refused, operation, completed, failed, discarded, cancel, wait, resume, skipped
     case send, response, transport, decoded, applied, stale, render, face, key, signature, revalidate
-    case watch, readiness, prepare, roomInit, firstProgress, stopInput
+    case callReady, pauseTrigger, watch, readiness, prepare, roomInit, firstProgress, stopInput, peerPause, peerResume, engineWait, engineSwitch, firstPackets, transmitCutoff
     case audioIntent, permission, connect, input, publish, sample, incoming, outgoing, reconnect, disconnected
     case suspend, worker, disconnect, engine, stopped, routeChange, interruption, path
 }
@@ -102,6 +102,10 @@ final class Diagnostics {
     @ObservationIgnored var limitTask: Task<Void,Never>?
     @ObservationIgnored var probeTask: Task<Void,Never>?
     var invitation: CollectionTicket?
+    private(set) var automaticTransfer: TransferConsent?
+    var canStop: Bool {
+        (!closing && !finished) || automaticTransfer?.isPending == true
+    }
     var connection = "Waiting for Mac"
     var build: String?
     var remoteMark = 0
@@ -126,22 +130,8 @@ final class Diagnostics {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var writer: Task<Void, Never>?
 
-    static func fromLaunch() -> Diagnostics? {
-        let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of:"--sc-managed"), i+1 < args.count,
-           let ticket = CollectionTicket.pending().first(where:{ $0.launch == args[i+1] && !$0.recovery }) {
-            return join(ticket,attached:false)
-        }
-        guard let i = args.firstIndex(of: "--sc-run"), i + 2 < args.count else { return nil }
-        let server = i + 3 < args.count ? URL(string: args[i+3]) : nil
-        #if !targetEnvironment(simulator)
-        guard let server, CallModel.allowedServer(server) else { return nil }
-        #endif
-        return Diagnostics(run: args[i+1], source: args[i+2], server: server)
-    }
-
-    static func join(_ ticket: CollectionTicket, attached: Bool) -> Diagnostics? {
-        guard ticket.valid, !ticket.recovery, (try? ticket.consume()) != nil,
+    static func join(_ ticket: CollectionTicket, server: URL, attached: Bool) -> Diagnostics? {
+        guard ticket.valid, ticket.approval == server, !ticket.recovery, (try? ticket.consume()) != nil,
               let log = Diagnostics(run:ticket.run,source:ticket.source,server:ticket.approval,epoch:ticket.epoch)
         else { return nil }
         log.participate(ticket,attached:attached)
@@ -197,6 +187,7 @@ final class Diagnostics {
     @concurrent
     static func erase(_ directory: URL) async throws {
         try FileManager.default.removeItem(at: directory)
+        if FileManager.default.fileExists(atPath: directory.path) { throw CocoaError(.fileWriteUnknown) }
     }
 
     // Mach-O UUID of the app executable, never a device or installation identifier.
@@ -256,22 +247,37 @@ final class Diagnostics {
     }
 
     func stop(_ reason: Cause = .privacy) {
+        if reason == .privacy, let transfer = automaticTransfer {
+            guard transfer.isPending else { return }
+            transfer.cancel()
+            connection = transfer.cancellationStatus
+            withhold()
+            return
+        }
         guard !closing, !finished else { return }
-        if reason == .remote { record(.cutoff,reason) }
+        if reason == .remote {
+            automaticTransfer = TransferConsent()
+            record(.cutoff,reason)
+        }
         record(.end,reason) { $0.drops = drops }
         limitTask?.cancel()
         probeTask?.cancel()
-        if reason != .remote, let invitation {
-            controlTask?.cancel()
-            connection = "Kept locally"
-            Task {
-                let wire = DiagnosticTransfer(invitation)
-                defer { wire.cancel() }
-                _ = try? await wire.control(Health(state:"withheld"))
-            }
-        }
         closing = true
         pipe.finish()
+        if reason != .remote {
+            connection = "Kept locally"
+            withhold()
+        }
+    }
+
+    private func withhold() {
+        controlTask?.cancel()
+        guard let invitation else { return }
+        Task {
+            let wire = DiagnosticTransfer(invitation)
+            defer { wire.cancel() }
+            _ = try? await wire.control(Health(state:"withheld"))
+        }
     }
 
     func drain() async { await writer?.value }
@@ -335,7 +341,7 @@ final class Diagnostics {
         }
         guard let issue = error as? IdentityError else { return .unknown }
         switch issue {
-        case .invalidBinding: return .invalidBinding
+        case .invalidBinding, .pendingMismatch, .legacyPending: return .invalidBinding
         case .storage: return .storage
         case .keyUnavailable: return .keyUnavailable
         case .unsupportedDevice: return .unsupportedDevice
@@ -383,7 +389,48 @@ final class Diagnostics {
 
 @Observable
 final class CaptureRegistry {
-    var active: Diagnostics? = Diagnostics.fromLaunch()
+    var active: Diagnostics?
     var recovering = Set<String>()
+    var recoveryTransfers = [String: TransferConsent]()
+    private(set) var manual: (run: String, source: String, server: URL)?
+    private var launchChecked = false
+
+    func prepareLaunch(server: URL?, args: [String] = ProcessInfo.processInfo.arguments,
+                       allowSimulatorAutomation: Bool = true) {
+        let simulator = Self.isSimulator && allowSimulatorAutomation
+        guard !launchChecked else { return }
+        launchChecked = true
+        guard let server, active == nil else { return }
+        if let i = args.firstIndex(of: "--sc-managed") {
+            // On hardware, keep the invitation unconsumed for explicit approval in Logs.
+            if simulator, i+1 < args.count,
+               let ticket = CollectionTicket.pending().first(where: { $0.launch == args[i+1] }) {
+                active = Diagnostics.join(ticket, server: server, attached: false)
+            }
+            return
+        }
+        guard let i = args.firstIndex(of: "--sc-run"), i+2 < args.count,
+              args[i+1].scHex(), ["A","B"].contains(args[i+2]) else { return }
+        if i+3 < args.count {
+            guard URL(string: args[i+3]) == server else { return }
+        } else if !simulator { return }
+        manual = (args[i+1], args[i+2], server)
+        if simulator { startManual(server: server) }
+    }
+
+    private nonisolated static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        false
+        #endif
+    }
+
+    func startManual(server: URL) {
+        guard let manual, manual.server == server, active?.finished != false,
+              recovering.isEmpty else { return }
+        self.manual = nil
+        active = Diagnostics(run: manual.run, source: manual.source, server: server)
+    }
 }
 #endif

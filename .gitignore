@@ -4,6 +4,11 @@ node_modules/
 .env.*
 !.env.example
 
+# Local tools, design drafts and research
+/.agents/
+/plans/
+/docs/openhack-benchmarks.md
+
 DerivedData/
 build/
 .build/
@@ -13,3 +18,28 @@ build/
 .DS_Store
 xcuserdata/
 *.xcuserstate
+
+# Local credentials, captures and signing material. Synthetic examples are tracked.
+*.pem
+*.p12
+*.p8
+*.pfx
+*.jks
+*.keystore
+*.key
+*.mobileprovision
+*.ndjson
+*.xcarchive/
+setup-codes.json
+livekit.json
+livekit-local.yaml
+approval-v2/
+
+# Local test and profiling output
+*.log
+*.sarif
+*.profraw
+*.profdata
+*.trace/
+__pycache__/
+*.py[cod]

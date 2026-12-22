@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if DEBUG
+#if DEBUG || SC_DEVELOPER_UI
 struct RecentCallActivity: View {
     let trace: CallTrace
     let openFullTrace: () -> Void
@@ -15,6 +15,7 @@ struct RecentCallActivity: View {
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
+            .accessibilityHint("Shows all available events for this session.")
             .accessibilityIdentifier("full-trace")
             if trace.recentEntries.isEmpty {
                 Text("Call activity will appear here.")
@@ -26,7 +27,7 @@ struct RecentCallActivity: View {
                     Text(entry.source.rawValue)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary.opacity(0.78))
-                    Text(entry.detail).font(.subheadline)
+                    Text(entry.detail).font(.subheadline).fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -50,8 +51,11 @@ struct FullCallTrace: View {
                             Text(fingerprint).font(.footnote.monospaced())
                         }
                         .textSelection(.enabled)
+                        .privacySensitive()
+                        .accessibilityElement(children: .combine)
                     }
-                    Button("Clear Trace", action: trace.clear)
+                    Button("Clear Trace", role: .destructive, action: trace.clear)
+                        .accessibilityHint("Clears this view’s history. Saved logs are kept.")
                         .disabled(trace.entries.isEmpty)
                 }
                 Section {
@@ -64,7 +68,7 @@ struct FullCallTrace: View {
                             Text("\(entry.timestamp, format: .dateTime.hour().minute().second()) · \(entry.source.rawValue)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.primary.opacity(0.78))
-                            Text(entry.detail).font(.subheadline)
+                            Text(entry.detail).font(.subheadline).fixedSize(horizontal: false, vertical: true)
                         }
                         .accessibilityElement(children: .combine)
                     }

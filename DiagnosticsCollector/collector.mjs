@@ -110,7 +110,7 @@ export class Library {
         }
         requireOK(bytes+bytesUsed(r)<64000000 && space(dir)>bytes+5000000,'capacity');
         requireOK(!r.launches.some(other=>other!==l && other.epoch?.slice(0,10)===l.epoch.slice(0,10)), 'collision');
-        requireOK((end.kind==='end' && end.reason!=='privacy') || l.recovery || l.source==='N','recovery-required');
+        requireOK((end.kind==='end' && end.reason!=='privacy') || (l.interrupted && end.kind!=='end' && !l.withheld) || l.recovery || l.source==='N','recovery-required');
         if (!existsSync(file)) atomic(file,data);
         l.receipt = {run:r.run,source:l.source,epoch:l.epoch,sha256,bytes,seq:end.seq,count:rows.length,
             clean:end.kind==='end',loss:warnings.some(w=>/gap|drops|truncated|missing/.test(w)),at:Date.now()};

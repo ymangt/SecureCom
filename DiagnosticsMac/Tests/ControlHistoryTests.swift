@@ -19,6 +19,23 @@ final class ControlHistoryTests: XCTestCase {
     XCTAssertEqual(row.participant(in: []), "Unknown source")
   }
 
+  func testRetentionRemindersAndLateVeto() throws {
+    let start = Date(ms: 1000)
+    XCTAssertTrue(RetentionReminder.due(1000, now: start).hasPrefix("Review by"))
+    XCTAssertEqual(RetentionReminder.due(1000, now: start.addingTimeInterval(7 * 86400)), "Review due")
+    let late = try visit(#""collection":"withheld","withheld":true,"ack":2"#)
+    XCTAssertEqual(late.state(true), "Transfer cancelled · No verified Mac copy")
+  }
+
+  @MainActor
+  func testSignedSessionNeedsExplicitConsent() {
+    let session = Session()
+    session.profile = "phone"
+    session.start()
+    XCTAssertTrue(session.error?.contains("consent") == true)
+    XCTAssertFalse(session.busy)
+  }
+
   func testRequestIsNotAReceipt() throws {
     let pending = try visit(#""collection":"waiting""#)
     XCTAssertEqual(pending.state(true), "Stop requested · Logging status unknown")

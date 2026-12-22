@@ -122,6 +122,43 @@ test('privacy stop, recovery without recording, interrupted body, wrong epoch, s
     assert.equal((await post(bytes,headers)).bytes,bytes.length);
     assert.ok(!readFileSync(join(lib.dir(r),'run.json'),'utf8').includes('FAKE-CREDENTIAL'));
 });
+test('phone collection and private imports require separate permission, staging deletion preserves reports',async t=>{
+    const c=new Controller(folder(t)),lib=c.lib;
+    await assert.rejects(c.start({mode:'phone'}),/confirm-phone-consent/);
+    const r=lib.create(profile,5),l=lib.reserve(r,'A');
+    lib.stop(r);
+    assert.throws(()=>review(lib,r,l,{action:'clip'}),/confirm-video-permission/);
+    assert.throws(()=>review(lib,r,l,{action:'import'}),/confirm-log-permission/);
+    const path=join(lib.root,'retained.ndjson');
+    writeFileSync(path,raw(r,l,'privacy'),{mode:0o600});
+    review(lib,r,l,{action:'import',authorized:true,path});
+    assert.ok(l.manual && l.receipt);
+    await c.publish(r);
+    const report=join(lib.dir(r),r.revisions[0].out,'manifest.json');
+    const before=digest(regular(report));
+    const confirm=r.number+' '+r.run.slice(0,8);
+    review(lib,r,l,{action:'delete',choice:'staging',confirm});
+    assert.ok(r.retired && !r.deletionPending);
+    assert.ok(!readdirSync(lib.dir(r)).includes('accepted'));
+    assert.equal(digest(regular(report)),before);
+    assert.ok(regular(path).length);
+});
+
+test('phone veto after sealing rejects transfer until fresh recovery',async t=>{
+    const lib=new Library(folder(t)),tls=identity(lib.root,profile.host);
+    const r=lib.create(profile,5),l=lib.reserve(r,'A'),ticket=lib.issue(r,l);
+    const {server}=collector(lib,tls,profile.destination);
+    server.listen(0,profile.host);await once(server,'listening');t.after(()=>server.close());
+    const command=lib.stop(r),bytes=raw(r,l,'remote');
+    const post=(x,h)=>send(server,tls,ticket,x,h);
+    await post({v:1,state:'ack',command});
+    await post({v:1,state:'sealed',command,sha256:digest(bytes),bytes:bytes.length});
+    assert.ok(l.sealed);
+    await post({v:1,state:'withheld'});
+    assert.equal((await post(bytes,{'x-command':command})).error,'not-sealed');
+    assert.ok(l.withheld && !l.receipt);
+});
+
 test('controller inventory, isolated revisions, reviewed handoff, deletion and old report immutability',async t=>{
     const root=folder(t), c=new Controller(root),lib=c.lib;
     const r=lib.create(profile,5,'FAKE-CREDENTIAL');
@@ -287,6 +324,10 @@ test('backend controls reject unsafe profiles and stale shutdown requests',async
     await assert.rejects(controller.act({...profile,action:'startBackend',approval:'https://example.org'}),/approval-origin/);
     await assert.rejects(controller.act({...profile,action:'startBackend',ports:[22787,22787,22882]}),/invalid-ports/);
     await assert.rejects(controller.act({action:'stopBackend',boot:id()}),/backend-changed/);
+    for (const host of [undefined,'0.0.0.0','127.0.0.1','203.0.113.1']) {
+        await assert.rejects(controller.act({...profile,mode:'phone',host,action:'startBackend',
+            approval:'https://calls.example.test:22787'}),/private-phone-address/);
+    }
     const phone={protocol:1,phones:true,ready:true,boot:id(),port:8788,canStop:false};
     controller.serviceStatus=async()=>phone;
     await assert.rejects(controller.act({action:'stopBackend',boot:phone.boot}),/backend-changed/);
@@ -294,12 +335,40 @@ test('backend controls reject unsafe profiles and stale shutdown requests',async
     assert.equal(controller.lib.runs.size,0);
 });
 
+test('blind lab accepts only the recorded private simulator fixture', {skip:process.platform!=='darwin'},t=>{
+    const root=directory(mkdtempSync('/private/tmp/sct-'));
+    t.after(()=>rmSync(root,{recursive:true,force:true}));
+    const c=new Controller(root);
+    const p={...profile,ports:[18787,17880,17882]};
+    const live={port:18787,phones:false,build};
+    const reject=(p,live)=>assert.throws(()=>c.checkAttachment(p,live),/backend-build-mismatch/);
+    reject(p,live);
+    const record=join(root,'fixture-build.json');
+    writeFileSync(record,JSON.stringify({baseline:c.build,build}));
+    c.checkAttachment(p,live);
+    reject({...p,variant:'standard'},live);
+    reject({...p,mode:'phone'},live);
+    reject({...p,ports:[8787,7880,7882]},live);
+    reject(p,{...live,build:'e'.repeat(64)});
+    writeFileSync(record,JSON.stringify({baseline:'old',build}));
+    reject(p,live);
+});
+
+test('managed tests reject a stale backend before preparing installations',async t=>{
+    const c=new Controller(folder(t));
+    const p={mode:'simulator',ports:[8787,7880,7882],port:18444,approval:'http://127.0.0.1:8787',
+        host:'127.0.0.1',minutes:1,together:true,deviceHub:true,variant:'standard',A:'first',B:'second'};
+    c.serviceStatus=async()=>({protocol:1,ready:true,phones:false,port:8787,build:'stale'});
+    await assert.rejects(c.start(p),/backend-build-mismatch/);
+    assert.equal(c.lib.runs.size,0);
+});
+
 test('simulator defaults run the npm start entry point and never override its media ports',()=>{
     const p={mode:'simulator',ports:[8787,7880,7882]};
     const plan=backendPlan(p);
     assert.equal(plan.terminal,true);
     assert.equal(plan.backend,fileURLToPath(new URL('../Backend/',import.meta.url)));
-    assert.equal(JSON.parse(readFileSync(join(plan.backend,'package.json'))).scripts.start,'node start.mjs');
+    assert.equal(JSON.parse(readFileSync(join(plan.backend,'package.json'))).scripts.start,'bash ../scripts/node.sh start.mjs');
     assert.throws(()=>backendPlan({...p,ports:[8787,17880,17882]}),/invalid-ports/);
     assert.equal(backendPlan({...p,ports:[18787,17880,17882]}).terminal,false);
     assert.equal(backendPlan({mode:'phone',ports:[8788,7880,7882]}).terminal,false);
@@ -453,4 +522,199 @@ test('enrollment selection rejects mixed pairs, stale services and staged assign
     assert.deepEqual(s.pairs,pairs);
     writeFileSync(join(root,'simulator-pairs.json'),JSON.stringify([pairs[0],{...pairs[1],mark:ids[0]}]));
     assert.throws(()=>new Controller(root),/invalid-pairs/);
+});
+
+test('a confirmed simulator exit superseded by a closed launch cannot keep the call live',async t=>{
+    const c=new Controller(folder(t)),lib=c.lib;
+    const r=lib.create(profile,5);
+    const prior=lib.reserve(r,'B'),next=lib.reserve(r,'B');
+    const call='a'.repeat(24);
+    const data=Buffer.from(raw(r,prior).toString().split('\n').slice(0,2).join('\n')
+        .replace('"kind":"marker","mark":1','"kind":"applied","call":"'+call+'","ended":false')+'\n');
+    prior.interrupted=true;
+    lib.admit(r,prior,data,{bytes:data.length,sha256:digest(data)});
+    const later=Buffer.from(raw(r,next).toString()
+        .replace('"kind":"marker","mark":1','"kind":"applied","call":"'+call+'","ended":true'));
+    lib.admit(r,next,later,{bytes:later.length,sha256:digest(later)});
+    lib.stop(r);
+    await c.publish(r);
+    assert.equal(r.revisions.at(-1).live,true);
+    prior.exit=r.stop.at;
+    await c.publish(r);
+    assert.equal(r.revisions.at(-1).coverage,'partial');
+    assert.equal(r.revisions.at(-1).live,false);
+});
+
+test('Mac observations discard private text and reject other processes',async()=>{
+    const {classify,cpuMillis}=await import('./performance.mjs');
+    const tree=[{type:'Application',pid:103,children:[
+        {AXLabel:'Start call with Mark',enabled:false},
+        {AXLabel:'sensitive test text',AXValue:'Live · mic on, receiving audio'},
+        {AXLabel:'Hang Up'}]}];
+    assert.deepEqual(classify(tree,103),['active']);
+    for (const AXLabel of ['Receiving audio','Mic on · Receiving audio','Mic on · Confirming recovery',
+        'Waiting for Mark','Mic on · Checking incoming audio','Starting microphone…','Stopping microphone…','Live']) {
+        assert(!classify([{type:'Application',pid:103,children:[{AXLabel}]}],103).includes('live'));
+    }
+    for (const peer of ['John','Mark']) {
+        tree[0].children[1]={AXLabel:'Live with '+peer,AXUniqueId:'call-heading'};
+        assert.deepEqual(classify(tree,103),['active','live']);
+        tree[0].children[1].AXUniqueId='call-audio-status';
+        assert.deepEqual(classify(tree,103),['active']);
+    }
+    assert.deepEqual(classify(tree,105),['away']);
+    for (const AXLabel of ['Cancel','Withdraw','Cancel call']) {
+        assert.deepEqual(classify([{type:'Application',pid:1,children:[{AXLabel}]}],1),['active']);
+    }
+    assert.equal(cpuMillis('1:00.25'),60250);
+    assert.equal(cpuMillis('bad'),undefined);
+});
+
+test('standard launch uses no managed arguments and creates no phone transfer ticket',async t=>{
+    const c=new Controller(folder(t));
+    const r=c.lib.create({...profile,deviceHub:true,variant:'standard',image:build,A:'one',B:'two'},1);
+    const commands=[];
+    c.adapter={
+        boot:async()=>({id:'one'}),
+        check:async()=>({build,running:false}),
+        run:async (...args)=>{commands.push(args);return 'com.ymangt.SecureCom: 123';}
+    };
+    await c.launch(r,'A',false);
+    assert.deepEqual(commands,[['simctl','launch','one','com.ymangt.SecureCom']]);
+    assert.equal(r.launches[0].external,true);
+    assert.equal(r.launches[0].tokenHash,undefined);
+    c.adapter.check=async()=>({build:'1'.repeat(64),running:false});
+    await c.launch(r,'B',false);
+    assert.equal(r.launches[1].error,'install-mismatch');
+    assert.equal(commands.length,1);
+});
+
+test('performance rows require call identity, clock alignment and matching observation window', async()=>{
+    const {performanceRows}=await import('../scripts/performance.mjs');
+    const make=(kind,ms,extra)=>({kind,ms,wall:1000+ms,source:'N',call:'one',epoch:'server',...extra});
+    const files=[[make('created',10),make('receipt',11,{op:3}),make('approved',15,{granted:true,op:3}),make('revoked',100)],
+        [make('applied',18,{source:'A',epoch:'phone',seq:1,granted:true})]];
+    const data={stop:1300,segments:[{source:'A',start:1000,samples:[
+        {states:['live'],request:1010,until:1018},{states:['live'],request:1040,until:1050},
+        {states:['ready'],request:1200,until:1210}]}]};
+    const position={ref:'A/phone/1',aligned:{server:'server',low:17,high:20}};
+    const metric=label=>performanceRows({files,analysis:{order:[position],rejected:[]}},data)
+        .find(m=>m.label.endsWith(label));
+    assert.equal(metric('on backend').a,'4 ms');
+    assert.equal(metric('observed Live').a,'35 ms');
+    assert.equal(metric('observed idle').a,'110 ms');
+    assert.equal(metric('grant to app state').a,'2–5 ms');
+    assert.equal(metric('grant to app state').b,undefined);
+    position.aligned.server='other';
+    assert.equal(metric('grant to app state').a,undefined);
+});
+
+test('CPU windows interpolate one launch and reject gaps, resets, loss and extrapolation',async()=>{
+    const {windowCPU}=await import('../scripts/performance.mjs');
+    const samples=[0,1,2,3].map(i=>({at:i*1000,cpuMs:i*100}));
+    assert.equal(windowCPU([{samples}],500,2750),225);
+    assert.equal(windowCPU([{samples}],0,3500),undefined);
+    assert.equal(windowCPU([{samples,processLost:2000}],0,2500),undefined);
+    assert.equal(windowCPU([{samples:[samples[0],samples[3]]}],500,2500),undefined);
+    assert.equal(windowCPU([{samples:samples.slice(0,2)},{samples:samples.slice(2)}],500,2500),undefined);
+    samples[2].cpuMs=5;
+    assert.equal(windowCPU([{samples}],500,2750),undefined);
+});
+
+test('a pause cannot be counted as Live or an open microphone',async()=>{
+    const {classify}=await import('./performance.mjs');
+    assert.deepEqual(classify([{type:'Application',pid:1,children:[
+        {AXLabel:'Mic off · Waiting for peer audio'},{AXLabel:'Hang Up'}]}],1),['active','paused']);
+});
+
+test('rejoin time is anchored to the returning participant and excludes the operator wait',async()=>{
+    const {performanceRows}=await import('../scripts/performance.mjs');
+    const make=(kind,wall,extra)=>({kind,wall,ms:wall,source:'N',call:'one',epoch:'server',...extra});
+    const auth=make('auth',9041,{op:3,slot:2});
+    const files=[[make('created',10),make('approved',15,{granted:true}),make('receipt',9040,{op:3}),
+        auth,make('tokenIssue',9050,{op:3,reason:'success'}),make('revoked',13000)]];
+    const seen=(request,state)=>({request,until:request+10,states:[state]});
+    const data={stop:14000,segments:[
+        {source:'A',start:0,samples:[seen(200,'live'),seen(7000,'paused'),seen(12000,'live')]},
+        {source:'B',start:0,processLost:4000,samples:[seen(400,'live')]},
+        {source:'B',start:8000,samples:[seen(8500,'join'),seen(11900,'live')]}]};
+    const metric=label=>performanceRows({files,analysis:{order:[],rejected:[]}},data).find(m=>m.label.endsWith(label));
+    assert.equal(metric('observed mic pause').a,'3010 ms');
+    assert.equal(metric('relaunch to observed Join').b,'510 ms');
+    assert.equal(metric('rejoin request to observed Live').a,'2970 ms');
+    auth.slot=1;
+    assert.equal(metric('rejoin request to observed Live'),undefined);
+});
+
+test('Live windows account for observer cost and never cross a process exit',async()=>{
+    const {observation}=await import('../scripts/performance.mjs');
+    const item=(request,until,...states)=>({request,until,states});
+    const active=item(1100,1450,'mic');
+    const seen=item(1750,2360,'mic','live');
+    assert.deepEqual(observation([{samples:[active,seen]}],1000,3000,'live'),
+        {low:100,observed:1360,read:610});
+    assert.deepEqual(observation([{samples:[active]},{samples:[seen]}],1000,3000,'live'),
+        {low:0,observed:1360,read:610});
+    assert.equal(observation([{samples:[active,seen]}],1000,2300,'live'),undefined);
+    assert.equal(observation([{samples:[{...seen,unavailable:true}]}],1000,3000,'live'),undefined);
+});
+
+test('ready crossing revocation needs an enabled button on the ended call within its own interval',async()=>{
+    const {observation}=await import('../scripts/performance.mjs');
+    const sample=(request,until,...states)=>({request,until,states});
+    const check=items=>observation([{samples:items}],1000,2000,'ready',200);
+    const ended=sample(900,1167,'ended','ready');
+    assert.deepEqual(check([ended]),{low:0,observed:167,read:267});
+    assert.equal(check([sample(900,1100,'ready')]),undefined);
+    assert.equal(check([sample(900,1100,'ended')]),undefined);
+    assert.equal(check([sample(100,1100,'ended','ready')]),undefined);
+    for (const state of ['away','mic','active']) {
+        assert.equal(check([sample(900,1100,'ready','ended',state)]),undefined);
+    }
+    assert.equal(check([{...ended,unavailable:true}]),undefined);
+    assert.equal(check([{...ended,until:2000}]),undefined);
+    assert.equal(check([{...ended,until:990}]),undefined);
+    assert.deepEqual(check([sample(1110,1210,'active'),sample(1300,1740,'ended','ready')]),
+        {low:110,observed:740,read:440});
+    assert.equal(observation([{samples:[sample(900,1100,'live')]}],1000,2000,'live',200),undefined);
+});
+
+test('observer shares only fresh matched controls and keeps actions exclusive',async()=>{
+    const {Monitor,classify}=await import('./performance.mjs');
+    const monitor=new Monitor({profile:{variant:'standard'}});
+    const controls=new Set();
+    const states=classify([{type:'Application',pid:3,children:[
+        {AXLabel:'other sensitive text'}, {AXLabel:'Approve',enabled:false},
+        {AXLabel:'Join Audio'}]}],3,controls);
+    const hit={request:Date.now()-120,until:Date.now(),version:101,states,controls:[...controls]};
+    assert.deepEqual(hit.controls,['join']);
+    const slot={active:()=>true,latest:hit};
+    monitor.channels.set('A',slot);
+    const claim={source:'A',after:0,operation:'reserve',control:'join',version:101};
+    for (const change of [{source:'B'},{version:100},{control:'approve'},{after:hit.until}]) {
+        assert.deepEqual(monitor.observation({...claim,...change}),{});
+    }
+    slot.reading=true;
+    assert.deepEqual(monitor.observation(claim),{});
+    slot.reading=false;
+    assert.equal(monitor.observation(claim),hit);
+    assert.deepEqual(monitor.observation(claim),{});
+    monitor.observation({...claim,operation:'release',version:100});
+    assert.equal(slot.reserved,101);
+    monitor.observation({...claim,operation:'release'});
+    assert.equal(slot.latest,undefined);
+    assert.deepEqual(monitor.observation({...claim,operation:'read'}),{});
+    slot.latest={...hit,until:Date.now()-3000};
+    assert.deepEqual(monitor.observation(claim),{});
+    slot.latest=hit;
+    slot.active=()=>false;
+    assert.deepEqual(monitor.observation(claim),{});
+});
+
+test('screen quality distinguishes a delayed window from a slow final read and missing data',async()=>{
+    const {screenQuality}=await import('../scripts/performance.mjs');
+    assert.equal(screenQuality(undefined),'Unavailable');
+    assert.equal(screenQuality({read:100,low:0,observed:8800}),'Delayed');
+    assert.equal(screenQuality({read:1700,low:0,observed:500}),'Delayed');
+    assert.equal(screenQuality({read:600,low:120,observed:1300}),'Bounded');
 });

@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+## v0.4.0 · 2026-12-21
+
+**Update both apps and the approval server together.** The audio recovery protocol changed. Keep the existing simulator installations and [enrollment profile](docs/simulator-setup.md#pick-the-enrollment-profile). The [verification results](docs/release-v0.4.md) cover local simulators. Signed iPhones and network deployment remain unverified.
+
+- Each phone renews a 35-second audio authorization. After an interruption, both phones must confirm recovery before showing **Live**. Reopening the app requires **Join Audio**.
+- Hangup starts local microphone shutdown even if the server is unreachable. The [call screen](docs/call-lifecycle.md#reading-the-call-screen) distinguishes a pending stop from a confirmed stop and offers a retry if needed.
+- Updated the approval countdown, microphone status and hangup controls. Separated Standard Release from diagnostic capture and developer controls.
+- Tightened checks on enrollment, origin, identity and request rates. Added controls for diagnostic consent, redaction and deletion, plus checks for provider cleanup after a restart.
+- The [release checks](docs/testing.md#release-acceptance-checks) report security and performance separately. The reader now distinguishes when a packet counter was sampled from when it was logged. Ambiguous microphone pauses remain inconclusive.
+- The paired simulator test now waits for both apps to be ready before dialing. The regression driver checks fresh screen observations before retrying a tap. All 40 calls passed in the [subsequent simulator run](docs/release-v0.4.md#40-call-simulator-run).
+- Documented the [local LiveKit build](docs/livekit-server.md) used to address the DTLS and WebRTC advisories. The server binary lives outside Git. LiveKit can still access call audio.
+
 ### Cross-device diagnostics (`dde3d95`)
 
 - Added a native [macOS controller](docs/diagnostics.md) for two iOS Debug apps and the Node.js backend. Operators can launch simulator pairs, select their enrollment profile, collect event logs and compare saved reports locally.
@@ -16,7 +28,7 @@
 
 ### Documentation
 
-- Reorganized the [README](README.md) around the call flow, with screenshots of the Release build on an iPhone simulator, Mac reports and diagrams showing the approval path, synchronization and performance results.
+- Updated the [README](README.md) with three screenshots from one Standard Release call and links to [Mac reports](docs/diagnostics.md) and [performance results](docs/diagnostics-performance-followup.md).
 - Moved detailed [simulator setup](docs/simulator-setup.md), [call behavior and trace measurements](docs/call-lifecycle.md) and [test instructions and results](docs/testing.md) into separate guides.
 - Retired the outdated v0.2 recording and screenshot and documented the [versioning rules](#versioning).
 

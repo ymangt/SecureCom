@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="465" viewBox="0 0 400 465" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">Two approvals, one audio room</title>
+<desc id="desc">Each enrolled phone signs a different single-use challenge. The approval service requires both ML-DSA-65 signatures for this call. After microphone permission and a fresh check, each phone receives its own token. The two encrypted media connections terminate at LiveKit.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrid{fill:#37444a}.sgrid{stroke:#37444a}.fgrey{fill:#bbcad0}.sgrey{stroke:#bbcad0}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.ftint{fill:#163930}.stint{stroke:#163930}.flink{fill:#67817e}.slink{stroke:#67817e}}</style>
+<rect width="400" height="465" rx="9" fill="#f9faf9" class="fbg"/>
+<text x="200" y="32" font-size="17" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Each phone follows the same exchange</text>
+<path d="M18 51L382 51" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="54" y="82" font-size="16" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Phone</text>
+<text x="313" y="82" font-size="16" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">Approval service</text>
+<path d="M45 106L45 414" stroke="#a2b7b4" class="slink" stroke-width="1.6" stroke-dasharray="4 5"/>
+<circle cx="45" cy="101" r="4" fill="#596871" class="fgrey"/>
+<path d="M355 106L355 357" stroke="#a2b7b4" class="slink" stroke-width="1.6" stroke-dasharray="4 5"/>
+<circle cx="355" cy="101" r="4" fill="#596871" class="fgrey"/>
+<path d="M352 139L54.6 139" stroke="#596871" class="sgrey" stroke-width="1.65"/>
+<path d="M48 139l8.25 -4.04v8.08Z" fill="#596871" class="fgrey"/>
+<text x="200" y="128" font-size="15.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Single-use challenge</text>
+<path d="M48 190L345.4 190" stroke="#007864" class="saccent" stroke-width="1.65"/>
+<path d="M352 190l-8.25 -4.04v8.08Z" fill="#007864" class="faccent"/>
+<text x="200" y="179" font-size="15.5" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">Signed approval</text>
+<path d="M48 306L345.4 306" stroke="#596871" class="sgrey" stroke-width="1.65"/>
+<path d="M352 306l-8.25 -4.04v8.08Z" fill="#596871" class="fgrey"/>
+<text x="200" y="295" font-size="15.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">Request room access</text>
+<path d="M352 357L54.6 357" stroke="#007864" class="saccent" stroke-width="1.65"/>
+<path d="M48 357l8.25 -4.04v8.08Z" fill="#007864" class="faccent"/>
+<text x="200" y="346" font-size="15.5" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">60 s room token</text>
+<rect x="21" y="209" width="358" height="45" rx="7" fill="#dbf2ea" class="ftint"/>
+<text x="200" y="237" font-size="16" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">Both ML-DSA-65 signatures required</text>
+<text x="337" y="419" font-size="17" fill="#162b2c" class="fink" font-weight="600" text-anchor="middle">LiveKit</text>
+<path d="M56.25 414L287.4 414" stroke="#007864" class="saccent" stroke-width="1.65"/>
+<path d="M294 414l-8.25 -4.04v8.08Z" fill="#007864" class="faccent"/>
+<path d="M48 414l8.25 -4.04v8.08Z" fill="#007864" class="faccent"/>
+<text x="171" y="403" font-size="15.5" fill="#007864" class="faccent" font-weight="600" text-anchor="middle">DTLS-SRTP</text>
+<text x="200" y="445" font-size="14.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="middle">LiveKit can access both audio streams.</text>
+</svg>

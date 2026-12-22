@@ -8,21 +8,25 @@ import { networkInterfaces, homedir, loadavg, freemem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { directory, regular, atomic, digest, requireOK, local, localServer, hex } from './private.mjs';
 import { Library, name, collector, identity, bytesUsed, space } from './collector.mjs';
+import { phoneAddresses, validOrigin } from '../Backend/phone-policy.mjs';
 import { backendBuild } from '../Backend/diagnostics.mjs';
 import { review } from './review.mjs';
-import { Launcher, preflightBackend, startBackend } from './launch.mjs';
+import { Monitor, prepare, bundle, providerSnapshot } from './performance.mjs';
+import { Launcher, preflightBackend, startBackend, checkBackendBuild } from './launch.mjs';
 
 const file=fileURLToPath(import.meta.url);
+const controllerBuild=digest(readFileSync(file));
 const hostIPs=()=>Object.values(networkInterfaces()).flat().filter(x=>x.family==='IPv4').map(x=>x.address);
-const phase=l=>l.conflict?'conflict':l.error==='altered-or-missing'?'altered':l.receipt?'verified':
+const phase=l=>l.external?'external':l.conflict?'conflict':l.error==='altered-or-missing'?'altered':l.receipt?'verified':
     l.withheld&&!l.recovery?'withheld':l.sealed?'transferring':l.error?'recovery pending':'waiting';
 const socketName='controller.sock';
-function validateBackend({mode,ports,approval,port}) {
+function validateBackend({mode,ports,approval,port,host}) {
+    if (mode==='phone') requireOK(phoneAddresses().includes(host),'private-phone-address');
     requireOK(['simulator','phone'].includes(mode) && Array.isArray(ports) && ports.length===3 &&
         new Set([...ports,port]).size===4 && [...ports,port].every(x=>Number.isInteger(x) && x>1023 && x<=65535),'invalid-ports');
     const url=URL.canParse(approval) && new URL(approval);
     requireOK(url && url.origin===approval && (mode==='phone'
-        ? url.protocol==='https:' && Number(url.port||8788)===ports[0]
+        ? validOrigin(approval,'https') && Number(url.port)===ports[0]
         : approval==='http://127.0.0.1:'+ports[0]),'approval-origin');
 }
 
@@ -48,6 +52,7 @@ function simulatorPairs(root) {
 
 function compatible(status,profile) {
     return status?.protocol===1 && status.ready && status.phones===(profile.mode==='phone')
+        && (profile.mode!=='phone' || (status.host===profile.host && status.approval===profile.approval))
         && (profile.mode!=='simulator' || (status.enrollment??'default')===(profile.enrollment??'default'))
         && (!status.port || status.port===profile.ports[0]);
 }
@@ -60,6 +65,7 @@ export class Controller {
         this.adapter=new Launcher(this.root);
         this.listeners=new Map();
         this.pending=new Set();
+        this.monitors=new Map();
         this.build=backendBuild();
         this.nodeSocket=join(this.root,'approval.sock');
     }
@@ -114,11 +120,13 @@ export class Controller {
         return this.backendOperation(async()=>{
             validateBackend(profile);
             this.enrollment(profile);
+            checkBackendBuild(this.build);
             // Retain the boot identity even if this process is first recorded in a later test.
             const owner=visit??{};
             const arm=run && {action:'start',run:run.run,launch:visit.launch,until:run.until};
             const status=await startBackend(this.root,profile,()=>this.serviceExit(run,owner),arm);
             requireOK(compatible(status,profile),'incompatible');
+            checkBackendBuild(this.build,status);
             owner.boot=status.boot;
             return status;
         });
@@ -145,7 +153,23 @@ export class Controller {
             return {};
         });
     }
+    checkAttachment(profile,live) {
+        // The blind lab deliberately changes server.mjs. Only its isolated,
+        // custom-port simulator may attach to that exact fixture build.
+        const record=join(this.root,'fixture-build.json');
+        if (live?.port===18787 && live.phones===false && profile.mode==='simulator' && profile.variant==null
+            && profile.ports.join(',')==='18787,17880,17882' && this.root.startsWith('/private/tmp/')
+            && existsSync(record) && live.build!==this.build) {
+            checkBackendBuild(this.build);
+            const fixture=JSON.parse(regular(record,512));
+            requireOK(fixture.baseline===this.build && /^[a-f0-9]{64}$/.test(fixture.build)
+                && live.build===fixture.build,'backend-build-mismatch');
+            return;
+        }
+        checkBackendBuild(this.build,live);
+    }
     async start(p) {
+        requireOK(p.mode!=='phone' || p.phoneConsent===true,'confirm-phone-consent');
         const {mode,host,port,ports,approval}=p;
         requireOK(['simulator','phone'].includes(mode) && hostIPs().includes(host) && (mode==='simulator')===(host==='127.0.0.1'));
         validateBackend(p);
@@ -157,12 +181,25 @@ export class Controller {
             requireOK(compatible(existing,p),'different-backend-running');
             requireOK(!existing.active,'backend-already-recording');
         }
+        this.checkAttachment(p,existing);
         // Fail before launching phones if Terminal already owns the simulator ports.
         if (p.together && !existing && mode==='simulator' && ports[0]===8787) await preflightBackend(p);
         requireOK(!p.A || !p.B || p.A!==p.B,'choose-distinct-participants');
         const deviceHub=mode==='simulator' && p.deviceHub===true;
         const profile={mode,host,port,ports,approval,deviceHub,enrollment,destination:'https://'+host+':'+port,A:p.A,B:p.B,executable:p.executable,probes:p.probes===true};
+        if (p.variant!=null) {
+            profile.variant=p.variant;
+            const checkIdle=async()=>{
+                const live=await this.serviceStatus();
+                checkBackendBuild(this.build,live);
+                requireOK(!live || (compatible(live,profile) && !live.active && live.callRunning===false),'finish-call');
+                requireOK(![...this.lib.runs.values()].some(r=>!r.stop && !r.retired),'finish-call');
+            };
+            await checkIdle();
+            profile.image=await prepare(this.adapter,profile,checkIdle);
+        }
         const r=this.lib.create(profile,p.minutes,p.description);
+        if (profile.variant) this.monitors.set(r.run,new Monitor(r));
         try { await this.listen(r); }
         catch (e) { r.collectorError=e.safe??'offline'; this.lib.save(r,null,'collector-failed'); }
         if (p.together && !r.collectorError) {
@@ -178,7 +215,7 @@ export class Controller {
         }
         return r;
     }
-    async launch(r,source,attach,previous) {
+    async launch(r,source,attach,previous,recoverInterrupted=false) {
         const l=previous??this.lib.reserve(r,source,attach);
         if (this.pending.has(l.launch) || r.stop || r.retired) return;
         this.pending.add(l.launch);
@@ -190,6 +227,7 @@ export class Controller {
             if (source==='N') {
                 const status=attach ? await this.serviceStatus() : await this.startService(r.profile,r,l);
                 requireOK(compatible(status,r.profile),'incompatible');
+                this.checkAttachment(r.profile,status);
                 l.expectedBuild=status.build;
                 const info=await local(this.nodeSocket,{action:'start',run:r.run,launch:l.launch,until:r.until,attach});
                 requireOK(info.run===r.run && info.launch===l.launch && hex(info.epoch),info.error??'incompatible');
@@ -207,17 +245,39 @@ export class Controller {
                     timing.bootReadyMs=elapsed();
                     checked={key,info:await this.adapter.check('simulator',key,booted)};
                     timing.checkedMs=elapsed();
+                    if (r.profile.variant) {
+                        requireOK(checked.info.build===r.profile.image,'install-mismatch');
+                        requireOK(!checked.info.running && !attach,'already-running');
+                        const prior=r.launches.findLast(x=>x!==l && x.source===source && x.build);
+                        if (prior && !prior.receipt && !prior.withheld) {
+                            prior.exit=Date.now();
+                            if (recoverInterrupted && !prior.external) await this.interrupted(r,prior);
+                        }
+                    } else requireOK(checked.info.debug!==false,'install-debug');
                     if (!attach && checked.info.running) {
                         attach=true;
                         l.attach=true;
                     }
                 }
                 requireOK(!r.stop && Date.now()<r.until,'authorization-ended');
-                const {pin}=await this.listen(r);
-                const ticket={...this.lib.issue(r,l),pin};
-                const info=await this.adapter.provision(r.profile.mode,r.profile[source],ticket,attach?(r.profile.deviceHub?'foreground':'attach'):'launch',
-                    ()=>!r.stop && !r.retired && Date.now()<r.until,checked);
+                const key=r.profile[source];
+                const start=Date.now();
+                let info;
+                if (r.profile.variant==='standard') {
+                    const result=await this.adapter.run('simctl','launch',key,bundle);
+                    requireOK(/^com\.ymangt\.SecureCom: \d+$/.test(result),'launch-unconfirmed');
+                    info={...checked.info,pid:Number(result.split(': ')[1])};
+                    Object.assign(l,{external:true,build:info.build});
+                } else {
+                    const {pin}=await this.listen(r);
+                    const ticket={...this.lib.issue(r,l),pin};
+                    info=await this.adapter.provision(r.profile.mode,key,ticket,attach?(r.profile.deviceHub?'foreground':'attach'):'launch',
+                        ()=>!r.stop && !r.retired && Date.now()<r.until,checked);
+                }
                 l.expectedBuild=info.build;
+                l.os=info.os;
+                const monitor=this.monitors.get(r.run);
+                if (monitor && info.pid) void monitor.watch(l,key,info.pid,start).catch(()=>{monitor.data.incomplete=true;});
             }
             timing.launchMs=elapsed();
             l.error=undefined;
@@ -256,7 +316,19 @@ export class Controller {
         l.sealed={at:Date.now(),bytes:data.length,sha256:digest(data)};
         this.lib.admit(r,l,data,l.sealed);
     }
+    // Explicit simulator-only recovery after the operator confirms a force quit.
+    // An interrupted log has no footer. Never turn a privacy stop into consent.
+    async interrupted(r,l) {
+        try {
+            const dir=await this.adapter.run('simctl','get_app_container',r.profile[l.source],bundle,'data');
+            const data=regular(join(dir,'Library/Application Support/Diagnostics',r.run,name(l)));
+            requireOK(!r.stop && !l.withheld && !l.receipt && !l.sealed && !data.includes('"kind":"end"'));
+            l.interrupted=true;
+            this.lib.admit(r,l,data,{bytes:data.length,sha256:digest(data)});
+        } catch { l.interrupted=undefined; l.error='interrupted-log-unavailable'; }
+    }
     async recover(r,l) {
+        requireOK(!l?.external,'external-only');
         requireOK(!r.retired && r.stop && l && !l.receipt);
         if (l.source==='N') {
             await this.closeNode(r,l);
@@ -273,6 +345,14 @@ export class Controller {
     }
     async stop(r) {
         this.lib.stop(r);
+        const monitor=this.monitors.get(r.run);
+        if (monitor) {
+            const bytes=JSON.stringify({...monitor.data,stop:r.stop.at});
+            atomic(join(this.lib.dir(r),'performance.json'),bytes);
+            r.performance=digest(bytes);
+            this.monitors.delete(r.run);
+            this.lib.save(r,null,'observations-saved');
+        }
         this.listeners.get(r.profile.destination)?.wake(r);
         await Promise.all(r.launches.filter(l=>l.source==='N').map(l=>this.closeNode(r,l)));
     }
@@ -282,11 +362,11 @@ export class Controller {
         try {
             const dir=this.lib.dir(r);
             const inventory=r.launches.map(l=>({source:l.source,epoch:l.epoch,attach:l.attach,earlyStop:l.earlyStop,failed:!!l.failed,
-                received:l.receipt?.sha256,manual:!!l.manual,loss:!!l.receipt?.loss,overlap:!!l.overlap,conflict:!!l.conflict,
+                interrupted:l.interrupted,external:l.external,os:r.profile.variant?l.os:undefined,received:l.receipt?.sha256,manual:!!l.manual,loss:!!l.receipt?.loss,overlap:!!l.overlap,conflict:!!l.conflict,
                 mismatch:!!(l.expectedBuild && l.build && l.expectedBuild!==l.build),status:l.withheld && !l.receipt ? "withheld" : phase(l),seq:l.receipt?.seq??l.seq,
                 requested:r.stop.at,ack:l.ack,sealed:l.sealed?.at,verified:l.receipt?.at,exit:l.exit,
                 launchAt:l.at,controlBytes:l.controlBytes,reportedDrops:l.drops,reason:l.error}));
-            const context={inventory,number:r.number,expected:r.expected,mode:r.profile.mode,probes:r.profile.probes,
+            const context={inventory,interruptionReview:inventory.some(x=>x.interrupted)?1:undefined,variant:r.profile.variant,image:r.profile.image,performance:r.performance,number:r.number,expected:r.expected,mode:r.profile.mode,probes:r.profile.probes,
                 duration:r.until-r.start,annotations:r.annotations??{},osReports:r.osReports??[]};
             const key=digest(JSON.stringify(context));
             if (r.revisions.at(-1)?.key===key) return;
@@ -333,7 +413,7 @@ export class Controller {
                         void this.launch(r,l.source,l.attach,l);
                     }
                 }
-                if (r.stop && (Date.now()-r.stop.at>=5000 || r.expected.every(s=>r.launches.some(l=>l.source===s && l.receipt)))) {
+                if (r.stop && (Date.now()-r.stop.at>=5000 || r.expected.every(s=>r.launches.some(l=>l.source===s && (l.receipt || l.external))))) {
                     await this.publish(r);
                 }
             }
@@ -343,15 +423,16 @@ export class Controller {
     snapshot(status) {
         const runs=[...this.lib.runs.values()].filter(r=>!r.deleted).sort((a,b)=>b.number-a.number).map(r=>({
             run:r.run,number:r.number,description:r.description,expected:r.expected,mode:r.profile.mode,unassigned:['A','B'].filter(s=>!r.profile[s]),
-            enrollment:r.profile.enrollment,simulators:r.profile.deviceHub && !r.retired ? [r.profile.A,r.profile.B].filter(Boolean):undefined,
+            variant:r.profile.variant,enrollment:r.profile.enrollment,simulators:r.profile.deviceHub && !r.retired ? [r.profile.A,r.profile.B].filter(Boolean):undefined,
             destination:r.profile.destination,start:r.start,until:r.until,stop:r.stop?.at,bytes:bytesUsed(r),
             collectorError:r.collectorError,publishError:r.publishError,revisions:r.revisions,
             launches:r.launches.map(({tokenHash,...l})=>({...l,collection:phase(l)})),
-            clips:r.clips??[],retired:r.retired,history:r.history.slice(-60),path:this.lib.dir(r)
+            clips:r.clips??[],retired:r.retired,deletionPending:r.deletionPending,history:r.history.slice(-60),path:this.lib.dir(r)
         }));
-        return {runs,pairs:this.pairs,serviceEnrollment:status && !status.phones ? status.enrollment??'default':undefined,
+        return {runs,controllerBuild,variants:true,pairs:this.pairs,serviceEnrollment:status && !status.phones ? status.enrollment??'default':undefined,
             backendControls:true,terminalBackend:true,deviceHub:true,ready:!!status?.ready,serviceBuild:status?.build??this.build,
             serviceMode:status?(status.phones?'phone':'simulator'):undefined,
+            serviceHost:status?.host,serviceApproval:status?.approval,
             serviceBoot:status?.canStop?status.boot:undefined,servicePort:status?.port,
             serviceRecording:!!status?.active,available:space(this.root),damaged:this.lib.broken.length,root:this.root};
     }
@@ -359,16 +440,39 @@ export class Controller {
         if (p.action==='status') return this.snapshot(await this.serviceStatus());
         if (p.action==='startBackend') { await this.startService(p); return {}; }
         if (p.action==='stopBackend') return this.stopService(p.boot);
-        if (p.action==='devices') return {devices:await this.adapter.devices(p.mode),addresses:hostIPs()};
+        if (p.action==='devices') return {devices:await this.adapter.devices(p.mode),addresses:p.mode==='phone'?phoneAddresses():hostIPs()};
         if (p.action==='check') return this.adapter.check(p.mode,p.key);
-        if (p.action==='start') return {run:(await this.start(p)).run};
+        if (p.action==='start') {
+            requireOK(!this.preparing,'backend-busy');
+            this.preparing=true;
+            try { return {run:(await this.start(p)).run}; }
+            finally { this.preparing=false; }
+        }
         const r=this.lib.runs.get(p.run);
         requireOK(r && !r.deleted,'unknown-run');
         const l=r.launches.find(l=>l.launch===p.launch);
         if (p.action==='delete') requireOK(!this.pending.has(r.run) &&
             !r.launches.some(x=>this.pending.has(x.launch)),'wait-for-publication');
-        if (r.retired) requireOK(['reviewed','handoff','ai','delete'].includes(p.action),'staging-deleted');
+        if (r.retired) requireOK(['metrics','reviewed','handoff','ai','delete'].includes(p.action),'staging-deleted');
         switch (p.action) {
+        case 'releaseCheck': {
+            const monitor=this.monitors.get(r.run);
+            requireOK(monitor && !monitor.data.measurementEnd && !r.stop && r.profile.mode==='simulator'
+                && r.profile.ports.join(',')==='8787,7880,7882' && r.profile.enrollment==='iphone17'
+                && ['standard','instrumented'].includes(r.profile.variant)
+                && ['pass','fail','inconclusive'].includes(p.enrollment),'invalid-release-check');
+            monitor.data.measurementEnd=Date.now();
+            const provider=await providerSnapshot(r,()=>this.serviceStatus()).catch(()=>undefined);
+            requireOK(!r.stop && !r.retired,'recording-ended');
+            monitor.data.release={enrollment:p.enrollment,provider};
+            return {recorded:true};
+        }
+        case 'observation': {
+            const monitor=this.monitors.get(r.run);
+            requireOK(monitor && !r.stop && r.profile.mode==='simulator' && ['A','B'].includes(p.source)
+                && ['read','reserve','release'].includes(p.operation) && Number.isSafeInteger(p.after),'observer-unavailable');
+            return monitor.observation(p);
+        }
         case 'assign':
             requireOK(!r.stop && ['A','B'].includes(p.source) && !r.profile[p.source] &&
                 (await this.adapter.devices(r.profile.mode)).some(d=>d.id===p.key) && ![r.profile.A,r.profile.B].includes(p.key));
@@ -376,7 +480,7 @@ export class Controller {
             r.profile[p.source]=p.key;
             this.lib.save(r,null,'assigned');
             break;
-        case 'launch': await this.launch(r,p.source,!!p.attach); break;
+        case 'launch': await this.launch(r,p.source,!!p.attach,undefined,p.recoverInterrupted===true); break;
         case 'stop': await this.stop(r); break;
         case 'recover': await this.recover(r,l); break;
         case 'retry': await this.listen(r); r.collectorError=undefined; this.lib.save(r,null,'retry'); break;
@@ -419,7 +523,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
         if (process.argv[2]==='serve') await daemon(root);
         else {
             const input=JSON.parse(readFileSync(0,'utf8'));
-            if (!await local(path,{action:'status'},3000).catch(()=>null)) {
+            const running=await local(path,{action:'status'},3000).catch(()=>null);
+            if (!running) {
                 const child=spawn(process.execPath,[file,'serve'],{stdio:'ignore',detached:true});
                 child.unref();
                 for (let i=0;i<50;i++) {
@@ -427,7 +532,9 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
                     if (await local(path,{action:'status'}).catch(()=>null)) break;
                 }
             }
-            console.log(JSON.stringify(await local(path,input,150000)));
+            const mismatch=running && ['start','startBackend'].includes(input.action)
+                && running.controllerBuild!==controllerBuild;
+            console.log(JSON.stringify(mismatch ? {error:'controller-build-mismatch'} : await local(path,input,710000)));
         }
     } catch { console.log('{"error":"helper-unavailable"}'); process.exitCode=1; }
 }

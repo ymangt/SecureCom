@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="408" height="454" viewBox="0 0 408 454" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">Time from approval to live audio</title>
+<desc id="desc">Medians for 20 matched pairs of instrumented simulator calls during v0.4 development. From the final approval, both microphones published at 740.8 versus 409.2 ms. Both phones saw incoming packet progress at 1,092.7 versus 759.0 ms. Both apps updated Live at 1,107.6 versus 777.8 ms. All timings are cumulative.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrid{fill:#37444a}.sgrid{stroke:#37444a}.fbefore{fill:#788d9a}.sbefore{stroke:#788d9a}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.fcolor{fill:#4acda9}.scolor{stroke:#4acda9}}</style>
+<rect width="408" height="454" rx="9" fill="#f9faf9" class="fbg"/>
+<text x="18" y="35" font-size="21" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Audio startup after approval</text>
+<text x="18" y="64" font-size="15.3" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">Median milliseconds  ·  20 matched pairs</text>
+<rect x="18" y="84" width="12" height="12" rx="1" fill="#99a8af" class="fbefore"/>
+<text x="37" y="96" font-size="15" fill="#485b60" class="fsub" font-weight="600" text-anchor="start">Earlier build</text>
+<rect x="173" y="84" width="12" height="12" rx="1" fill="#00846c" class="fcolor"/>
+<text x="192" y="96" font-size="15" fill="#007864" class="faccent" font-weight="600" text-anchor="start">Revised build</text>
+<path d="M18 114L390 114" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="18" y="144" font-size="16" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both mics published</text>
+<text x="390" y="144" font-size="15" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−44.8%</text>
+<rect x="18" y="159" width="191.99" height="16" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="216.99" y="172" font-size="14.8" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">740.8</text>
+<rect x="18" y="184" width="106.05" height="16" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="131.05" y="197" font-size="14.8" fill="#007864" class="faccent" font-weight="600" text-anchor="start">409.2</text>
+<text x="18" y="248" font-size="16" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both detect packet progress</text>
+<text x="390" y="248" font-size="15" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−30.5%</text>
+<rect x="18" y="263" width="283.19" height="16" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="308.19" y="276" font-size="14.8" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">1,092.7</text>
+<rect x="18" y="288" width="196.71" height="16" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="221.71" y="301" font-size="14.8" fill="#007864" class="faccent" font-weight="600" text-anchor="start">759.0</text>
+<text x="18" y="352" font-size="16" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both apps report Live</text>
+<text x="390" y="352" font-size="15" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−29.8%</text>
+<rect x="18" y="367" width="287.05" height="16" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="312.05" y="380" font-size="14.8" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">1,107.6</text>
+<rect x="18" y="392" width="201.58" height="16" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="226.58" y="405" font-size="14.8" fill="#007864" class="faccent" font-weight="600" text-anchor="start">777.8</text>
+</svg>

@@ -1,17 +1,118 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomInt, sign } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
+import { chmodSync, mkdirSync, writeFileSync, symlinkSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { TokenVerifier } from 'livekit-server-sdk';
+import { phoneProfile, phoneAdmission, phoneAddresses, validOrigin } from './phone-policy.mjs';
+import { identity as testTLS } from '../DiagnosticsCollector/collector.mjs';
 import { createService } from './server.mjs';
 import { managed } from './managed.mjs';
 import { id, local, directory as secureDirectory } from '../DiagnosticsCollector/private.mjs';
 import { createMedia } from './media.mjs';
+
+test('phone profile binds one assigned private interface and checks private files before use', t => {
+    const root = mkdtempSync(join(tmpdir(), 'sc-phone-'));
+    t.after(() => rmSync(root, {recursive:true, force:true}));
+    const bind = '192.168.10.5', approval = 'https://calls.example.test:8788', media = 'wss://audio.example.test';
+    const addresses = phoneAddresses({en0:[bind,'172.16.0.1','172.32.0.1','10.0.0.9','0.0.0.0',
+        '169.254.1.1','127.0.0.1','203.0.113.1'].map(address => ({family:'IPv4',address}))});
+    assert.deepEqual(addresses,[bind,'172.16.0.1','10.0.0.9']);
+    const write = (file, value) => writeFileSync(join(root,file),JSON.stringify(value),{mode:0o600});
+    const sign = {url:media, apiKey:'example',apiSecret:'example'};
+    write('livekit.json',sign);
+    write('deployment.json',{bind,approval,media});
+    write('https-key.pem','dummy');
+    write('https-cert.pem','dummy');
+    const read = () => phoneProfile(root,8788,{host:bind,approval},addresses);
+    assert.equal(read().bind,bind);
+    assert.equal(read().settings.url,media);
+    assert.throws(() => phoneProfile(root,8788,undefined,[]));
+    assert.throws(() => phoneProfile(root,8788,{host:'10.0.0.9',approval},addresses));
+    assert.throws(() => phoneProfile(root,8788,{host:bind,approval:'https://other.test:8788'},addresses));
+    assert.throws(() => phoneProfile(root,8789,undefined,addresses));
+    for (const bad of ['wss://name@audio.test','ws://audio.test',media+'/room',media+'#',media+'?']) {
+        assert.equal(validOrigin(bad,'wss'),false);
+    }
+    write('livekit.json',{...sign,url:media+'.other.test'});
+    assert.throws(read);
+    write('livekit.json',sign);
+    mkdirSync(join(root,'approval-v2'),{mode:0o700});
+    write('approval-v2/state.json',{});
+    write('approval-v2/setup-codes.json',{});
+    for (const file of ['','deployment.json','https-key.pem','https-cert.pem','livekit.json',
+                        'approval-v2','approval-v2/state.json','approval-v2/setup-codes.json']) {
+        const path = join(root,file), mode = statSync(path).mode & 0o777;
+        chmodSync(path,mode | 0o040);
+        assert.throws(read);
+        chmodSync(path,mode);
+        assert.equal(read().bind,bind);
+    }
+    const key = join(root,'https-key.pem');
+    rmSync(key);
+    symlinkSync(join(root,'https-cert.pem'),key);
+    assert.throws(read);
+});
+
+test('phone budgets bound source churn and isolate state, hangup and long waits', () => {
+    let now = 0;
+    const allow = phoneAdmission(() => now);
+    for (let i=0;i<64;i++) assert(allow('/state','source'+i));
+    assert.equal(allow('/state','overflow'),false);
+    for (let i=0;i<80;i++) assert(allow('/token','shared','John'));
+    assert.equal(allow('/approve','shared','John'),false);
+    assert(allow('/approve','shared','Mark'));
+    for (const route of ['/state','/hangup','/presence','/changes']) {
+        for (let i=0;i<80;i++) assert(allow(route,'shared','John'));
+        assert.equal(allow(route,'shared','John'),false);
+        assert(allow(route,'shared','Mark'));
+    }
+    now = 10_000;
+    assert(allow('/state','overflow'));
+    assert(allow('/presence','shared','John'));
+    for (let i=0;i<32;i++) assert(allow('/register','a'+(i%4)));
+    assert.equal(allow('/register','another'),false);
+    assert(allow('/state','another','John'));
+});
+
+test('phone HTTPS limits registration while enrolled state remains available', async t => {
+    const root = secureDirectory(mkdtempSync(join(tmpdir(),'sc-phone-tls-')));
+    const tls = testTLS(root,'127.0.0.1');
+    const {server} = createService({directory:root,tls});
+    t.after(async () => {
+        await new Promise(resolve => server.close(resolve));
+        rmSync(root,{recursive:true,force:true});
+    });
+    assert.equal(server.maxConnections,48);
+    assert.equal(server.headersTimeout,8000);
+    assert.equal(server.requestTimeout,15000);
+    assert.equal(server.timeout,0);
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    const post = (path,body,session) => new Promise((resolve,reject) => {
+        const headers = session ? {Authorization:'Bearer '+session} : {};
+        const req = httpsRequest({host:'127.0.0.1',port:server.address().port,path,method:'POST',
+            headers, ca:tls.cert,agent:false}, res => {
+            res.resume();
+            res.once('end',()=>resolve(res.statusCode));
+        });
+        req.on('error',reject);
+        req.end(JSON.stringify(body));
+    });
+    const code = JSON.parse(readFileSync(join(root,'setup-codes.json'))).John;
+    const key = generateKeyPairSync('ml-dsa-65').publicKey.export({format:'der',type:'spki'});
+    const session = randomBytes(32).toString('hex');
+    assert.equal(await post('/register',{user:'John',code,session,mlDsaPublicKey:key.subarray(-1952).toString('base64')}),200);
+    for (let i=0;i<7;i++) assert.equal(await post('/register',{}),403);
+    assert.equal(await post('/register',{},session),429);
+    assert.equal(await post('/state',{},session),200);
+    assert.equal(await post('/state',{padding:'x'.repeat(16384)},session),413);
+});
 
 async function fixture(t, overrides = {}, withoutECDSA) {
     const directory = mkdtempSync(join(tmpdir(), 'securecom-'));
@@ -59,12 +160,14 @@ async function fixture(t, overrides = {}, withoutECDSA) {
         registrations[user] = session;
     }
     return {
-        shutdown, handle, url, registrations, diagnosticState,
-        invoke: (user, route, body = {}, inspect) => request(route, body, registrations[user], inspect),
+        directory, shutdown, handle, url, registrations, diagnosticState,
+        invoke: (user, route, body = {}, inspect) => request(route,
+            route === '/token' ? {presence:'v1', recovery:'v1', audioLease:'v2', ...body} : body,
+            registrations[user], inspect),
         approval: (user, challenge) => {
             const payload = Buffer.from(challenge.payload);
             return {
-                challengeID: challenge.challengeID,
+                audioLease: 'v2', challengeID: challenge.challengeID,
                 mlDsaSignature: sign(null, payload, keys[user].mlDsa.privateKey).toString('base64'),
                 ecdsaSignature: sign('sha256', payload, keys[user].ecdsa.privateKey).toString('base64'),
             };
@@ -244,19 +347,25 @@ test('an unmatched approval expires and the next call requires fresh approvals',
     let clock = 1_000;
     const { invoke, approval } = await fixture(t, { now: () => clock, approvalWindow: 100 });
     const original = await invoke('John', '/call');
+    assert.equal(original.approvalRemainingMs, undefined);
     const first = { callID: original.callID };
     const john = await invoke('John', '/challenge', first);
+    assert.equal((await invoke('Mark', '/state')).approvalRemainingMs, undefined);
     await invoke('John', '/approve', { ...first, ...approval('John', john) });
-
-    clock += 100;
+    assert.equal((await invoke('John', '/state')).approvalRemainingMs, 100);
+    clock += 99;
+    assert.equal((await invoke('Mark', '/state')).approvalRemainingMs, 1);
+    clock += 1;
     await assert.rejects(invoke('Mark', '/token', first), /no longer active/);
     const expired = await invoke('Mark', '/state');
     assert.equal(expired.ended, true);
     assert.equal(expired.roomAccess, false);
+    assert.equal(expired.approvalRemainingMs, undefined);
     assert.deepEqual(expired.termination, { reason: 'approvalExpired' });
 
     const next = await invoke('Mark', '/call');
     assert.notEqual(next.callID, original.callID);
+    assert.equal(next.approvalRemainingMs, undefined);
     assert.equal(next.roomAccess, false);
     assert.equal(next.results.John.mlDsa, 'pending');
     assert.equal(next.results.Mark.mlDsa, 'pending');
@@ -267,6 +376,7 @@ test('an unmatched approval expires and the next call requires fresh approvals',
     }
     clock += 100;
     assert.equal((await invoke('John', '/state')).roomAccess, true);
+    assert.equal((await invoke('John', '/state')).approvalRemainingMs, undefined);
 });
 
 test('room cleanup can finish after a new call starts', { timeout: 3_000 }, async t => {
@@ -338,6 +448,60 @@ function controlledMedia(roomService) {
 }
 
 const absent = () => { throw Object.assign(new Error('absent'), { code: 'not_found' }); };
+
+test('phone cleanup requests a shared cutoff covering the removal second for both participants', async t => {
+    // The adapter contract ends at the request. Only the provider can confirm enforcement.
+    const second = 1_800_000_000;
+    t.mock.timers.enable({ apis: ['Date'], now: second * 1000 + 999 });
+    const requests = [];
+    const media = controlledMedia({
+        async removeParticipant(room, identity, options) {
+            requests.push([room, identity, options.revokeTokenTs]);
+            if (identity === 'A') {
+                t.mock.timers.tick(1);
+                absent();
+            }
+        },
+        async deleteRoom(room) { requests.push([room]); },
+    });
+    const result = await media.end('fixture', ['A', 'B']);
+    const cutoff = BigInt(second + 1);
+    assert.deepEqual(requests, [
+        ['securecom-fixture', 'A', cutoff],
+        ['securecom-fixture', 'B', cutoff],
+        ['securecom-fixture'],
+    ]);
+    assert.deepEqual(result, { removals: ['absent', 'confirmed'], room: 'confirmed' });
+});
+
+test('phone restart preserves enrollment but an idle backend cannot certify old provider cleanup', async t => {
+    const rooms = new Set();
+    const media = controlledMedia({
+        async createRoom({name}) { rooms.add(name); },
+        async removeParticipant() {},
+        async deleteRoom(room) { rooms.delete(room); },
+    });
+    const original = await fixture(t, {media});
+    const body = await openApprovedCall(original);
+    // Model loss of process memory without killing any service. The new instance
+    // reads only the disposable enrollment store and never opens a listener.
+    const replacement = createService({directory: original.directory, media});
+    try {
+        for (const session of Object.values(original.registrations)) {
+            const auth = 'Bearer ' + session;
+            const state = await replacement.handle('/state', {}, auth);
+            assert.equal(state.callID, undefined);
+            assert.equal(state.roomAccess, false);
+            await assert.rejects(replacement.handle('/token', body, auth), {status: 409});
+        }
+        assert.deepEqual(replacement.diagnosticState(), {count: 0, running: false, granted: false});
+        assert.ok(rooms.has('securecom-' + body.callID));
+    } finally {
+        await replacement.shutdown();
+        await original.shutdown();
+    }
+    assert.equal(rooms.size, 0);
+});
 
 test('partial removal does not block deletion and retries only the failed identity', { timeout: 3000 }, async t => {
     const attempts = [], deletions = [], events = [];
@@ -629,6 +793,8 @@ test('bad correlation metadata cannot override enrollment or trigger capture fai
     assert.ok(await log.close());
     const raw = readFileSync(log.file,'utf8');
     assert.doesNotMatch(raw,/FAKE-SECRET/);
+    // fixture registered both users, including rejected and idempotent retries.
+    assert.doesNotMatch(raw,/"route":"register"|"kind":"binding"|"reason":"registration"/);
     assert.match(raw,/"link":"invalid"/);
     assert.match(raw,/"link":"mismatch"/);
     assert.match(merge([raw]).summary,/duplicate request link/);
@@ -717,4 +883,167 @@ test('approval deadline wakes the other participant with authoritative expiry', 
     },signal:AbortSignal.timeout(2000)});
     assert.equal(result.status,204);
     assert.equal((await invoke('Mark','/state')).termination.reason,'approvalExpired');
+});
+
+async function leasedCall(t, options) {
+    const api = await fixture(t, options);
+    const { callID } = await api.invoke('John', '/call');
+    for (const person of ['John','Mark']) {
+        const challenge = await api.invoke(person, '/challenge', {callID});
+        await api.invoke(person, '/approve', {callID, ...api.approval(person, challenge)});
+    }
+    return {...api, callID};
+}
+
+test('audio lease protocol is mandatory for both approvals and token issuance', async t => {
+    const {invoke, approval} = await fixture(t);
+    const {callID} = await invoke('John','/call');
+    for (const user of ['John','Mark']) {
+        const proof = {callID,...approval(user,await invoke(user,'/challenge',{callID}))};
+        for (const audioLease of [undefined,'v1']) {
+            await assert.rejects(invoke(user,'/approve',{...proof,audioLease}), /upgrade required/);
+            assert.equal((await invoke(user,'/state')).roomAccess,false);
+        }
+        await invoke(user,'/approve',proof);
+    }
+    for (const key of ['presence','recovery','audioLease']) {
+        await assert.rejects(invoke('John','/token',{callID,[key]:undefined}), /upgrade required/);
+    }
+});
+
+test('each phone renews only its own active audio and late state cannot revive the call', async t => {
+    let clock = 0, closed = 0;
+    const {invoke, callID} = await leasedCall(t, {now:()=>clock, reconnectWindow:35000,
+        media:{ open:async()=>{}, issue:async()=>({}), end:async()=>{ closed++; return {room:'confirmed'}; } }});
+    const john = await invoke('John','/token',{callID});
+    clock = 30000;
+    assert.equal((await invoke('Mark','/state',{audioCall:callID})).audioLeaseRemainingMs,5000);
+    const mark = await invoke('Mark','/token',{callID});
+    const check = (user,session)=>invoke(user,'/state',{audioCall:callID,audioSession:session.presenceID});
+    const stale = await check('Mark',john);
+    assert.equal(stale.audioSessionCurrent,false);
+    assert.equal(stale.audioLeaseRenewed,false);
+    const first = await check('John',john);
+    assert.equal(first.audioSessionCurrent,true);
+    assert.equal(first.audioLeaseRenewed,true);
+    assert.equal(first.audioLeaseRemainingMs,5000);
+    assert.equal((await check('Mark',mark)).audioLeaseRemainingMs,35000);
+    clock = 64999;
+    assert.equal((await check('John',john)).audioLeaseRemainingMs,1);
+    await invoke('Mark','/state');
+    await invoke('Mark','/state',{audioCall:'different-call'});
+    clock++;
+    const ended = await check('Mark',mark);
+    assert.equal(ended.audioLeaseRemainingMs,undefined);
+    assert.equal(ended.termination.reason,'reconnectExpired');
+    assert.equal(ended.roomAccess,false);
+    await assert.rejects(invoke('Mark','/token',{callID}),/no longer active/);
+    const next = await invoke('Mark','/call');
+    assert.notEqual(next.callID,callID);
+    assert.equal(next.roomAccess,false);
+    assert.equal(closed,1);
+});
+
+for (const offset of [-1,0,1]) {
+    test(`recovery check-in at deadline ${offset} ms cannot bypass either lease`, async t=>{
+        let clock=0;
+        const {invoke,callID}=await leasedCall(t,{now:()=>clock,reconnectWindow:35000,
+            media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+        const token=user=>invoke(user,'/token',{callID,presence:'v1',recovery:'v1'});
+        const john=await token('John'), old=await token('Mark');
+        clock=32000;
+        const next=await token('Mark');
+        const confirm=(user,cred,id=next.recoveryID)=>invoke(user,'/state',
+            {audioCall:callID,audioSession:cred.presenceID,recoveryID:id});
+        const pending=['John','Mark'];
+        assert.deepEqual((await invoke('Mark','/state')).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',old)).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',john)).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',next,'stale')).awaitingAudio,pending);
+        assert.deepEqual((await confirm('John',john)).awaitingAudio,['Mark']);
+        clock=35000+offset;
+        const updated=await confirm('Mark',next);
+        if (offset<0) {
+            assert.deepEqual(updated.awaitingAudio,[]);
+            clock=41000;
+            assert.equal((await invoke('John','/state')).roomAccess,true);
+            const again=await token('Mark');
+            assert.notEqual(again.recoveryID,next.recoveryID);
+            assert.deepEqual((await confirm('John',john)).awaitingAudio,pending);
+            assert.deepEqual((await confirm('Mark',next,again.recoveryID)).awaitingAudio,pending);
+            clock=67000; // Only a current John check-in could extend his own deadline.
+        } else {
+            assert.equal(updated.roomAccess,false);
+        }
+        assert.equal((await confirm('John',john)).termination.reason,'reconnectExpired');
+        await assert.rejects(token('Mark'),/no longer active/);
+    });
+}
+
+test('abandoned audio expires without requests and no late token escapes', async t => {
+    let finish;
+    const pending = new Promise(resolve=>{finish=resolve;});
+    const {invoke,callID,diagnosticState} = await leasedCall(t, {reconnectWindow:200,
+        media:{open:async()=>{}, issue:()=>pending, end:async()=>({room:'confirmed'})}});
+    const late = assert.rejects(invoke('John','/token',{callID}), /no longer active/);
+    await new Promise(resolve=>setTimeout(resolve,350));
+    assert.equal(diagnosticState().running,false);
+    finish({});
+    await late;
+});
+
+test('presence is token-scoped and loss wakes only a pause, without revoking or extending audio', async t=>{
+    let clock = 0;
+    const {url, invoke, registrations, callID} = await leasedCall(t, {now:()=>clock,
+        media:{open:async()=>{}, issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {presenceID} = await invoke('Mark','/token',{callID,presence:'v1'});
+    assert.ok(presenceID);
+    const channel=(user,id,signal)=>fetch(url+'/presence',{method:'POST',headers:{
+        Authorization:'Bearer '+registrations[user],'X-SC-Presence':id},signal});
+    assert.equal((await channel('nobody',presenceID)).status,401);
+    assert.equal((await channel('John',presenceID)).status,409);
+    const first=new AbortController();
+    const stream=channel('Mark',presenceID,first.signal).catch(e=>e.name);
+    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    await pause(60);
+    assert.equal((await channel('Mark',presenceID,AbortSignal.timeout(2000))).status,409);
+    let version;
+    const info=await invoke('John','/state',{},h=>{version=h.get('x-sc-version');});
+    assert.ok(!info.missingAudio);
+    const watch=fetch(url+'/changes',{method:'POST',headers:{
+        Authorization:'Bearer '+registrations.John,'X-SC-Version':version},signal:AbortSignal.timeout(2500)});
+    clock=15000;
+    first.abort();
+    assert.equal(await stream,'AbortError');
+    assert.equal((await watch).status,204);
+    const lost=await invoke('John','/state');
+    assert.deepEqual(lost.missingAudio,['Mark']);
+    assert.equal(lost.roomAccess,true);
+    const next=await invoke('Mark','/token',{callID,presence:'v1'});
+    assert.notEqual(next.presenceID,presenceID);
+    assert.equal((await channel('Mark',presenceID)).status,409);
+    assert.deepEqual((await invoke('John','/state')).missingAudio,['Mark']);
+    const active=channel('Mark',next.presenceID,AbortSignal.timeout(3000));
+    await pause(70);
+    assert.equal((await invoke('John','/state',{audioCall:callID})).missingAudio,undefined);
+    clock=35000;
+    assert.equal((await invoke('John','/state')).termination.reason,'reconnectExpired');
+    assert.equal((await active).status,409);
+    assert.equal((await channel('Mark',next.presenceID)).status,409);
+});
+
+test('normal hangup closes outstanding presence without a signal in the next call',async t=>{
+    const {url, invoke, registrations, callID} = await leasedCall(t, {
+        media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {presenceID}=await invoke('John','/token',{callID,presence:'v1'});
+    const hold=fetch(url+'/presence',{method:'POST',headers:{Authorization:'Bearer '+registrations.John,
+        'X-SC-Presence':presenceID},signal:AbortSignal.timeout(2500)});
+    await new Promise(resolve=>setTimeout(resolve,50));
+    await invoke('John','/hangup',{callID});
+    assert.equal((await hold).status,409);
+    await invoke('Mark','/call');
+    await new Promise(resolve=>setTimeout(resolve,250));
+    const fresh=await invoke('Mark','/state');
+    assert.equal(fresh.missingAudio,undefined);
+    assert.equal(fresh.roomAccess,false);
 });

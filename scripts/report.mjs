@@ -1,3 +1,4 @@
+import { performanceRows } from './performance.mjs';
 import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -33,21 +34,39 @@ function describe(result,context) {
     const sections=headings.map((title,i)=>({title:(i+1)+'. '+title,lines:[]}));
     const [out,env,glance,detail,time,audio,issues,quality,next,refs]=sections.map(s=>s.lines);
     const inventory=context.inventory??[];
-    const compromised=inventory.some(l=>l.status!=='verified' || l.conflict || l.loss || l.failed || l.mismatch || l.attach || l.earlyStop ||
+    const external=context.variant==='standard';
+    if (external) {
+        m.warnings=m.warnings.filter(w=>!/^missing source [AB]$/.test(w));
+        out.push('Standard Release · external observations and backend only. App logs are disabled by design.');
+    }
+    const compromised=inventory.filter(l=>!l.external).some(l=>l.status!=='verified' || l.conflict || l.loss || l.failed || l.mismatch || l.attach || l.earlyStop ||
         !m.sources.some(e=>e.epoch===l.epoch && e.source===l.source && e.clean));
     const clean=(context.expected??['A','B','N']).every(s=>inventory.some(l=>l.source===s && l.received))
         && inventory.length===files.length && !compromised &&
         !m.warnings.some(w=>/sequence gap|unclean|missing provenance|drops |truncated|inconsistent participant|missing source|cycle|contradictory ordering|conflicting snapshot/.test(w));
     m.coverage=!all.length?'unusable':clean?'complete':'partial';
+    if (external && !compromised && m.sources.some(x=>x.source==='N') &&
+        ['A','B'].every(s=>context.observations?.segments.some(x=>x.source===s && x.samples.length)))
+        m.coverage='external';
     m.calls=0;
     m.live=all.some(e=>e.kind==='cutoff' && e.running);
     for (const file of files) {
         const first=file[0], last=file.at(-1);
         const status=file.findLast(e=>['sample','stopped','publish','input'].includes(e.kind));
         const applied=file.findLast(e=>['applied','render'].includes(e.kind) && e.call);
-        if (status && (status.live || status.mic || status.reason==='unconfirmed' ||
-            (status.kind==='publish' && status.reason!=='failure') || (status.kind==='input' && status.reason==='success'))) m.live=true;
-        if (applied?.ended===false) m.live=true;
+        // A force-quit can leave both call and mic flags true in the last
+        // sample. Only supersede them for a verified exit and a clean later
+        // launch that observed the same call end. Keep all original warnings.
+        const index=inventory.findIndex(x=>x.source===first.source && x.epoch===first.epoch);
+        const visit=inventory[index];
+        const superseded=context.mode==='simulator' && visit?.interrupted && visit.exit<=visit.requested &&
+            applied?.call && inventory.slice(index+1).some(x=>x.source===first.source && x.status==='verified' &&
+                files.some(f=>f[0].epoch===x.epoch && f.at(-1).kind==='end' &&
+                    f.some(e=>['applied','render'].includes(e.kind) && e.call===applied.call && e.ended)));
+        const audioOpen=status && (status.live || status.mic || status.reason==='unconfirmed' ||
+            (status.kind==='publish' && status.reason!=='failure') || (status.kind==='input' && status.reason==='success'));
+        if (!superseded && (audioOpen || applied?.ended===false)) m.live=true;
+        if (superseded) quality.push(label(first.source)+' · previous process exited. A later launch observed the call end. The interrupted log is incomplete.');
         env.push(label(first.source)+(first.version?' · app '+first.version:'')+' · '+(first.mode??'mode unknown')+' · '+(first.source==='N'?'Node ':'OS ')+(first.os??'unknown')+
             ' · build '+(first.build??'unavailable')+' · '+ref(first));
         quality.push(label(first.source)+' · '+file.length+' events through '+ref(last)+' · '+
@@ -67,10 +86,10 @@ function describe(result,context) {
             (l.mismatch?' · installed build changed':'')+(l.overlap?' · possible transfer overlap':'')+
             (l.exit?' · observed process exit':'')+(l.reason?' · '+l.reason:'')+
             (l.failed?' · writer failure':'')+(l.manual?' · manual recovery':'')+
-            (l.verified && !l.earlyStop?' · verified '+fmt(l.verified-l.requested)+' after Mac stop':''));
+            (l.interrupted?' · interrupted simulator log recovered before stop':l.verified && !l.earlyStop?' · verified '+fmt(l.verified-l.requested)+' after Mac stop':''));
         if (l.controlBytes) quality.push(label(l.source)+' · '+l.controlBytes+' bytes of control request bodies, excluding headers and TLS.');
     }
-    const missing=['A','B','N'].filter(s=>!m.sources.some(x=>x.source===s));
+    const missing=(external?['N']:['A','B','N']).filter(s=>!m.sources.some(x=>x.source===s));
     out.push('Evidence coverage · '+m.coverage+(missing.length?' · missing '+missing.map(label).join(', '):'')+
         (!context.inventory?' · expected launch inventory unavailable':''));
     if (!all.length) out.push('Collection failed. No validated events. Check local files, authorize recovery and retry.');
@@ -78,6 +97,17 @@ function describe(result,context) {
     out.push('Recording evidence · '+(a.offsets.length?a.offsets.length+' reviewed marker observations. See References for alignment limits.':'no reviewed marker observations.'));
     out.push('Timing · '+(m.warnings.some(w=>w.includes('contradictory ordering'))?'conflicting order, cross-source estimates withheld':a.samples.length?a.samples.length+' bounded exchange'+(a.samples.length===1?'':'s')+', '+a.rejected.length+' excluded':'no cross-device calibration')+
         '. Overlapping ranges leave order uncertain unless a causal link resolves it.');
+    for (const e of all.filter(e=>e.source==='N' && e.kind==='cutoff')) {
+        const count=e.count;
+        audio.push(ref(e)+' · Outstanding backend cleanups at cutoff · '+(count??'unknown'));
+        if (count!==0) issues.push(ref(e)+' · Provider cleanup unresolved at cutoff.');
+    }
+    if (context.observations?.release) {
+        const {provider,enrollment}=context.observations.release;
+        audio.push(provider ? 'Local LiveKit after the trial · '+provider.rooms+' rooms, '+provider.participants+
+            ' participants, '+provider.microphones+' active microphones.' : 'Final local LiveKit counts unavailable.');
+        audio.push('Enrollment continuity · '+enrollment+'. See the separate release results for acceptance.');
+    }
     if (m.live) out.unshift('Call or microphone may still be active at cutoff. Stop Test does not hang up. Later changes are unknown.');
     if (m.sources.filter(s=>s.source==='N').length>1) issues.push('Multiple backend recording periods. Calls and cleanup may be lost on service restart. No shared clock origin assumed.');
     const profile=all.find(e=>e.kind==='profile');
@@ -218,7 +248,7 @@ export function publish(out,result,context={}) {
     const save=(name,data)=>{ writeFileSync(join(stage,name),data,{mode:0o600,flag:'wx',flush:true}); m.hashes[name]=hash(data); };
     Object.assign(m,{reportVersion:2,analysisVersion:'2.0',revision:context.revision??1,parent:context.parent??null,
         test:context.number??null,inventory:context.inventory??null,expected:context.expected??['A','B','N'],osReports:context.osReports??[],
-        configuration:{maximumMs:context.duration??null,probes:context.probes??null,queue:128,highWaterBytes:131072,eventCap:30000},
+        configuration:{variant:context.variant,image:context.image,maximumMs:context.duration??null,probes:context.probes??null,queue:128,highWaterBytes:131072,eventCap:30000},
         provenance:{analyzerNode:process.versions.node,toolchain:'unavailable',dependencyVersions:'unavailable unless independently recorded'},
         hashes:{}});
     if (context.inventory) {
@@ -234,6 +264,10 @@ export function publish(out,result,context={}) {
     save('reviewer.md',readFileSync(new URL('../docs/reviewer.md',import.meta.url)));
     save('summary.md',result.summary);
     if (files.length) save('timeline.txt',result.timeline);
+    if (context.observations) {
+        save('performance.json',JSON.stringify(context.observations));
+        a.performance=performanceRows(result,context.observations);
+    }
     save('analysis.json',json(a));
     const refs=links.filter(x=>files.length || x!=='timeline.txt').concat(Object.keys(m.hashes).filter(x=>x.endsWith('.ndjson')));
     save('Report.md','# '+title+'\n\n'+sections.map(s=>'## '+s.title+'\n\n'+s.lines.map(x=>'- '+x).join('\n')).join('\n\n')+

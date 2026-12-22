@@ -7,6 +7,8 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomic, directory, digest, requireOK, id, local } from './private.mjs';
+import { phoneAddresses, phoneDeployment } from '../Backend/phone-policy.mjs';
+import { backendBuild } from '../Backend/diagnostics.mjs';
 
 const bundle='com.ymangt.SecureCom';
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -64,9 +66,10 @@ export class Launcher {
                 this.run('simctl','get_app_container',key,bundle,'app'),
                 this.run('simctl','spawn',key,'launchctl','list')
             ]);
-            const bin=join(app,'SecureCom.debug.dylib');
+            const debug=join(app,'SecureCom.debug.dylib');
+            const bin=existsSync(debug)?debug:join(app,'SecureCom');
             requireOK(existsSync(bin),'install-debug');
-            return {build:digest(readFileSync(bin)),running:tasks.split('\n').some(line=>/^\d+\s/.test(line) && line.includes(bundle+'['))};
+            return {build:digest(readFileSync(bin)),debug:existsSync(debug),os:d.os,running:tasks.split('\n').some(line=>/^\d+\s/.test(line) && line.includes(bundle+'['))};
         }
         const apps=await this.device('device','info','apps','--device',key)
             .catch(error=>{
@@ -101,6 +104,7 @@ export class Launcher {
                 const result=await this.run('simctl','launch',key,bundle,
                     ...(action==='launch'?['--sc-managed',ticket.launch]:[]));
                 requireOK(/^com\.ymangt\.SecureCom: \d+$/.test(result),'launch-unconfirmed');
+                info.pid=Number(result.split(': ')[1]);
             }
         } else {
             const path=join(this.root,'invitation-'+id());
@@ -119,17 +123,26 @@ export class Launcher {
     }
 }
 
-function available(port,udp=false) {
+function available(port,udp=false,host='127.0.0.1') {
     return new Promise((resolve,reject)=>{
         const s=udp?dgram.createSocket('udp4'):net.createServer();
         s.once('error',()=>reject(Object.assign(Error(),{safe:'port-busy'})));
         const ready=()=>s.close(resolve);
         if (udp) s.bind(port,'127.0.0.1',ready);
-        else s.listen(port,'127.0.0.1',ready);
+        else s.listen(port,host,ready);
     });
 }
 const packagedBackend=fileURLToPath(new URL('../Backend/',import.meta.url));
 const location=fileURLToPath(new URL('../project-backend.txt',import.meta.url));
+
+// Compare the loaded helper, its on-disk copy and the working checkout.
+// Do this before a managed start, never on a call or recovery request.
+export function checkBackendBuild(expected, live) {
+    const project=existsSync(location) ? readFileSync(location,'utf8') : packagedBackend;
+    requireOK(existsSync(join(project,'server.mjs')),'project-backend-missing');
+    requireOK(backendBuild(project)===expected && backendBuild(packagedBackend)===expected
+        && (!live || live.build===expected), 'backend-build-mismatch');
+}
 
 // Never substitute an empty Diagnostics enrollment store for the normal simulator server.
 export function backendPlan(profile) {
@@ -147,8 +160,13 @@ export function backendPlan(profile) {
 
 export async function preflightBackend(profile) {
     const plan=backendPlan(profile);
-    await Promise.all([available(profile.ports[0]),...profile.mode==='phone'?[]:[
-        available(profile.ports[1]),available(profile.ports[2],true)]]);
+    if (profile.mode==='phone') {
+        requireOK(phoneAddresses().includes(profile.host),'private-phone-address');
+        await available(profile.ports[0],false,profile.host);
+        return plan;
+    }
+    await Promise.all([available(profile.ports[0]),
+        available(profile.ports[1]),available(profile.ports[2],true)]);
     return plan;
 }
 
@@ -163,13 +181,16 @@ export async function startBackend(root,profile,onExit,arm) {
     const {backend,terminal}=await preflightBackend(profile);
     if (existsSync(socket)) { requireOK(lstatSync(socket).isSocket()); unlinkSync(socket); }
     const service=terminal ? undefined : directory(join(root,phones?'phones':'simulator'));
-    if (phones) requireOK(['livekit.json','https-key.pem','https-cert.pem'].every(n=>existsSync(join(service,n))),
-        'configure-phone-service');
+    if (phones) {
+        try { phoneDeployment(service,profile.ports[0],profile); }
+        catch { requireOK(false,'configure-phone-service'); }
+    }
     const executable=profile.executable || process.env.SECURECOM_LIVEKIT_BIN ||
         [join(backend,'private/bin/livekit-server'),'/opt/homebrew/bin/livekit-server','/usr/local/bin/livekit-server'].find(existsSync);
     if (!phones) requireOK(executable?.endsWith('/livekit-server') && existsSync(executable),'select-livekit-server');
     const env={PATH:process.env.PATH,SC_MANAGED_BY_APP:'1',...(arm?{SC_ARM:JSON.stringify(arm)}:{}),HOME:process.env.HOME,SC_CONTROL:root,
         ...(terminal?{SC_SIMULATOR_PROFILE:profile.enrollment??'default'}:{SC_SERVICE_DIR:service,SC_PORTS:profile.ports.join(',')}),
+        ...(phones?{SC_BIND:profile.host,SC_APPROVAL_ORIGIN:profile.approval}:{}),
         SECURECOM_LIVEKIT_BIN:executable};
     const child=spawn(process.execPath,['start.mjs',...(phones?['phones']:[])],
         {cwd:backend,env,stdio:'ignore',detached:true});

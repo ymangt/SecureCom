@@ -1,6 +1,26 @@
 import AppKit
 import SwiftUI
 
+enum TestBuild: String, CaseIterable, Codable {
+  case developer, instrumented, standard, optimizedDeveloper
+  var label: String {
+    switch self {
+    case .developer: "Developer · Debug"
+    case .instrumented: "Release with Diagnostics"
+    case .standard: "Standard Release"
+    case .optimizedDeveloper: "Developer · Optimized"
+    }
+  }
+  var detail: String {
+    switch self {
+    case .developer: "Developer interface with app and backend logs."
+    case .instrumented: "Release interface and optimizations with app and backend logs. Recording can affect timing."
+    case .standard: "Unmodified Release. Only the Mac and backend collect evidence. Internal phone timings are unavailable."
+    case .optimizedDeveloper: "Advanced control using the developer interface with Release optimizations and app logs."
+    }
+  }
+}
+
 struct Device: Decodable, Identifiable {
   let id, name, status: String
   let os: String?
@@ -22,13 +42,17 @@ struct Visit: Decodable, Identifiable {
   let drops, seq: Int?
   let receipt: Receipt?
   let failed, withheld, attach: Bool?
+  let external, interrupted: Bool?
   var id: String { launch }
   var label: String { source == "N" ? "Backend" : "iPhone " + source }
   struct Receipt: Decodable {
     let bytes, count, seq: Int
     let clean, loss: Bool
+    let at: Double?
   }
   func state(_ stopped: Bool) -> String {
+    if external == true { return "Standard Release · Mac observations only" }
+    if interrupted == true { return "Interrupted · Partial log recovered on Mac" }
     if collection == "conflict" { return "Conflicting log copies · Review needed" }
     if collection == "altered" { return "Mac copy missing or changed" }
     if failed == true { return "Could not finish writing the log" }
@@ -38,10 +62,13 @@ struct Visit: Decodable, Identifiable {
       return "Log verified on Mac"
     }
     if collection == "transferring" { return "Transfer started · Waiting for verification" }
+    if collection == "withheld" && ack != nil {
+      return "Transfer cancelled · No verified Mac copy"
+    }
     if collection == "withheld" || (withheld == true && collection == "waiting") {
       return "Logging stopped on the phone · Log not sent to Mac"
     }
-    if exit != nil { return "Backend stopped · Log not verified" }
+    if exit != nil { return label + " stopped · Log not verified" }
     if collection == "recovery pending" { return "Log not verified · Recovery may be needed" }
     if ack != nil { return "Stop confirmed · Waiting for the log" }
     if stopped { return "Stop requested · Logging status unknown" }
@@ -60,10 +87,12 @@ struct Revision: Decodable, Identifiable {
   let out, coverage, digest: String
   let live: Bool
   let reviewed, deleted, ai: Bool?
+  let at: Double?
   var id: Int { revision }
 }
 struct Clip: Decodable {
   let filename, epoch: String
+  let reviewedAt: Double?
   let segment: Int
 }
 struct HistoryEntry: Decodable {
@@ -79,10 +108,11 @@ struct Run: Decodable, Identifiable {
   let launches: [Visit]
   let unassigned, simulators: [String]?
   let enrollment: String?
+  let variant: TestBuild?
   let revisions: [Revision]
   let history: [HistoryEntry]
   let collectorError: String?
-  let publishError, retired: Bool?
+  let publishError, retired, deletionPending: Bool?
   let clips: [Clip]?
   var id: String { run }
   var label: String { "Test " + String(format: "%04d", number) + " · " + run.prefix(8) }
@@ -96,11 +126,11 @@ struct Library: Decodable {
   var runs = [Run]()
   var available = 0
   var ready = false
-  var serviceBuild, serviceBoot, serviceMode: String?
+  var serviceBuild, serviceBoot, serviceMode, serviceHost, serviceApproval: String?
   var pairs: [SimulatorPair]?
   var serviceEnrollment: String?
   var servicePort: Int?
-  var terminalBackend, serviceRecording, deviceHub: Bool?
+  var terminalBackend, serviceRecording, deviceHub, variants: Bool?
   var backendLabel: String {
     guard let serviceMode else { return "Backend stopped" }
     let pair = pairs?.first { $0.id == serviceEnrollment }
@@ -125,11 +155,17 @@ enum Bridge {
     let task = Process()
     let input = Pipe()
     let output = Pipe()
-    let executable = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first {
-      FileManager.default.isExecutableFile(atPath: $0)
+    // The packaged launcher and the development checkout use the same pinned runtime.
+    let root = helper.deletingLastPathComponent().deletingLastPathComponent()
+    let executable: URL
+    if let path = Bundle.main.url(forResource: "node-path", withExtension: "txt") {
+      executable = URL(fileURLWithPath: try String(contentsOf: path, encoding: .utf8))
+    } else {
+      let version = try String(contentsOf: root.appending(path: ".node-version"), encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      executable = root.appending(path: "build/Toolchain/node-\(version)/bin/node")
     }
-    guard let executable else { throw CocoaError(.executableNotLoadable) }
-    task.executableURL = URL(fileURLWithPath: executable)
+    task.executableURL = executable
     task.arguments = [helper.path]
     task.standardInput = input
     task.standardOutput = output
@@ -164,6 +200,11 @@ enum Bridge {
   var first = ""
   var second = ""
   var note = ""
+  var variant = TestBuild.developer
+  var useInstalledDebug = false
+  var supportsBuilds: Bool { profile == "simulator" && simulatorPorts.approval == 8787 }
+  var managesBuild: Bool { supportsBuilds && !useInstalledDebug }
+  var externalOnly: Bool { managesBuild && variant == .standard }
   var pairs: [SimulatorPair] {
     profile == "simulator" && simulatorPorts.approval == 8787 ? (library.pairs ?? []) : []
   }
@@ -231,13 +272,23 @@ enum Bridge {
     if let issue = try JSONDecoder().decode(ResultMessage.self, from: bytes).error {
       error =
         switch issue {
+        case "backend-build-mismatch":
+          "Backend versions differ. Finish any active call, stop the old backend and rebuild Diagnostics."
+        case "controller-build-mismatch":
+          "An older Diagnostics helper is running. Finish active tests, then restart the helper before starting a new test."
+        case "variant-build": "Xcode could not build the selected app. Check build/SimulatorBuild in your project."
+        case "install-first": "Both simulators need an existing SecureCom installation. Check your selected pair."
+        case "install-mismatch": "Could not verify both installations. Retry before starting."
+        case "finish-call": "Finish the current call and test before changing apps. Restart an older backend first."
         case "port-busy":
           "A backend port is busy. If you started SecureCom in Terminal, hang up and press Control-C there before starting it here."
         case "project-backend-missing":
           "Cannot find the project backend or its dependencies. Run npm ci --prefix Backend and rebuild Diagnostics from your SecureCom checkout."
         case "select-livekit-server": "Choose the livekit-server executable under Call backend."
+        case "private-phone-address":
+          "Choose an assigned private IPv4 address for this Mac."
         case "configure-phone-service":
-          "Add livekit.json, https-key.pem and https-cert.pem in the private phones folder."
+          "Check deployment.json, livekit.json, HTTPS files and owner-only permissions in the private phones folder. Match the Mac address and approval origin."
         case "approval-origin":
           "Enter the HTTPS approval address with its port and no trailing slash."
         case "backend-changed": "The backend changed. Check its current status before stopping it."
@@ -271,7 +322,7 @@ enum Bridge {
       }
     } catch is CancellationError {} catch {
       self.error =
-        "Cannot reach the local helper. Check Node 24.6 or newer and the private library."
+        "Cannot reach the local helper. Run bash scripts/install-node.sh in the project and check the private library."
     }
   }
   func discover() async {
@@ -290,20 +341,36 @@ enum Bridge {
         let r = try await invoke(
           ["action": "check", "mode": profile, "key": key], as: ResultMessage.self)
         checked[key] =
-          (r.running == true ? "Open · use attach" : "Ready to launch") + " · "
+          (r.running == true ? (managesBuild ? "Open · will restart" : "Open · use attach") : "Ready to launch") + " · "
           + (r.build.map { String($0.prefix(12)) } ?? r.version ?? "verify at join")
       } catch { checked[key] = "Check installation and trust" }
     }
   }
   var backendPort: Int { profile == "phone" ? (URL(string: approval)?.port ?? 8788) : simulatorPorts.approval }
+  // Form guidance only. The backend still validates the private deployment.
+  var backendSelectionIssue: String? {
+    if profile == "phone" {
+      guard !host.isEmpty, host != "127.0.0.1", addresses.contains(host) else {
+        return "Select the Mac’s private address from deployment.json. Refresh devices if the address is missing."
+      }
+      guard let url = URLComponents(string: approval), url.scheme == "https",
+            url.host?.isEmpty == false, url.user == nil, url.password == nil,
+            url.query == nil, url.fragment == nil, url.path.isEmpty || url.path == "/" else {
+        return "Enter the HTTPS approval address configured in both phone builds, including the port if required."
+      }
+    }
+    return approval.isEmpty ? "Choose an approval address." : nil
+  }
+
   var backendMatches: Bool {
     library.serviceMode == profile
+      && (profile != "phone" || (library.serviceHost == host && library.serviceApproval == approval))
       && (profile != "simulator" || (library.serviceEnrollment ?? "default") == enrollment)
       && (library.servicePort == nil || library.servicePort == backendPort)
   }
   private var configuration: [String: Any] {
     [
-      "mode": profile, "port": 18444, "approval": approval,
+      "mode": profile, "host": host, "port": 18444, "approval": approval,
       "enrollment": enrollment, "A": first, "B": second,
       "ports": [backendPort, simulatorPorts.media, simulatorPorts.udp], "executable": executable,
     ]
@@ -314,14 +381,25 @@ enum Bridge {
   func stopBackend(_ boot: String) {
     perform("stopBackend", ["boot": boot])
   }
-  func start() {
+  func start(phoneConsent: Bool = false) {
+    guard profile != "phone" || phoneConsent else {
+      error = "Confirm enrollment and both participants’ consent before starting a phone test."
+      return
+    }
     var input = configuration
-    input["host"] = host
+    if profile == "phone" { input["phoneConsent"] = true }
     input["minutes"] = minutes
     input["description"] = note
     input["together"] = together
     input["deviceHub"] = profile == "simulator"
-    input["probes"] = probes
+    if managesBuild {
+      guard library.variants == true else {
+        error = "The active helper is out of date. Restart Diagnostics and its helper before testing."
+        return
+      }
+      input["variant"] = variant.rawValue
+    }
+    input["probes"] = probes && !externalOnly
     perform("start", input)
   }
   func perform(_ action: String, _ values: [String: Any] = [:]) {
@@ -335,7 +413,7 @@ enum Bridge {
     if let selection { input["run"] = selection }
     busy = true
     error = nil
-    if action == "start" { backendProgress = "Starting test…" }
+    if action == "start" { backendProgress = managesBuild ? "Preparing both apps…" : "Starting test…" }
     if action == "startBackend" { backendProgress = "Starting backend…" }
     if action == "stopBackend" { backendProgress = "Stopping backend…" }
     Task {
@@ -391,8 +469,19 @@ enum Bridge {
     return panel.runModal() == .OK ? panel.url : nil
   }
   func load(_ action: String, _ fields: [String: Any] = [:]) {
-    guard let file = selectFile() else { return }
     var args = fields
+    if action == "clip" || action == "import" {
+      let alert = NSAlert()
+      alert.messageText = action == "clip" ? "Permission for this recording?" : "Permission for this log?"
+      alert.informativeText = action == "clip"
+        ? "Confirm separate permission to record and import this reviewed clip. Logging permission alone does not cover video."
+        : "Confirm the participant explicitly approved importing this saved log, including any copy previously withheld."
+      alert.addButton(withTitle: "Cancel")
+      alert.addButton(withTitle: "Permission confirmed")
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+      args["authorized"] = true
+    }
+    guard let file = selectFile() else { return }
     args["path"] = file.path
     perform(action, args)
   }

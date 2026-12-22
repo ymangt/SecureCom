@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1010" height="354" viewBox="0 0 1010 354" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">Time from approval to live audio</title>
+<desc id="desc">Medians for 20 matched pairs of instrumented simulator calls during v0.4 development. From the final approval, both microphones published at 740.8 versus 409.2 ms. Both phones saw incoming packet progress at 1,092.7 versus 759.0 ms. Both apps updated Live at 1,107.6 versus 777.8 ms. All timings are cumulative.</desc>
+<style>text{font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){.fbg{fill:#141b20}.sbg{stroke:#141b20}.fink{fill:#f2f6f6}.sink{stroke:#f2f6f6}.fsub{fill:#b3c0c6}.ssub{stroke:#b3c0c6}.fgrid{fill:#37444a}.sgrid{stroke:#37444a}.fbefore{fill:#788d9a}.sbefore{stroke:#788d9a}.faccent{fill:#60dfbd}.saccent{stroke:#60dfbd}.fcolor{fill:#4acda9}.scolor{stroke:#4acda9}}</style>
+<rect width="1010" height="354" rx="14" fill="#f9faf9" class="fbg"/>
+<text x="36" y="45" font-size="28" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Audio startup after approval</text>
+<text x="36" y="78" font-size="18.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">Median milliseconds  ·  20 matched pairs</text>
+<rect x="655" y="62" width="14" height="14" rx="1" fill="#99a8af" class="fbefore"/>
+<text x="677" y="74" font-size="18" fill="#485b60" class="fsub" font-weight="600" text-anchor="start">Earlier build</text>
+<rect x="810" y="62" width="14" height="14" rx="1" fill="#00846c" class="fcolor"/>
+<text x="832" y="74" font-size="18" fill="#007864" class="faccent" font-weight="600" text-anchor="start">Revised build</text>
+<path d="M36 99L974 99" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<text x="36" y="149" font-size="19" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both mics published</text>
+<text x="974" y="149" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−44.8%</text>
+<rect x="336" y="127" width="303.73" height="17" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="649.73" y="142" font-size="17.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">740.8</text>
+<rect x="336" y="151" width="167.77" height="17" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="513.77" y="166" font-size="17.5" fill="#007864" class="faccent" font-weight="600" text-anchor="start">409.2</text>
+<text x="36" y="227" font-size="19" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both detect packet progress</text>
+<text x="974" y="227" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−30.5%</text>
+<rect x="336" y="205" width="448.01" height="17" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="794.01" y="220" font-size="17.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">1,092.7</text>
+<rect x="336" y="229" width="311.19" height="17" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="657.19" y="244" font-size="17.5" fill="#007864" class="faccent" font-weight="600" text-anchor="start">759.0</text>
+<text x="36" y="305" font-size="19" fill="#162b2c" class="fink" font-weight="600" text-anchor="start">Both apps report Live</text>
+<text x="974" y="305" font-size="19" fill="#007864" class="faccent" font-weight="600" text-anchor="end">−29.8%</text>
+<rect x="336" y="283" width="454.12" height="17" rx="1.5" fill="#99a8af" class="fbefore"/>
+<text x="800.12" y="298" font-size="17.5" fill="#485b60" class="fsub" font-weight="400" text-anchor="start">1,107.6</text>
+<rect x="336" y="307" width="318.9" height="17" rx="1.5" fill="#00846c" class="fcolor"/>
+<text x="664.9" y="322" font-size="17.5" fill="#007864" class="faccent" font-weight="600" text-anchor="start">777.8</text>
+<path d="M336 115L336 330" stroke="#d4dddc" class="sgrid" stroke-width="1.3"/>
+<path d="M36 188L974 188" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+<path d="M36 266L974 266" stroke="#d4dddc" class="sgrid" stroke-width="1.2"/>
+</svg>
