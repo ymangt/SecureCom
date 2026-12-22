@@ -4,11 +4,30 @@
 
 [What's changed](../CHANGELOG.md#unreleased) · [Simulator setup](simulator-setup.md) · [Build checks](testing.md#release-build-checks) · [Server verification](livekit-server.md)
 
-All seven products built from fresh output directories. Four targeted calls passed the [release checks](testing.md#release-acceptance-checks). The earlier 40-call campaign remains incomplete. These results support a local simulator demo. They do not establish reliability on a network or a physical phone.
+All four [targeted calls](#four-targeted-calls) passed the [release checks](testing.md#release-acceptance-checks). All 40 calls in a [separate simulator run](#40-call-simulator-run) also passed. The [clean checkout](#clean-build-and-automated-checks) passed 75 automated tests with six skips and no failures. Physical iPhone behavior and network deployment remain unverified.
 
-## What was built
+## Clean build and automated checks
 
-The isolated build used `525c1ab` plus uncommitted revisions to the offline acceptance reader and its tests. The app, backend, dependency locks and Mac controller matched the earlier candidate inputs.
+A clean checkout of [`3e615ae`](https://github.com/ymangt/SecureCom/commit/3e615aeb881c61eac78b523d7a36752db913d96a) passed the build policy and dependency checks. All four simulator builds and the Mac Diagnostics package passed verification. Their individual manifests and the combined release manifest all identified the same clean revision.
+
+| Check on `3e615ae` | Result |
+| --- | --- |
+| Backend and offline regression driver | 29 backend tests and 7 driver tests passed. |
+| Release acceptance, phone readiness and focused diagnostics | 22 tests passed using fixtures and local checks. |
+| Mac Diagnostics | 17 tests passed. Six opt-in tests required separate setups, calls or reports and were skipped. |
+| Paired simulator tests | Compiled in Debug and Release. |
+
+All eight GitHub checks passed on that revision in [PR #1](https://github.com/ymangt/SecureCom/pull/1). They covered [JavaScript and TypeScript with CodeQL](https://github.com/ymangt/SecureCom/actions/runs/50880813506), iOS sources with mobsfscan and backend dependencies with OSV-Scanner. The latter two scans ran on both the [branch push](https://github.com/ymangt/SecureCom/actions/runs/50880795950) and the [pull request](https://github.com/ymangt/SecureCom/actions/runs/50880818062).
+
+## 40-call simulator run
+
+After [two incomplete runs](#earlier-evidence-and-open-issues), we updated the paired test to wait for the receiving app to confirm it was idle before dialing. The regression driver switched to touch-down and touch-up events and allowed more time for fresh screen observations before retrying a tap.
+
+With those fixes in place, all 40 calls passed on a disposable simulator pair. The driver completed 180 taps without a retry. The four targeted calls below were a separate run.
+
+## Earlier build checks
+
+The seven builds below used `525c1ab` plus uncommitted revisions to the offline acceptance reader and its tests. The app, backend, dependency locks and Mac controller matched the earlier candidate inputs.
 
 | Target | Result |
 | --- | --- |
@@ -22,7 +41,7 @@ The production npm audit reported zero known vulnerabilities. The separate [loca
 
 ## Four targeted calls
 
-The driver ran against two iPhone 17 Pro Max simulators on iOS 27.2 from the enrolled checkout at `ab4905f`. This kept enrollment credentials out of the isolated build. The app inputs matched the isolated builds, but the locally signed images differed. No call ran on a clean committed revision of the final candidate.
+For these four calls, the driver ran against two iPhone 17 Pro Max simulators on iOS 27.2 from the enrolled checkout at `ab4905f`. This kept enrollment credentials out of the isolated build. The app inputs matched the isolated builds, but the locally signed images differed.
 
 - **Normal.** John called Mark. Both approved, both showed **Live**, then Mark hung up.
 - **Recovery.** Mark called John. After both showed **Live**, Mark quit the app. John’s microphone paused. Mark reopened the app and tapped **Join Audio**. Both returned to **Live**, then John hung up.
@@ -53,6 +72,6 @@ The slowest external observation of **Live** took 7,997 ms. In that instrumented
 
 ## Release boundary
 
-A release needs an identified, clean source revision and an explicit decision on the incomplete campaign. Keep enrollment stores, private screenshots, raw reports and the server executable out of Git. If authorization, microphone shutdown, cleanup or enrollment continuity fails, stop validation and preserve the attempt. Keep both apps and the backend on a compatible protocol. Do not restore the affected LiveKit 1.13.11 binary.
+The 40-call run used the test fixes later committed in `3e615ae`. The clean checkout verification did not repeat those calls. Keep enrollment stores, private screenshots, raw reports and the server executable out of Git. If authorization, microphone shutdown, cleanup or enrollment continuity fails, stop validation and preserve the attempt. Keep both apps and the backend on a compatible protocol. Do not restore the affected LiveKit 1.13.11 binary.
 
 [Signed iPhone validation](diagnostics-hardware.md) still needs Face ID and key continuity, speech in both directions, audio routes and interruptions, microphone cutoff and remote provider enforcement. Hybrid post-quantum end-to-end encryption remains a [v0.5 proposal](../README.md#roadmap).

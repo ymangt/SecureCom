@@ -144,9 +144,9 @@ bash scripts/node.sh npm --prefix Backend start
 
 ### Project status
 
-All seven builds and [four targeted simulator calls](docs/release-v0.4.md#four-targeted-calls) passed, including two recoveries after force quit. The longer reliability campaign remains incomplete. [Physical iPhone tests](docs/diagnostics-hardware.md) still need to confirm signing, microphone cutoff and audible speech in both directions.
+All seven builds and [four targeted simulator calls](docs/release-v0.4.md#four-targeted-calls) passed, including two recoveries after force quit. All 40 calls in a separate simulator reliability run also passed. [Physical iPhone tests](docs/diagnostics-hardware.md) still need to confirm signing, microphone cutoff and audible speech in both directions.
 
-[Candidate results and limits](docs/release-v0.4.md) · [Changelog](CHANGELOG.md)
+[Verification results and limitations](docs/release-v0.4.md) · [Changelog](CHANGELOG.md)
 
 ## Roadmap
 
