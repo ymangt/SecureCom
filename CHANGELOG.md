@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-### v0.4.0 candidate
+## v0.4.0 · 2026-12-21
 
 **Update both apps and the approval server together.** The audio recovery protocol changed. Keep the existing simulator installations and [enrollment profile](docs/simulator-setup.md#pick-the-enrollment-profile). The [verification results](docs/release-v0.4.md) cover local simulators. Signed iPhones and network deployment remain unverified.
 

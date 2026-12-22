@@ -1,8 +1,8 @@
-# SecureCom v0.4.0 candidate review
+# SecureCom v0.4.0 verification results
 
-**December 21, 2026 · Local simulators · Unreleased**
+**December 21, 2026 · Local simulators only**
 
-[What's changed](../CHANGELOG.md#unreleased) · [Simulator setup](simulator-setup.md) · [Build checks](testing.md#release-build-checks) · [Server verification](livekit-server.md)
+[What's changed](../CHANGELOG.md#v040--2026-12-21) · [Simulator setup](simulator-setup.md) · [Build checks](testing.md#release-build-checks) · [Server verification](livekit-server.md)
 
 All four [targeted calls](#four-targeted-calls) passed the [release checks](testing.md#release-acceptance-checks). All 40 calls in a [separate simulator run](#40-call-simulator-run) also passed. The [clean checkout](#clean-build-and-automated-checks) passed 75 automated tests with six skips and no failures. Physical iPhone behavior and network deployment remain unverified.
 
@@ -27,7 +27,7 @@ With those fixes in place, all 40 calls passed on a disposable simulator pair. T
 
 ## Earlier build checks
 
-The seven builds below used `525c1ab` plus uncommitted revisions to the offline acceptance reader and its tests. The app, backend, dependency locks and Mac controller matched the earlier candidate inputs.
+The seven builds below used `525c1ab` plus uncommitted revisions to the offline acceptance reader and its tests. The app, backend, dependency locks and Mac controller matched the earlier build inputs.
 
 | Target | Result |
 | --- | --- |
@@ -65,7 +65,7 @@ The slowest external observation of **Live** took 7,997 ms. In that instrumented
 
 ## Earlier evidence and open issues
 
-- **Regression suite.** The earlier candidate passed 178 of 186 selected tests with eight skips and zero failures. The revised reader later passed 11 focused tests. These are separate runs.
+- **Regression suite.** The earlier build passed 178 of 186 selected tests with eight skips and zero failures. The revised reader later passed 11 focused tests. These are separate runs.
 - **Call campaigns.** The first run accepted 21 of 22 attempts. The app switcher failed to deliver the intended exit on attempt 22, leaving cleanup unverified at cutoff. The next run accepted 38 of 39 attempts. The final recovery had an ambiguous packet sample at the pause boundary. That result remains inconclusive. Neither run completed 40 calls. The four targeted calls stand separately.
 - **Interface.** All four sampled Standard Release checks passed. One Debug accessibility check failed on the developer Logs button’s contrast. The larger [accessibility plan](testing.md#accessibility-checks) remains open.
 - **Diagnostic timing.** The final local-only input sample took 25.791 and 29.936 ms in two synthetic runs. Both used a stub audio room. The cause remains unknown and those values cannot establish microphone shutdown time on a phone.

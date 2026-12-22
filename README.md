@@ -2,7 +2,7 @@
 
 **Both phones must approve the same call before either microphone starts.** SecureCom is a SwiftUI prototype for two-person audio calls. A Node.js service verifies a digital signature from each enrolled phone before granting access to a LiveKit room.
 
-**v0.4.0 candidate · Local simulators only.** Approvals use post-quantum signatures. WebRTC encrypts audio between each phone and LiveKit. The server can access the audio. Calls are **not end-to-end encrypted**.
+**v0.4.0 · Local simulators only.** Approvals use post-quantum signatures. WebRTC encrypts audio between each phone and LiveKit. The server can access the audio. Calls are **not end-to-end encrypted**.
 
 [How it works](#how-it-works) · [Security design](#security-design) · [Performance](#performance-engineering) · [Run locally](#run-locally) · [Verification](#verification)
 
