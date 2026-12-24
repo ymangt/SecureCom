@@ -6,6 +6,8 @@ Run commands from the repository root after [installing the prerequisites](simul
 
 | Question | Check |
 | --- | --- |
+| Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
+| Do both apps still work across normal, interrupted and declined calls? | Run the [eight-call regression](expanded-campaign.md) during development. Keep the [40-call campaign](call-test-strategy.md#two-simulators-automated-ui) for release. |
 | Can both participants complete a call and shut down cleanly? | [Two-simulator smoke test](#two-simulator-smoke-test) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
@@ -93,9 +95,12 @@ Before tagging, run `bash scripts/node.sh npm audit --prefix Backend --omit=dev 
 These focused checks use disposable records, synthetic enrollment files and simulated provider responses. They do not start a call or change an installed app.
 
 ```sh
+# Reader and driver only
 bash scripts/node.sh --test scripts/release-acceptance.test.mjs
 python3 -B scripts/test_release_regression.py
-bash scripts/node.sh --test --test-name-pattern='Mac observations|pause cannot|Live windows|observer shares|rejoin time|performance rows|CPU windows|standard launch uses' DiagnosticsCollector/test.mjs
+
+# Full fast suite including the checked collector selection and synthetic audio
+bash scripts/test-fast.sh
 ```
 
 For Group H use the [paired release driver](diagnostics.md#repeatable-release-measurements) on the verified candidate. Check both scenarios and both release variants. Keep performance measurements even if a trial fails security acceptance. Investigate inconclusive checks before accepting a replacement batch.
@@ -117,6 +122,33 @@ JOHN_SIMULATOR_ID='john-simulator-id'
 xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id=$JOHN_SIMULATOR_ID" \
   -parallel-testing-enabled NO -only-testing:SecureComTests test
 ```
+
+### Isolated Swift fixtures
+
+Use a disposable iOS 27 simulator. These two schemes run XCTest bundles without an app host, enrolled identities, microphone access or a provider. Supply the disposable simulator’s ID in `FIXTURE_SIMULATOR_ID`.
+
+For the peer target on an Apple silicon Mac, use Xcode 27, GnuPG, Perl, Make and the pinned Node toolchain. The [build script](../scripts/build-peer-tls.sh) fetches OpenSSL 3.5.10 from the [official release](https://openssl-library.org/source/), checks the pinned SHA-256 and signature against the published primary fingerprint in a separate keyring, then builds static libraries under the ignored `build/PeerTLS` directory. The Apache 2.0 license is copied with each build. Only the peer test target links these archives. Rebuild them after changing SDKs or the dependency pin. The frame target needs no OpenSSL build.
+
+The [reference build](../scripts/build-peer-reference.sh) checks pinned hashes for the BoringSSL source and [RFC 9881 public key example](https://www.rfc-editor.org/rfc/rfc9881.html#appendix-C.2). It builds a second TLS implementation for macOS only. Supply CMake 3.22 or later. If CMake is absent, the script uses Python 3 and pip to fetch a pinned, hash-checked CMake 3.31.6 wheel into the ignored build directory.
+
+```sh
+bash scripts/build-peer-tls.sh
+bash scripts/build-peer-reference.sh
+# Boot the disposable simulator first. Omit the ID from both scripts for Mac-only endpoints.
+bash scripts/test-peer-tls.sh "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-peer-reference.sh "$FIXTURE_SIMULATOR_ID"
+# The XCTest schemes below require the simulator.
+for scheme in PeerTLSInteropTests FrameInteropTests; do
+  xcodebuild -project SecureCom.xcodeproj -scheme "$scheme" -destination "id=$FIXTURE_SIMULATOR_ID" \
+    -parallel-testing-enabled NO test || exit 1
+done
+```
+
+The [peer tests](../PeerTLSInteropTests/PeerHandshakeTests.swift) exercise the provisional hybrid TLS profile, signed approvals, both caller roles, rejection cases, single-use ownership and directional exporter comparisons in process. Repeat the peer scheme with `-configuration Release` for timings. Run separately with `-enableAddressSanitizer YES -enableUndefinedBehaviorSanitizer YES` and `-enableThreadSanitizer YES` for the harness. These flags do not instrument prebuilt archives.
+
+The [OpenSSL run](../scripts/test-peer-tls.sh) builds the endpoints, checks the service and relay fixtures and runs both caller roles in both approval orders over local pipes. The [reference run](../scripts/test-peer-reference.sh) reuses those endpoints and replaces the first Mac peer with BoringSSL. The two stacks share the Swift application logic and the wire observer. Node independently checks the approval bytes, signatures, transcript and generation context. The driver reports body sizes, local timings and remaining simulated lease. It never sends exporter material over the pipes. The [native comparison](../scripts/peer-tls-native.c) checks cross-library exporters in memory and exercises certificate, resumption and early-data policy.
+
+For cold measurements, run `xcrun simctl spawn "$FIXTURE_SIMULATOR_ID" "$PWD/build/PeerTLS/iphonesimulator-cold"` ten times. Each process measures native setup, TLS and the change in resident memory for two synthetic peers. The generic iOS endpoint is compile-only. The [PCM test](../FrameInteropTests/SyntheticPCMTests.swift) checks both synthetic directions against the Node fixture. Neither experiment sends voice or exercises the production service.
 
 ### Mac controller
 
