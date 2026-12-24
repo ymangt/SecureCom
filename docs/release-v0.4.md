@@ -74,4 +74,4 @@ The slowest external observation of **Live** took 7,997 ms. In that instrumented
 
 The 40-call run used the test fixes later committed in `3e615ae`. The clean checkout verification did not repeat those calls. Keep enrollment stores, private screenshots, raw reports and the server executable out of Git. If authorization, microphone shutdown, cleanup or enrollment continuity fails, stop validation and preserve the attempt. Keep both apps and the backend on a compatible protocol. Do not restore the affected LiveKit 1.13.11 binary.
 
-[Signed iPhone validation](diagnostics-hardware.md) still needs Face ID and key continuity, speech in both directions, audio routes and interruptions, microphone cutoff and remote provider enforcement. Hybrid post-quantum end-to-end encryption remains a [v0.5 proposal](../README.md#roadmap).
+[Signed iPhone validation](diagnostics-hardware.md) still needs Face ID and key continuity, speech in both directions, audio routes and interruptions, microphone cutoff and remote provider enforcement.

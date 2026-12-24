@@ -147,7 +147,3 @@ bash scripts/node.sh npm --prefix Backend start
 All seven builds and [four targeted simulator calls](docs/release-v0.4.md#four-targeted-calls) passed, including two recoveries after force quit. All 40 calls in a separate simulator reliability run also passed. [Physical iPhone tests](docs/diagnostics-hardware.md) still need to confirm signing, microphone cutoff and audible speech in both directions.
 
 [Verification results and limitations](docs/release-v0.4.md) · [Changelog](CHANGELOG.md)
-
-## Roadmap
-
-The priority for **v0.5** is [end-to-end media encryption](https://docs.livekit.io/transport/encryption/). The proposed hybrid post-quantum key exchange would authenticate the enrolled devices and let LiveKit route audio without access to the keys.
