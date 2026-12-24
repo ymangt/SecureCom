@@ -18,6 +18,52 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = "com.ymangt.SecureCom"
+PLAN_VERSION = 2
+READER_VERSION = 3
+
+# (caller, app to dismiss, operator description). The other participant ends the call.
+SCENARIOS = {
+    "A": ("A", None, "John calls Mark · Mark hangs up"),
+    "B": ("B", "B", "Mark calls John · force quit and rejoin Mark · John hangs up"),
+    "C": ("B", None, "Mark calls John · John hangs up"),
+    "D": ("A", "A", "John calls Mark · force quit and rejoin John · Mark hangs up"),
+    "E": ("A", None, "John approves · Mark declines"),
+    "F": ("B", "B", "Mark quits · John hangs up before Mark reopens"),
+}
+EXTRA = [("C", "instrumented"), ("D", "instrumented"), ("E", "instrumented"), ("F", "instrumented")]
+
+
+def simctl(*args):
+    return sp.check_output(["xcrun", "simctl", *args], timeout=120, text=True, stderr=sp.DEVNULL)
+
+
+def fresh_pair(ids, pairs, state):
+    # A fresh simulator boot clears observer history without erasing app data.
+    # Validate the entire pair before touching either device. Never use "all".
+    selected = [p for p in pairs if p["id"] == "iphone17"]
+    if (len(selected) != 1 or ids != [selected[0]["john"], selected[0]["mark"]] or
+            len(set(ids)) != 2 or state.get("ready") is not False or state.get("serviceBoot") or
+            state.get("error") or not isinstance(state.get("runs"), list) or
+            any(not run.get("stop") for run in state["runs"])):
+        raise RuntimeError("Fresh boot requires the idle, enrolled iPhone 17 pair and stopped Diagnostics.")
+    devices = json.loads(simctl("list", "devices", "available", "--json"))["devices"]
+    statuses = {d["udid"]: d["state"] for group in devices.values() for d in group}
+    if any(statuses.get(key) not in ("Booted", "Shutdown") for key in ids):
+        raise RuntimeError("Both test simulators must be available before a fresh boot.")
+    for key in ids:
+        if statuses[key] == "Booted":
+            simctl("shutdown", key)
+    # The existing Diagnostics launcher boots the selected devices on demand.
+
+
+def prepare_fresh_pair():
+    if enrollment_snapshot(ROOT / "Backend/private") is None:
+        raise RuntimeError("Missing simulator enrollment. No devices restarted.")
+    ids = [str(UUID(os.environ["SC_TEST_" + phone])).upper() for phone in "AB"]
+    status = sp.check_output(["bash", "scripts/node.sh", "DiagnosticsCollector/controller.mjs"],
+                             cwd=ROOT, input='{"action":"status"}', text=True, timeout=30)
+    state = json.loads(status)
+    fresh_pair(ids, state.get("pairs", []), state)
 
 
 def enrollment_snapshot(private):
@@ -42,16 +88,39 @@ def enrollment_result(baseline, current):
     return "pass" if baseline == current else "fail"
 
 
-def results(ids):
-    return sp.run(["bash", "scripts/node.sh", "scripts/release-results.mjs", *ids],
+def results(ids, *, expanded=False):
+    flags = [f"--v{READER_VERSION}"]
+    if expanded:
+        flags.append("--expanded")
+    return sp.run(["bash", "scripts/node.sh", "scripts/release-results.mjs", *flags, *ids],
                   cwd=ROOT, text=True, stdout=sp.PIPE,
                   env=dict(os.environ, SC_REQUIRE_ACCEPTANCE="1", SC_VERIFY_RECOVERY="1", SC_VERIFY_RENEWAL="1"))
 
 
-def accepted_trial(run_id, path):
+def verified_rows(report, ids):
+    rows = report.get("trials", [])
+    if len(rows) != len(ids):
+        raise RuntimeError("Unexpected number of validated trials")
+    for row, run_id in zip(rows, ids):
+        if (row.get("run") != run_id or row.get("readerVersion") != READER_VERSION or
+                not all(row.get(k) for k in ("test", "revision", "revisionDigest", "image", "variant", "scenario")) or
+                any(row.get(k, {}).get("status") != "pass" for k in ("security", "performance"))):
+            raise RuntimeError("Missing release acceptance or trial identity")
+    return rows
+
+
+def revalidate(saved, *, expanded):
+    ids = [row["run"] for row in saved]
+    result = results(ids, expanded=expanded)
+    if result.returncode or verified_rows(json.loads(result.stdout), ids) != saved:
+        raise RuntimeError("Saved trial changed or lost release acceptance. Inspect the retained batch.")
+    return result.stdout
+
+
+def accepted_trial(run_id, path, *, expanded=False):
     # Write even a failed result before checking its exit status. This runs
     # outside the retry loop, so an adverse measurement cannot be replaced.
-    result = results([run_id])
+    result = results([run_id], expanded=expanded)
     report = json.loads(result.stdout) if result.stdout else {"error": "No validated release result"}
     if (path / "enrollment-blocked").exists():
         report["teardown"] = "enrollment-blocked"
@@ -66,18 +135,17 @@ def accepted_trial(run_id, path):
         raise RuntimeError("Release checks did not pass. Inspect the retained trial.")
     if "controller" in report:
         raise RuntimeError("Controller verification failed. Inspect the private session.log")
-    trial = report["trials"][0]
-    if trial["security"]["status"] != "pass" or trial["performance"]["status"] != "pass":
-        raise RuntimeError("Missing release acceptance")
-    return dict(trial, run=run_id)
+    return verified_rows(report, [run_id])[0]
 
 
 class Trial:
-    def __init__(self, parent, scenario, variant, index):
+    def __init__(self, parent, scenario, variant, index, *, show_windows=True, expanded=False):
         self.path = parent / f"{scenario}-{variant}-{index}"
         self.path.mkdir(mode=0o700)
         self.scenario = scenario
         self.variant = variant
+        self.show_windows = show_windows
+        self.expanded = expanded
         self.devices = {s: str(UUID(os.environ["SC_TEST_" + s])).upper() for s in "AB"}
         if self.devices["A"] == self.devices["B"]:
             raise ValueError("Choose two distinct enrolled simulator devices")
@@ -96,8 +164,11 @@ class Trial:
         # One private, local reader per launch. Only recognized states and
         # enabled control tokens leave Diagnostics. Never request an AX tree
         # for a normal call screen or treat an unavailable read as a result.
-        return self.request(dict(action="observation", run=self.run_id, source=phone,
-                                 operation=operation, after=self.after[phone], control=control, version=version))
+        request = dict(action="observation", run=self.run_id, source=phone,
+                       operation=operation, after=self.after[phone], control=control, version=version)
+        if self.expanded and operation == "release" and control in ("join", "approve"):
+            request["transition"] = True
+        return self.request(request)
 
     def request(self, request, timeout=3):
         root = Path(os.environ.get("SC_LIBRARY", Path.home() / "Library/Application Support/SecureCom Diagnostics"))
@@ -116,7 +187,7 @@ class Trial:
     def token(label):
         if label.startswith("Start call with"):
             return "start"
-        return {"Approve": "approve", "Join Audio": "join", "Hang Up": "hangup",
+        return {"Decline": "decline", "Approve": "approve", "Join Audio": "join", "Hang Up": "hangup",
                 "Live": "live", "Mic off · Waiting for peer audio": "paused",
                 "app switcher": "switcher"}[label]
 
@@ -151,7 +222,7 @@ class Trial:
                 self.event(phone, "verifying uncertain tap")
             finally:
                 self.after[phone] = int(time.time() * 1000)
-                self.observe(phone, "release", version=version)
+                self.observe(phone, "release", key, version=version)
             # Allow a fresh read after two 4.2 s observer timeouts and their
             # backoffs. This only bounds the wait, never the acceptance checks.
             end = time.monotonic() + 16
@@ -178,32 +249,39 @@ class Trial:
             time.sleep(.3)
         raise TimeoutError("Diagnostics did not signal " + name)
 
-    def mark_running(self):
-        processes = sp.check_output(["xcrun", "simctl", "spawn", self.devices["B"],
+    def running(self, phone):
+        processes = sp.check_output(["xcrun", "simctl", "spawn", self.devices[phone],
                                      "launchctl", "list"], text=True, timeout=6)
         return BUNDLE + "[" in processes
 
-    def interrupt(self):
-        version = self.wait("B", "app switcher", 9, reserve=True)
+    def interrupt(self, phone, peer):
+        version = self.wait(phone, "app switcher", 9, reserve=True)
         try:
-            self.dismiss()
+            self.dismiss(phone)
         finally:
-            self.observe("B", "release", version=version)
+            self.observe(phone, "release", version=version)
         self.after["A"] = self.after["B"] = int(time.time() * 1000)
         time.sleep(4)
-        self.wait("A", "Mic off · Waiting for peer audio", 7)
+        self.wait(peer, "Mic off · Waiting for peer audio", 7)
+        if self.scenario == "F":
+            self.advance(peer, "Hang Up")
+            self.wait(peer, "Start call with")
+            if self.running(phone):
+                raise RuntimeError("Dismissed app restarted before the hangup was confirmed")
         (self.path / "reopen").touch()
         self.marker("reopened", 35)
-        self.wait("B", "Join Audio", 10)
+        if self.scenario == "F":
+            return
+        self.wait(phone, "Join Audio", 10)
         time.sleep(1)
-        self.advance("B", "Join Audio")
+        self.advance(phone, "Join Audio")
         self.both("Live")
         time.sleep(4)
 
-    def dismiss(self):
-        if not self.mark_running():
-            raise RuntimeError("SecureCom must be live on B")
-        self.event("B", "entering app switcher")
+    def dismiss(self, phone):
+        if not self.running(phone):
+            raise RuntimeError("SecureCom must be live on the selected simulator")
+        self.event(phone, "entering app switcher")
         def card_at_swipe(node):
             if node.get("AXLabel") == "SecureCom" and node.get("type") == "GenericElement":
                 frame = node["frame"]
@@ -212,10 +290,10 @@ class Trial:
             return any(card_at_swipe(c) for c in node.get("children", []))
 
         for _ in range(2):
-            self.axe("B", "batch", "--step", "button home", "--step", "sleep 0.08",
+            self.axe(phone, "batch", "--step", "button home", "--step", "sleep 0.08",
                      "--step", "button home")
             time.sleep(1.2)
-            view = json.loads(self.axe("B", "describe-ui"))[0]
+            view = json.loads(self.axe(phone, "describe-ui"))[0]
             if view.get("AXLabel") != "SecureCom" and card_at_swipe(view):
                 break
             if view.get("AXLabel") != "SecureCom":
@@ -227,7 +305,7 @@ class Trial:
         # Keep this timestamp private and never save the process identifier.
         processes = sp.check_output(["ps", "-axo", "pid,comm"], text=True)
         ids = [int(row.split()[0]) for row in processes.splitlines()
-               if self.devices["B"] in row and row.endswith("/SecureCom.app/SecureCom")]
+               if self.devices[phone] in row and row.endswith("/SecureCom.app/SecureCom")]
         if len(ids) != 1:
             raise RuntimeError("Could not uniquely identify the returning simulator app")
         done = threading.Event()
@@ -240,51 +318,67 @@ class Trial:
                 while not done.is_set():
                     updates = queue.control(None, 1, .25)
                     if updates and updates[0].fflags & select.KQ_NOTE_EXIT:
-                        self.event("B", "process exit notification")
+                        self.event(phone, "process exit notification")
                         return True
                 return False
 
             ended = pool.submit(timestamp_exit)
             try:
-                self.flick_card(card_at_swipe)
+                self.flick_card(phone, card_at_swipe)
                 if not ended.result(timeout=3):
                     raise RuntimeError("Missing simulator exit notification")
             finally:
                 done.set()
-        self.event("B", "process absent")
+        self.event(phone, "process absent")
 
-    def flick_card(self, card_at_swipe):
+    def flick_card(self, phone, card_at_swipe):
         for attempt in range(2):
             if attempt:
                 # On a busy simulator AXe can report a successful swipe while
                 # the card never moved. Recheck its identity before touching it.
-                view = json.loads(self.axe("B", "describe-ui"))[0]
-                if not self.mark_running():
+                view = json.loads(self.axe(phone, "describe-ui"))[0]
+                if not self.running(phone):
                     break
                 if view.get("AXLabel") == "SecureCom" or not card_at_swipe(view):
                     raise RuntimeError("Cannot verify the app card for a second flick")
-                self.event("B", "repeat flick on verified SecureCom card")
+                self.event(phone, "repeat flick on verified SecureCom card")
             else:
-                self.event("B", "flick app card")
+                self.event(phone, "flick app card")
             # Continuous motion from the verified card center also works when
             # the simulator drops a short swipe. Never force-terminate instead.
-            self.axe("B", "drag", "--start-x", "220", "--start-y", "532",
+            self.axe(phone, "drag", "--start-x", "220", "--start-y", "532",
                      "--end-x", "220", "--end-y", "8", "--duration", "0.32", "--steps", "24")
             for _ in range(6):
-                if not self.mark_running():
+                if not self.running(phone):
                     break
                 time.sleep(.4)
-            if not self.mark_running():
+            if not self.running(phone):
                 break
         else:
-            raise RuntimeError("B did not exit")
+            raise RuntimeError("Selected app did not exit")
+
+    def drive_call(self):
+        first, quit_phone, _ = SCENARIOS[self.scenario]
+        second = "B" if first == "A" else "A"
+        self.advance(first, "Start call with " + ("Mark" if first == "A" else "John"))
+        self.advance(first, "Approve")
+        if self.scenario == "E":
+            self.advance(second, "Decline")
+            return
+        self.advance(second, "Approve")
+        self.both("Live")
+        time.sleep(7)  # Comparable CPU window even with rapid Live.
+        if quit_phone:
+            self.interrupt(quit_phone, second)
+        if self.scenario != "F":
+            self.advance(second, "Hang Up")
 
     def run(self, baseline):
-        first, second = ("A", "B") if self.scenario == "A" else ("B", "A")
-        note = ("A · John calls Mark · Mark hangs up" if first == "A"
-                else "B · Mark calls John · force quit and rejoin Mark · John hangs up")
+        _, quit_phone, description = SCENARIOS[self.scenario]
+        note = f"{self.scenario} · {description}"
         env = dict(os.environ, SC_RELEASE_BENCHMARK="1", SC_HUB_TEST=str(self.path),
-                   SC_HUB_VARIANT=self.variant, SC_HUB_REOPEN=first, SC_HUB_NOTE=note)
+                   SC_HUB_WINDOWS="1" if self.show_windows else "0",
+                   SC_HUB_VARIANT=self.variant, SC_HUB_REOPEN=quit_phone or "", SC_HUB_NOTE=note)
         print(self.path, flush=True)
         with (self.path / "session.log").open("w") as log:
             self.session = sp.Popen(["swift", "test", "--package-path", "DiagnosticsMac",
@@ -298,15 +392,7 @@ class Trial:
                 # Leave a durable boundary for retries AND --resume, even if
                 # the runner dies during a tap or before it can save a verdict.
                 (self.path / "call-attempted").touch(exist_ok=False)
-                self.advance(first, "Start call with " + ("Mark" if first == "A" else "John"))
-                self.advance(first, "Approve")
-                self.advance(second, "Approve")
-                self.both("Live")
-                # Leave a full, comparable 7 s CPU window even with rapid Live.
-                time.sleep(7)
-                if first == "B":
-                    self.interrupt()
-                self.advance(second, "Hang Up")
+                self.drive_call()
                 self.both("Start call with")
                 time.sleep(4)
                 continuity = enrollment_result(baseline, enrollment_snapshot(ROOT / "Backend/private"))
@@ -321,7 +407,7 @@ class Trial:
         return (self.path / "started").read_text()
 
 
-def execute_trial(folder, scenario, variant, index, repeat, retries):
+def execute_trial(folder, scenario, variant, index, repeat, retries, *, show_windows=True, expanded=False):
     seq = index
     while (folder / f"{scenario}-{variant}-{seq}").exists():
         prior = folder / f"{scenario}-{variant}-{seq}"
@@ -333,7 +419,7 @@ def execute_trial(folder, scenario, variant, index, repeat, retries):
     if baseline is None:
         raise RuntimeError("Cannot confirm both simulator enrollment profiles. No trial started.")
     for attempt in range(retries + 1):
-        driver = Trial(folder, scenario, variant, seq)
+        driver = Trial(folder, scenario, variant, seq, show_windows=show_windows, expanded=expanded)
         try:
             try:
                 run_id = driver.run(baseline)
@@ -349,58 +435,79 @@ def execute_trial(folder, scenario, variant, index, repeat, retries):
             seq += repeat
             time.sleep(2)
             continue
-        return accepted_trial(run_id, driver.path)
+        return accepted_trial(run_id, driver.path, expanded=expanded)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=1, choices=range(1, 101))
-    parser.add_argument("--scenario", choices=["A", "B", "both"], default="both")
-    parser.add_argument("--variant", choices=["standard", "instrumented", "both"], default="standard")
+    parser.add_argument("--expanded", action="store_true", help="Run four release cases plus four instrumented edge cases")
+    parser.add_argument("--fresh", action="store_true",
+                        help="Restart only the selected enrolled simulator pair before a new expanded batch")
+    parser.add_argument("--scenario", choices=["A", "B", "both"])
+    parser.add_argument("--variant", choices=["standard", "instrumented", "both"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--retries", type=int, default=0, choices=range(4))
+    parser.add_argument("--no-windows", action="store_true",
+                        help="Skip Device Hub window presentation while retaining all simulator UI actions")
     parser.add_argument("--resume", type=Path, help="Private interrupted batch directory")
     args = parser.parse_args()
+    if args.fresh and (not args.expanded or args.resume):
+        parser.error("--fresh applies only to a new --expanded batch")
+    if args.expanded and (args.repeat != 1 or args.scenario or args.variant):
+        parser.error("--expanded selects exactly eight trials and cannot be combined with scenario or variant selection")
+    args.scenario = args.scenario or "both"
+    args.variant = args.variant or ("both" if args.expanded else "standard")
     os.umask(0o077)
     folder = args.resume or Path(tempfile.mkdtemp(prefix="sc-trials.", dir="/private/tmp"))
     if folder.resolve().parent != Path("/private/tmp") or folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
         raise ValueError("Use an owner-only batch directory in /private/tmp")
-    options = dict(seed=args.seed, repeat=args.repeat, variant=args.variant, scenario=args.scenario)
+    options = dict(seed=args.seed, repeat=args.repeat, variant=args.variant, scenario=args.scenario,
+                   planVersion=PLAN_VERSION, readerVersion=READER_VERSION)
+    if args.expanded:
+        options["expanded"] = True
+    # Old plans always presented the pair. Never mix presentation modes on resume.
+    if args.no_windows:
+        options["windows"] = False
     spec = folder / "plan.json"
     if args.resume:
         if json.loads(spec.read_text()) != options:
             raise ValueError("Batch parameters changed")
     else:
+        if args.fresh:
+            prepare_fresh_pair()
+            (folder / "fresh-boot").touch(exist_ok=False)
         spec.write_text(json.dumps(options))
     print("Batch", folder, flush=True)
     rng = random.Random(args.seed)
-    ids = []
+    trials = {}
     images = {}
     for index in range(args.repeat):
         order = [(s, v) for s in ("AB" if args.scenario == "both" else args.scenario)
                  for v in (["instrumented", "standard"] if args.variant == "both" else [args.variant])]
         rng.shuffle(order)
+        if args.expanded:
+            # Exercise the new paths first, then run the unchanged seeded release block.
+            order = EXTRA + order
         for scenario, variant in order:
             done = folder / f"{index}-{scenario}-{variant}.json"
             if done.exists():
                 trial = json.loads(done.read_text())
-                if trial.get("security", {}).get("status") != "pass" or results([trial["run"]]).returncode:
-                    raise RuntimeError("Saved trial has no current release acceptance")
+                revalidate([trial], expanded=args.expanded)
             else:
-                trial = execute_trial(folder, scenario, variant, index, args.repeat, args.retries)
+                trial = execute_trial(folder, scenario, variant, index, args.repeat, args.retries,
+                                      show_windows=not args.no_windows, expanded=args.expanded)
                 with done.open("x") as f:
                     json.dump(trial, f)
-            if trial["variant"] != variant or trial["scenario"] != scenario or trial["run"] in ids:
+            if trial["variant"] != variant or trial["scenario"] != scenario or trial["run"] in trials:
                 raise RuntimeError("Unexpected trial identity")
             if images.setdefault(variant, trial["image"]) != trial["image"]:
                 raise RuntimeError("App image changed during the batch")
-            ids.append(trial["run"])
-            print(f"Verified {len(ids)} · test {trial['test']:04d} · {scenario} {variant}", flush=True)
+            trials[trial["run"]] = trial
+            print(f"Verified {len(trials)} · test {trial['test']:04d} · {scenario} {variant}", flush=True)
     # A failed safety check must stop the comparison, never trigger a retry
     # that would replace a valid but concerning measurement.
-    summary = results(ids)
-    print(summary.stdout, flush=True)
-    summary.check_returncode()
+    print(revalidate(list(trials.values()), expanded=args.expanded), flush=True)
 
 
 if __name__ == "__main__":
