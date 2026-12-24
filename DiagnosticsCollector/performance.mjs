@@ -71,6 +71,7 @@ export function classify(tree,pid,controls=new Set()) {
             if (item.enabled!==false) {
                 if (/^Start call with (John|Mark)$/.test(label)) controls.add('start');
                 if (label==='Approve') controls.add('approve');
+                if (label==='Decline') controls.add('decline');
                 if (label==='Join Audio') controls.add('join');
                 if (label==='Hang Up') controls.add('hangup');
             }
@@ -145,11 +146,12 @@ export class Monitor {
     // The regression driver reuses the same sanitized observation. Reserve
     // the gap before a control action, never competing with an in-flight read.
     // A lost driver cannot suspend sampling indefinitely.
-    observation({source,operation,after,version,control}) {
+    observation({source,operation,after,version,control,transition}) {
         const channel=this.channels.get(source);
         if (!channel || !channel.active()) return {};
         if (operation==='release') {
-            if (version===channel.reserved) {
+            if (channel.reserved!==undefined && version===channel.reserved) {
+                if (transition===true) this.transitionUntil=performance.now()+2500;
                 channel.heldUntil=0;
                 channel.latest=undefined;
                 channel.reserved=undefined;
@@ -165,6 +167,16 @@ export class Monitor {
             channel.heldUntil=performance.now()+(control==='switcher'?18000:6000);
         }
         return hit;
+    }
+    readDelay(sample,misses) {
+        if (misses) return 350*misses;
+        const states=sample.states??[];
+        if (states.includes('live') || states.includes('away')) return 330;
+        // During the brief path to Live, spend less time asleep between
+        // consecutive queries. Never overlap reads or change quality bounds.
+        if (performance.now()<this.transitionUntil &&
+            (states.includes('mic') || states.includes('paused'))) return 60;
+        return 220;
     }
     async screen(sample,key,pid,active,channel) {
         channel.reading=true;
@@ -226,8 +238,7 @@ export class Monitor {
             if (!screen && performance.now()>=channel.heldUntil) {
                 screen=this.screen(sample,key,pid,active,channel).then(()=>{
                     misses=sample.unavailable?Math.min(3,misses+1):0;
-                    const steady=sample.states?.includes('live') || sample.states?.includes('away');
-                    return sleep(misses?350*misses:steady?330:220);
+                    return sleep(this.readDelay(sample,misses));
                 }).finally(()=>{ screen=undefined; });
             }
             if (screen) await Promise.race([screen,sleep(500)]);

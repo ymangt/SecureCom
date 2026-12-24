@@ -242,11 +242,13 @@ enum Bridge {
     selectPair(pair.id)
   }
   let simulatorPorts: (approval: Int, media: Int, udp: Int)
+  private let presentSimulatorWindows: Bool
   var simulatorAddress: String { "http://127.0.0.1:\(simulatorPorts.approval)" }
   var approval: String
 
-  init(simulatorPorts: (Int, Int, Int) = (8787, 7880, 7882)) {
+  init(simulatorPorts: (Int, Int, Int) = (8787, 7880, 7882), presentSimulatorWindows: Bool = true) {
     self.simulatorPorts = simulatorPorts
+    self.presentSimulatorWindows = presentSimulatorWindows
     self.approval = "http://127.0.0.1:\(simulatorPorts.0)"
   }
   // A local development build can use the existing server without copying any service state.
@@ -437,7 +439,7 @@ enum Bridge {
         } else if (action == "start" && input["together"] as? Bool == true
           && run.launches.contains(where: { $0.source != "N" }))
           || (action == "launch" && input["source"] as? String != "N") {
-          await manageWindows(ids, close: false)
+          if presentSimulatorWindows { await manageWindows(ids, close: false) }
         }
       } catch is CancellationError {
         await refresh()

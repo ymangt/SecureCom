@@ -32,7 +32,7 @@ final class DeviceHubTests: XCTestCase {
     guard let folder = env["SC_HUB_TEST"], folder.hasPrefix("/private/tmp/"),
       let a = env["SC_TEST_A"], let b = env["SC_TEST_B"], a != b
     else { throw XCTSkip("Requires an opt-in local call test") }
-    let session = Session()
+    let session = Session(presentSimulatorWindows: env["SC_HUB_WINDOWS"] != "0")
     func waitForAction() async throws {
       for _ in 0..<7200 where session.busy { try await Task.sleep(for: .milliseconds(100)) }
       XCTAssertFalse(session.busy)
@@ -61,7 +61,9 @@ final class DeviceHubTests: XCTestCase {
     }
     if let note = env["SC_HUB_NOTE"] { session.note = note }
     session.variant = try XCTUnwrap(TestBuild(rawValue: env["SC_HUB_VARIANT"] ?? "developer"))
-    let forceQuit = env["SC_HUB_REOPEN"] == "B"
+    let returning = env["SC_HUB_REOPEN"] ?? ""
+    guard ["", "A", "B"].contains(returning) else { throw CocoaError(.fileReadCorruptFile) }
+    let forceQuit = !returning.isEmpty
     let external = session.externalOnly
     session.minutes = 10
     let setup = NSHostingView(rootView: Setup().environment(session))
@@ -90,13 +92,14 @@ final class DeviceHubTests: XCTestCase {
       var reopened = false
       for _ in 0..<1080 {
         if forceQuit && !reopened && FileManager.default.fileExists(atPath: marker.appending(path: "reopen").path) {
-          session.perform("launch", ["source":"B", "recoverInterrupted":true])
+          session.perform("launch", ["source":returning, "recoverInterrupted":true])
           try await waitForAction()
           for _ in 0..<50 where session.selected?.launches.last?.build == nil {
             try await Task.sleep(for: .milliseconds(300))
             await session.refresh()
           }
           XCTAssertNotNil(session.selected?.launches.last?.build)
+          XCTAssertEqual(session.selected?.launches.last?.source, returning)
           try Data().write(to: marker.appending(path: "reopened"))
           reopened = true
         }
