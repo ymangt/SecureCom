@@ -6,6 +6,18 @@
 
 Independent human review is optional. The Phase 1A evidence includes AI review, primary sources, interoperability tests and failure cases. No professional security audit has been performed. The integration and release checks below still apply.
 
+## Security follow-up
+
+Before Phase 2, verify the [Swift and mobile checks](testing.md#swift-security-checks) on the development branch. Test enrollment on a fresh simulator, including secure entry and rejection of keyboard extensions. Confirm that observation IDs still correlate requests without affecting authorization.
+
+Before deployment, record decisions on the following items and the tests that support them.
+
+| Decision | Evidence to collect |
+| --- | --- |
+| Server identity | Review the approval service and LiveKit signaling separately. If the operator controls key rotation and needs pinning, keep normal TLS trust and add current and backup public keys. Exercise valid rotation, a wrong key, an expired certificate, a wrong hostname and recovery. Peer TLS and collector pins serve different purposes. |
+| Compromised phones | On signed test phones, check system keyboard selection with a third-party keyboard installed. Evaluate server-verified App Attest for enrollment, including unsupported devices, unavailable service and replayed assertions. Document the policy for suspected jailbreaks and the limits of endpoint trust. |
+| App inspection and tampering | Retain server-side approval checks and verify that release builds exclude developer tooling and secrets. Decide whether a specific tampering risk warrants additional runtime checks. Test false positives and recovery before enforcing a block. |
+
 ## Available before v0.5
 
 Run `bash scripts/test-fast.sh`. The [fixture tests](../scripts/synthetic-audio.test.mjs) exercise both directions, reduced gain, swapped sources, silence, truncated and extra samples, and losses at the beginning, middle and end. They also check that the shared [diagnostics schema](../Backend/evidence.mjs) rejects synthetic sensitive fields. Test the command-line path entirely in memory with
