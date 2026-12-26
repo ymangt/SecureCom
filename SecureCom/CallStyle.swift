@@ -51,6 +51,10 @@ struct CallButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     private var type = CallType()
 
+    init(kind: Kind) {
+        self.kind = kind
+    }
+
     private var background: Color {
         if kind == .secondary { return .clear }
         guard enabled else { return CallStyle.disabled }
@@ -73,9 +77,13 @@ struct CallButtonStyle: ButtonStyle {
 }
 
 struct VerifiedBadge: View {
-    var live = false
+    let live: Bool
     @Environment(\.dynamicTypeSize) private var size
     private var type = CallType()
+
+    init(live: Bool = false) {
+        self.live = live
+    }
 
     var body: some View {
         HStack(spacing: 8) {

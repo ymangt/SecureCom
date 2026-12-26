@@ -11,6 +11,11 @@ struct ReleaseCallView: View {
     @Environment(\.openURL) private var openURL
     @State private var microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
 
+    init(model: CallModel, person: Person) {
+        self.model = model
+        self.person = person
+    }
+
     private var call: CallPresentation {
         CallPresentation(model: model, person: person, microphoneDenied: microphoneDenied)
     }

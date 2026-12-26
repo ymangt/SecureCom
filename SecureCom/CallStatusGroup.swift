@@ -5,6 +5,10 @@ struct CallStatusGroup: View {
     @Environment(\.dynamicTypeSize) private var size
     private var type = CallType()
 
+    init(call: CallPresentation) {
+        self.call = call
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if call.model.active {
@@ -135,6 +139,12 @@ struct LiveApprovals: View {
     let toggle: () -> Void
     @Environment(\.dynamicTypeSize) private var size
     private var type = CallType()
+
+    init(call: CallPresentation, expanded: Bool, toggle: @escaping () -> Void) {
+        self.call = call
+        self.expanded = expanded
+        self.toggle = toggle
+    }
 
     var body: some View {
         VStack(spacing: 0) {
