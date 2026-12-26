@@ -141,7 +141,7 @@ final class Diagnostics {
     init?(run: String, source: String, server: URL? = nil, directory: URL? = nil, epoch: String? = nil, capacity: Int = 128) {
         guard ["A","B"].contains(source), run.utf8.count == 32,
               run.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
-        self.epoch = epoch ?? Self.random()
+        self.epoch = epoch ?? Self.makeDiagnosticID()
         self.run = run
         approvedServer = server
         self.source = source
@@ -287,7 +287,8 @@ final class Diagnostics {
         record(.marker) { $0.mark = mark }
     }
 
-    private static func random() -> String {
+    // Log epochs and request labels share a 32-character lowercase hex format.
+    private static func makeDiagnosticID() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
@@ -297,15 +298,15 @@ final class Diagnostics {
 
     func link(_ request: inout URLRequest, server: URL? = nil) -> String? {
         guard !closing, !finished else { return nil }
-        let nonce = Self.random()
+        let observationID = Self.makeDiagnosticID()
         var allowed = approvedServer != nil && approvedServer == server
         #if targetEnvironment(simulator)
         if approvedServer == nil && ["127.0.0.1", "localhost"].contains(server?.host ?? "") { allowed = true }
         #endif
         if allowed {
-            request.setValue("\(run).\(source).\(nonce)", forHTTPHeaderField: "X-SC-Observation")
+            request.setValue("\(run).\(source).\(observationID)", forHTTPHeaderField: "X-SC-Observation")
         }
-        return alias(nonce)
+        return alias(observationID)
     }
 
     func withOperation(_ body: @MainActor () async -> Void) async {

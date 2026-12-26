@@ -589,6 +589,39 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testDiagnosticIDsKeepWireFormatAndStaySeparateFromAuthorization() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let server = try XCTUnwrap(URL(string: "https://approval.example.test:8788"))
+        let run = String(repeating: "a", count: 32)
+        let log = try XCTUnwrap(Diagnostics(run: run, source: "A", server: server, directory: directory))
+        var first = URLRequest(url: server)
+        first.setValue("Bearer test-only", forHTTPHeaderField: "Authorization")
+        var second = URLRequest(url: server)
+        var unrelated = URLRequest(url: server)
+        let firstAlias = log.link(&first, server: server)
+        let secondAlias = log.link(&second, server: server)
+        _ = log.link(&unrelated, server: URL(string: "https://other.example.test:8788"))
+        log.stop()
+        await log.drain()
+
+        XCTAssertFalse(log.failed)
+        XCTAssertTrue(log.epoch.scHex())
+        XCTAssertEqual(first.value(forHTTPHeaderField: "Authorization"), "Bearer test-only")
+        XCTAssertNil(second.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(unrelated.value(forHTTPHeaderField: "X-SC-Observation"))
+        var ids: Set<String> = [log.epoch]
+        for (request, alias) in [(first, firstAlias), (second, secondAlias)] {
+            let header = try XCTUnwrap(request.value(forHTTPHeaderField: "X-SC-Observation"))
+            let id = String(header.suffix(32))
+            XCTAssertTrue(id.scHex())
+            XCTAssertEqual(header, "\(run).A.\(id)")
+            XCTAssertEqual(alias, log.alias(id))
+            XCTAssertTrue(ids.insert(id).inserted)
+        }
+    }
+
+    @MainActor
     func testDiagnosticSimulatorLaunchAndOfflineStop() async throws {
         #if targetEnvironment(simulator)
         let run = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
