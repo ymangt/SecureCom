@@ -1,0 +1,84 @@
+name: CodeQL for SecureCom
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '41 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  swift:
+    name: Swift (${{ matrix.configuration }})
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # A branch with an open PR triggers both events. Limit simultaneous Mac requests.
+      max-parallel: 1
+      matrix:
+        configuration: [release, debug]
+    env:
+      # CodeQL cannot trace Xcode 27. This setting is scoped to the CI job.
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check analysis toolchain
+        run: |
+          xcodebuild -version
+          xcrun swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build pinned LiveKit dependencies before tracing
+        run: bash .github/codeql/build-swift.sh ${{ matrix.configuration }} dependencies
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: swift
+          build-mode: manual
+      - name: Compile first-party iOS Swift modules under CodeQL
+        run: bash .github/codeql/build-swift.sh ${{ matrix.configuration }} sources
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        id: analysis
+        with:
+          category: /language:swift/${{ matrix.configuration }}
+          # GitHub rejects custom CodeQL uploads while default setup is on.
+          upload: ${{ vars.SECURECOM_ADVANCED_CODEQL == 'true' && 'always' || 'never' }}
+          upload-database: false
+      - name: Verify Swift extraction and report findings
+        env:
+          DATABASE: ${{ fromJSON(steps.analysis.outputs.db-locations || '{}').swift }}
+          REPORTS: ${{ steps.analysis.outputs.sarif-output }}
+        run: |
+          python3 .github/codeql/check-swift.py ${{ matrix.configuration }} \
+            "${DATABASE:?Missing Swift database path}" "${REPORTS:?Missing Swift report path}"
+
+  # Only replace GitHub's other default scans as part of an explicit repository
+  # migration. Activating this workflow on a branch leaves default setup intact.
+  interpreted:
+    name: Analyze ${{ matrix.language }}
+    if: github.event.repository.visibility == 'public' && vars.SECURECOM_ADVANCED_CODEQL == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

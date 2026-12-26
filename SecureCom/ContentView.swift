@@ -43,6 +43,7 @@ struct MicrophoneReadiness: View {
                         Text("Microphone access is off. \(CallPresentation.settingsHelp)")
                     } else {
                         Text("You can also allow access during your first call. Granting permission doesn’t start audio.")
+                            .foregroundStyle(Color(uiColor: .label))
                     }
                 }
             }
@@ -169,6 +170,9 @@ struct ContentView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Logs") { showsLogs = true }
+                        .buttonStyle(.borderedProminent)
+                        .tint(actionBlue)
+                        .foregroundStyle(.white)
                         .accessibilityHint("View diagnostic logs and manage phone copies.")
                         .accessibilityIdentifier("diagnostic-library")
                 }
@@ -231,7 +235,7 @@ struct ContentView: View {
                     .keyboardType(.URL)
                     .textContentType(.URL)
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                 #else
                 if let server = DeploymentPolicy.phone?.approval {
                     Text(server)
@@ -257,7 +261,7 @@ struct ContentView: View {
                     .accessibilityHint("Enter the code for \(model.person.rawValue).")
                     .disabled(model.busy || missingServer)
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                     .accessibilityIdentifier("setup-code")
                 Text("Use the code your server administrator provided for \(model.person.rawValue).")
                     .font(.footnote)

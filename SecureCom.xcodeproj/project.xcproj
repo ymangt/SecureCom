@@ -19,6 +19,9 @@
   "files": [
     { "kind": "folder", "path": "SecureCom", "target-membership": [ "SecureCom" ] },
     { "kind": "folder", "path": "SecureComTests", "target-membership": [ "SecureComTests" ] },
+    { "kind": "folder", "path": "SecureMedia/Approval", "target-membership": [ "PeerTLSInteropTests" ] },
+    { "kind": "folder", "path": "PeerTLSInteropTests", "target-membership": [ "PeerTLSInteropTests" ] },
+    { "kind": "folder", "path": "FrameInteropTests", "target-membership": [ "FrameInteropTests" ] },
     { "kind": "folder", "path": "SecureComSmokeTests", "target-membership": [ "SecureComSmokeTests" ] },
     {
       "kind": "group",
@@ -26,6 +29,8 @@
       "children": [
         { "path": "<PRODUCTS>/SecureCom.app", "id": "E6EEFE4A403003459D307C88", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/SecureComTests.xctest", "id": "246797FA37734AE940A6A891", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/PeerTLSInteropTests.xctest", "id": "595A79A078DC40EA9FD146E4", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/FrameInteropTests.xctest", "id": "A1B27CB0206544708388619A", "type": "wrapper.cfbundle", "index": false },
         { "path": "<PRODUCTS>/SecureComSmokeTests.xctest", "id": "35D4D3C1AF3243309C8D2B3F", "type": "wrapper.cfbundle", "index": false },
       ],
     },
@@ -111,6 +116,47 @@
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2",
         "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/SecureCom.app/SecureCom",
+      },
+    }, {
+      "name": "PeerTLSInteropTests",
+      "id": "9D847641E8904843936BC174",
+      "product": "Products/PeerTLSInteropTests.xctest",
+      "product-type": "bundle.unit-test",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.ymangt.PeerTLSInteropTests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "ARCHS": "arm64",
+        "PEER_TLS_ROOT": "$(SRCROOT)/build/PeerTLS/$(PLATFORM_NAME)",
+        "HEADER_SEARCH_PATHS": "$(inherited) \"$(PEER_TLS_ROOT)/public\"",
+        "OTHER_LDFLAGS": "$(inherited) \"$(PEER_TLS_ROOT)/libssl.a\" \"$(PEER_TLS_ROOT)/libcrypto.a\"",
+        "SWIFT_OBJC_BRIDGING_HEADER": "PeerTLSInteropTests/PeerTLS.h",
+        "SUPPORTED_PLATFORMS": "iphonesimulator",
+        "SWIFT_VERSION": "6.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+      },
+    }, {
+      "name": "FrameInteropTests",
+      "id": "730408934A3A44149E6D474B",
+      "product": "Products/FrameInteropTests.xctest",
+      "product-type": "bundle.unit-test",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.ymangt.FrameInteropTests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SUPPORTED_PLATFORMS": "iphonesimulator",
+        "SWIFT_VERSION": "6.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
       },
     }, {
       "name": "SecureComSmokeTests",

@@ -1,0 +1,139 @@
+"""Negative controls for the five groups of protected-audio matrix evidence."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import runpy
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+
+reader = runpy.run_path(str(Path(__file__).with_name("report-protected-matrix.py")))
+read = reader["summarize"]
+
+
+def opposite_gaps():
+    # Aggregate sent and received counts are equal, but neither sender matches
+    # its peer. The close report must retain both discrepancies.
+    totals = {}
+    reader["record_close"](totals, "12", "smoke",
+                           [[13, 12, 11, 3, 8, 0], [10, 10, 11, 4, 7, 0]])
+    if totals["immediateClose"] != dict(duplexTrials=1, sealed=23, sent=22, received=22,
+                                        inserted=15, excessSeals=1, excessSends=1, excessReceives=1):
+        raise AssertionError("Incorrect close totals")
+    if totals["closeDifferences"] != [
+            dict(roles="12", mode="smoke", sender=1, excessSeals=1, sendMinusReceive=1),
+            dict(roles="12", mode="smoke", sender=2, excessSeals=0, sendMinusReceive=-1)]:
+        raise AssertionError("Lost opposing close gaps")
+    print("Preserved opposite per-sender differences at immediate close")
+
+
+def tests(source, group):
+    # Keep the same build root. Do not edit the original evidence files.
+    with TemporaryDirectory(prefix="negative-", dir=source.parent) as scratch:
+        root = Path(scratch)
+        for name in ("inputs.sha256", "results.sha256", "11.log", "12.log", "21.log", "22.log"):
+            shutil.copyfile(source/name, root/name)
+        baseline = read(root, group)
+        first, inventory = root/"11.log", root/"results.sha256"
+        original, manifest = first.read_text(), inventory.read_text()
+
+        def reject(reason, changed, update=True, path=first):
+            before = path.read_text()
+            if changed == before:
+                raise AssertionError("Missing test case for " + reason)
+            path.write_text(changed)
+            if update:
+                # Exercise the consistency check even with fresh file hashes.
+                inventory.write_text(manifest.replace(sha256(before.encode()).hexdigest(),
+                                                       sha256(changed.encode()).hexdigest()))
+            try:
+                read(root, group)
+            except SystemExit:
+                print("Rejected", group, reason)
+            else:
+                raise AssertionError("Incorrectly accepted " + reason)
+            finally:
+                path.write_text(before)
+                inventory.write_text(manifest)
+
+        def record(prefix):
+            return next(line for line in original.splitlines() if line.startswith(prefix))
+
+        def change(reason, prefix, replacement):
+            line = record(prefix)
+            changed = replacement(line)
+            reject(reason, original.replace(line+"\n", changed+"\n" if changed else "", 1))
+
+        inputs = root/"inputs.sha256"
+        previous = inputs.read_text()
+        line = next(s for s in previous.splitlines(keepends=True) if s.endswith("scripts/peer-approval-fixture.swift\n"))
+        reject("missing signer", previous.replace(line, ""), path=inputs)
+        reject("duplicate signer", previous+line, path=inputs)
+
+        reject("stale digest", original+"\n", False)
+        reject("missing completion", "\n".join(original.splitlines()[:-1]))
+        first_mode = "recover" if group=="sdk" else "smoke"
+        prefix = "duplex "+first_mode+" "
+        change("wrong role", prefix, lambda s:s.replace(" 1 1 ", " 2 1 ", 1))
+        change("missing verdict", prefix, lambda s:"")
+        change("repeated verdict", prefix, lambda s:s+"\n"+s)
+
+        def terminal(line, slot, field, value):
+            fixed, data = line.split("[",1)
+            rows, length = json.JSONDecoder().raw_decode("["+data)
+            rows[slot][field] = value
+            return fixed + json.dumps(rows) + ("["+data)[length:]
+
+        change("zero insert", prefix, lambda line:terminal(line,1,4,0))
+        change("more sends than seals", prefix, lambda line:terminal(line,0,0,1))
+        if group in {"observed","external"}:
+            change("extra terminal receipt", prefix, lambda line:terminal(line,1,2,99999))
+            change("extra terminal seal", prefix, lambda line:terminal(line,0,0,99999))
+        if group in {"sdk","observed","direct"}:
+            reject("missing marker",original.replace("markers 1 50","markers 1 49",1))
+            reject("latency",original.replace("markerLatencyUs 1 1 ","markerLatencyUs 1 1 99999",1))
+            reject("generation",original.replace("markerLatencyUs 2 1 ","markerLatencyUs 1 1 ",1))
+            change("callback gap", "callbackGapUs ", lambda s:"callbackGapUs 1 input -1 782")
+        if group == "sdk":
+            change("missing refusal", "refusal quick-reconnect ", lambda s:"")
+            change("wrong SDK actor", "sdk-event paused-new-track ", lambda s:s[:-1]+"2")
+        if group == "direct":
+            change("missing stop after interruption", "stopped interrupt", lambda s:"")
+            change("missing owner verdict", "owner disposal ", lambda s:"")
+        if group in {"package","direct"}:
+            change("missing refusal", "refusal withhold-accepting ", lambda s:"")
+            change("missing peer", "refusal replacement 2 ", lambda s:"")
+            change("wrong cause", "refusal denied ", lambda s:s.replace("-grant","-progress"))
+            change("wrong terminal", "termination pause-close ", lambda s:"termination pause-close peerAlert")
+            change("slow cancellation", "interrupted overlap ", lambda s:"interrupted overlap 1600 ms")
+            change("missing success", "duplex delay-ready ", lambda s:"")
+        if group in {"observed","external"}:
+            _, _, raw = original.splitlines()[0].split(" ",2)
+            fields = ["encoded", "received", "inserted", "slot", "g"]
+            if group == "observed":
+                fields += ["queueDrops", "unreceived", "irregular", "serverWrites", "sealAttempts"]
+                reject("inconsistent tail", original.replace('"tailOnly":true','"tailOnly":false',1))
+            else:
+                fields += ["unobservedAtClose", "ingress", "checkpoint"]
+            for field in fields:
+                result = json.loads(raw)
+                result["totals"][0][field] += 1
+                reject(field, original.replace(raw, json.dumps(result),1))
+            result = json.loads(raw)
+            result["blanks"]["failed"] = -1
+            reject("invalid silence count", original.replace(raw, json.dumps(result),1))
+        if read(root,group) != baseline:
+            raise AssertionError("Baseline changed")
+        print("Matched",group,baseline["trials"],"unmodified trials")
+
+
+if __name__ == "__main__":
+    if not sys.argv[1:]:
+        raise SystemExit("Expected complete evidence directories from the matrix runner")
+    opposite_gaps()
+    for arg in sys.argv[1:]:
+        folder = Path(arg).resolve()
+        group = folder.name.split(".")[0]
+        if group not in {"observed","external","sdk","package","direct"}:
+            raise SystemExit("Unknown protected audio group")
+        tests(folder, group)

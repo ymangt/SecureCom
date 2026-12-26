@@ -1,0 +1,394 @@
+#if !targetEnvironment(simulator)
+#error("This client has no device build.")
+#endif
+import Foundation
+import SecureMedia
+#if !SC_PACKAGE
+import AVFoundation
+import LiveKit
+import Synchronization
+#endif
+
+private enum Stop: Error { case input, phase, engine, probe, delay, retainedCall, noEngine, stillRunning, stillEnabled }
+
+#if !SC_PACKAGE
+// Only the no-device fixture can observe synthetic mixed PCM. No real audio,
+// provisioned credentials, TLS secrets or exported media material enter this process.
+private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
+    struct Reading {
+        var count = 0, width = 0, early = 0
+        var measure = false
+        var samples: [Float] = []
+        var times: [UInt64] = []
+        var recording = false
+    }
+    let state = Mutex(Reading())
+    func audioProcessingInitialize(sampleRate: Int, channels: Int) {}
+    func audioProcessingRelease() {}
+    func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        let samples = UnsafeBufferPointer(start:audioBuffer.rawBuffer(forChannel:0),count:audioBuffer.frames)
+        state.withLock { value in
+            value.count += 1
+            if !value.measure && samples.contains(where:{ !$0.isFinite || abs($0) > 0.005 }) { value.early += 1 }
+            if value.recording && value.times.count < 1500 {
+                value.width = audioBuffer.frames
+                value.times.append(DispatchTime.now().uptimeNanoseconds / 1000)
+                value.samples.append(contentsOf:samples)
+            }
+        }
+    }
+    func measure() {
+        state.withLock { value in
+            value.times.reserveCapacity(1500)
+            value.samples.reserveCapacity(480 * 1500)
+            value.count = 0
+            value.measure = true
+            value.recording = true
+        }
+    }
+    func finish() -> Reading {
+        state.withLock { value in
+            value.recording = false
+            return value
+        }
+    }
+    func reset() { state.withLock { $0 = Reading() } }
+    var count: Int { state.withLock { $0.count } }
+}
+
+#endif
+
+@main private enum Client {
+    struct Request: Decodable {
+        let cmd: String
+        var data: Data?
+        var token, session, recovery: String?
+        var lifetime: Int?
+        var deny, stale: Bool?
+        var blocks: Int?
+        var race: String?
+    }
+    struct Reply: Encodable {
+        let phase: String
+        var generation: UInt32 = 0
+        var wire: [Data] = []
+        var encoded, submitted, droppedBeforePacer: UInt64?
+        var sealed, sent, received, probes, inserted, ignored: UInt64?
+        var capture, render: Bool?
+        var early, width, blocks, frames: Int?
+        var times: [UInt64]?
+        var end: String?
+        var evidence: Int?
+    }
+    static func emit(_ reply: Reply) throws {
+        ApprovalFixture.send(String(decoding:try JSONEncoder().encode(reply),as:UTF8.self))
+    }
+    static func send(_ output: ProtectedAudioCall.Output) throws {
+        #if SC_OBSERVER
+        let records = output.phase == .closed ? finishEvidence() : nil
+        if output.phase == .closed && records == nil { throw Stop.probe }
+        #else
+        let records: Data? = nil
+        #endif
+        try emit(Reply(phase:output.phase.rawValue, generation:output.generation, wire:output.wire,
+                       encoded:output.encoded, submitted:output.submitted, droppedBeforePacer:output.droppedBeforePacer,
+                       sealed:output.sealed, sent:output.sent, received:output.received,
+                       probes:output.probes, inserted:output.inserted, ignored:output.discarded,
+                       capture:output.inputAdmitted, render:output.playoutAdmitted,end:output.end?.rawValue,evidence:records?.count))
+        if let records {
+            for i in stride(from:0,to:records.count,by:8192) {
+                ApprovalFixture.send(records.subdata(in:i..<min(i+8192,records.count)).base64EncodedString())
+            }
+        }
+    }
+    static func main() async {
+        do { try await run() }
+        catch let failure as Stop { try? emit(Reply(phase:"invalid-" + String(describing:failure))); exit(1) }
+        catch { try? emit(Reply(phase:"invalid")); exit(1) }
+    }
+
+    @concurrent static func run() async throws {
+        guard isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0, CommandLine.arguments.count == 4,
+              let slot = UInt8(CommandLine.arguments[1]), let initiator = UInt8(CommandLine.arguments[2]),
+              let port = UInt16(CommandLine.arguments[3]) else { throw Stop.input }
+        #if !SC_PACKAGE
+        // Test-only second session using the same synthetic identity. Join
+        // without subscribing, publishing, starting an engine or deriving keys.
+        if slot == 3 {
+            guard (1...2).contains(initiator), let line=readLine(),
+                  let token=try JSONDecoder().decode(Request.self,from:Data(line.utf8)).token else { throw Stop.input }
+            let audio=AudioManager.shared
+            try audio.setEngineAvailability(.none)
+            try audio.setManualRenderingMode(true)
+            let room=Room()
+            let prefix="00000000-0000-4000-8000-00000000000"
+            let me=prefix+String(initiator)
+            try room.protectedBegin(me:me,other:prefix+String(3-initiator))
+            try await room.connect(url:"ws://127.0.0.1:\(port)",token:token,
+                                   connectOptions:ConnectOptions(autoSubscribe:false,reconnectAttempts:0))
+            guard room.localParticipant.identity?.stringValue == me,
+                  room.localParticipant.trackPublications.isEmpty else { throw Stop.input }
+            try confirmStop()
+            try emit(Reply(phase:"joined"))
+            guard let end=readLine(),try JSONDecoder().decode(Request.self,from:Data(end.utf8)).cmd == "close"
+            else { throw Stop.input }
+            room.protectedFinish()
+            await room.disconnect()
+            try confirmStop()
+            try emit(Reply(phase:"closed"))
+            return
+        }
+        #endif
+        var owner: ProtectedAudioCall? = try ProtectedAudioCall()
+        guard let spki = owner?.publicKey else { throw Stop.input }
+        let signed = try ApprovalFixture.exchange(slot:slot,initiator:initiator,spki:spki,
+                                                  origin:"ws://127.0.0.1:\(port)")
+        let profile = signed.call
+        let consent = try CallConsent(approvalOrigin:profile.approvalOrigin,mediaOrigin:profile.mediaOrigin,
+            id:profile.id,initiator:profile.initiator,participants:profile.participants,
+            devices:profile.devices,ownSlot:slot,ownKey:signed.ownKey,compared:signed.compared,acceptedSlots:[1,2],
+            records:signed.records,submitted:signed.submitted,now:1_800_000_000_000,waitRemaining:50000,
+            leaseRemaining:34900,observedAt:signed.observedAt)
+        #if !SC_PACKAGE
+        let capture = Probe(), render = Probe()
+        let audio = AudioManager.shared
+        try audio.setEngineAvailability(.none)
+        try audio.setManualRenderingMode(true)
+        guard audio.isManualRenderingMode else { throw Stop.engine }
+        audio.capturePostProcessingDelegate = capture
+        audio.renderPreProcessingDelegate = render
+        #endif
+        var generation: UInt32 = 1
+        var revision: UInt64 = 0
+        var session = UUID().uuidString.lowercased()
+        var recovery: String?
+        var state = ProtectedStage.fresh
+        var previous: ProtectedAudioCall.Output?
+        for _ in 0..<3000 {
+            guard let line = readLine(), line.utf8.count <= 145000 else { throw Stop.input }
+            let request = try JSONDecoder().decode(Request.self,from:Data(line.utf8))
+            #if !SC_PACKAGE
+            if request.cmd == "drop" {
+                weak let releasedOwner = owner
+                let baseline = capture.count
+                try await Task.sleep(for:.milliseconds(80))
+                guard state == .released, audio.engineAvailability.isInputAvailable, capture.count > baseline
+                else { throw Stop.noEngine }
+                let active = audio.isEngineRunning
+                owner = nil
+                try await Task.sleep(for:.milliseconds(500))
+                guard releasedOwner == nil else { throw Stop.retainedCall }
+                guard !audio.isEngineRunning else { throw Stop.stillRunning }
+                guard !audio.engineAvailability.isInputAvailable, !audio.engineAvailability.isOutputAvailable
+                else { throw Stop.stillEnabled }
+                let stopped = (capture.count,render.count)
+                try await Task.sleep(for:.milliseconds(60))
+                guard stopped == (capture.count,render.count) else { throw Stop.stillRunning }
+                try emit(Reply(phase:"dropped",capture:active))
+                return
+            }
+            #endif
+            guard let call=owner else { throw Stop.input }
+            func grant() -> MediaGrant {
+                if request.stale != true { revision += 1 }
+                return MediaGrant(callID:profile.id,slot:slot,sessionID:request.session ?? session,
+                    recoveryID:request.recovery ?? recovery,generation:generation,revision:revision,
+                    deadline:ContinuousClock.now.advanced(by:.milliseconds(request.lifetime ?? 34000)),
+                    foreground:true,intent:true,permission:request.deny != true,presence:true)
+            }
+            do {
+                let event: ProtectedAudioCall.Event
+                switch request.cmd {
+                case "start": event = .start(consent)
+                case "wire":
+                    guard let bytes = request.data else { throw Stop.input }
+                    event = .wire(bytes)
+                case "grant":
+                    guard let token = request.token else { throw Stop.input }
+                    event = .begin(grant(),token:token)
+                case "activate": event = .activate(grant())
+                case "early-release": event = .release(grant())
+                case "release":
+                    #if !SC_PACKAGE
+                    // Validate the complete silent interval again after release returns.
+                    guard state == .confirmed, previous?.inputAdmitted == false,
+                          previous?.playoutAdmitted == false,
+                          capture.count > 0, render.count > 0,
+                          capture.state.withLock({ $0.early }) == 0,
+                          render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
+                    #endif
+                    event = .release(grant())
+                case "poll": event = .poll
+                case "renew": event = .renew(grant())
+                case "finish": event = .finish
+                case "eof": event = .endOfStream
+                #if !SC_PACKAGE
+                #if SC_SDK_PROBES
+                case "sdk-event":
+                    guard let fault=request.race, state == .released || state == .pausing else { throw Stop.phase }
+                    try await call.fixtureSDKEvent(fault)
+                    try emit(Reply(phase:"retired"))
+                    continue
+                #endif
+                case "interrupt":
+                    guard state == .released else { throw Stop.phase }
+                    call.revoke()
+                    try emit(Reply(phase:"revoking"))
+                    continue
+                case "block":
+                    guard state == .released else { throw Stop.phase }
+                    try audio.setEngineAvailability(.none)
+                    try emit(Reply(phase:"blocked"))
+                    continue
+                case "quiet":
+                    // Observe the engine before re-entering the call actor.
+                    guard !audio.isEngineRunning, !audio.engineAvailability.isInputAvailable,
+                          !audio.engineAvailability.isOutputAvailable else { throw Stop.engine }
+                    let stopped = (capture.count,render.count)
+                    try await Task.sleep(for:.milliseconds(60))
+                    guard stopped == (capture.count,render.count) else { throw Stop.stillRunning }
+                    try emit(Reply(phase:"quiet"))
+                    continue
+                #endif
+                case "pause": event = .pause
+                case "replace":
+                    guard let token = request.token else { throw Stop.input }
+                    generation += 1
+                    session = UUID().uuidString.lowercased()
+                    #if !SC_PACKAGE
+                    capture.reset()
+                    render.reset()
+                    #endif
+                    event = .replaced(grant(),token:token)
+                case "available":
+                    recovery = request.recovery
+                    event = .available(grant())
+                case "resume": event = .resume(grant())
+                #if !SC_PACKAGE
+                #if SC_OBSERVER
+                case "drain":
+                    guard state == .released, endInput(generation) else { throw Stop.phase }
+                    event = .poll
+                #endif
+                case "feed":
+                    guard state == .released, previous?.inputAdmitted == true else { throw Stop.phase }
+                    guard audio.isManualRenderingMode else { throw Stop.engine }
+                    guard let sample = request.data, sample.count == 96000 else { throw Stop.input }
+                    let early = capture.state.withLock { $0.early } + render.state.withLock { $0.early }
+                    guard early == 0 else { throw Stop.probe }
+                    let blocks = request.blocks ?? 362
+                    try await feed(sample,blocks:blocks,capture:capture)
+                    let readings = [("input",capture.finish()), ("samples",render.finish())]
+                    for (side,reading) in readings {
+                        let bytes = reading.samples.withUnsafeBytes { Data($0) }
+                        try emit(Reply(phase:side,early:early,width:reading.width,
+                                       blocks:reading.count,frames:reading.samples.count,times:reading.times))
+                        for i in stride(from:0,to:bytes.count,by:8192) {
+                            ApprovalFixture.send(bytes.subdata(in:i..<min(i+8192,bytes.count)).base64EncodedString())
+                        }
+                    }
+                    event = .poll
+                #endif
+                case "revoke": call.revoke(); event = .poll
+                case "close":
+                    guard await call.close() else { throw Stop.engine }
+                    try confirmStop()
+                    try emit(Reply(phase:"closed"))
+                    return
+                default: throw Stop.input
+                }
+                if let race=request.race {
+                    guard case .wire = event, state == .matching else { throw Stop.phase }
+                    let task = Task { try await call.advance(event) }
+                    // The loopback server has to acknowledge a pending
+                    // request. Fixed sleeps can cancel before connect begins.
+                    guard readLine() == "request-observed" else { throw Stop.input }
+                    let start = ContinuousClock.now
+                    switch race {
+                    case "cancel": task.cancel()
+                    case "close": guard await call.close() else { throw Stop.engine }
+                    case "overlap":
+                        if (try? await call.advance(.poll)) != nil { throw Stop.phase }
+                    default: throw Stop.input
+                    }
+                    guard (try? await task.value) == nil, await call.close() else { throw Stop.engine }
+                    try confirmStop()
+                    let d=start.duration(to:.now).components
+                    try emit(Reply(phase:"interrupted",blocks:Int(d.seconds*1000+d.attoseconds/1_000_000_000_000_000)))
+                    return
+                }
+                let result = try await call.advance(event)
+                #if !SC_PACKAGE
+                if case .release = event {
+                    guard result.phase == .released, result.inputAdmitted,
+                          capture.state.withLock({ $0.early }) == 0,
+                          render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
+                    capture.measure()
+                    render.measure()
+                }
+                #endif
+                previous = result
+                state = result.phase
+                guard state == .released || (!result.inputAdmitted && !result.playoutAdmitted) else { throw Stop.phase }
+                if state == .closed {
+                    guard result.end != nil, !result.wire.isEmpty, await call.close(), await call.close()
+                    else { throw Stop.engine }
+                    try confirmStop()
+                    try send(result)
+                    return
+                }
+                try send(result)
+            } catch {
+                guard await call.close() else { throw Stop.engine }
+                try confirmStop()
+                #if !SC_PACKAGE
+                guard capture.state.withLock({ $0.early }) == 0,
+                      render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
+                #endif
+                if error is Stop { throw error }
+                let label = String(describing:error)
+                let safe = label.utf8.count <= 18 && label.allSatisfy(\.isLetter) ? label : "sdk"
+                #if SC_SDK_PROBES
+                try emit(Reply(phase:"refused-" + safe,blocks:await call.fixtureStatus()))
+                #else
+                try emit(Reply(phase:"refused-" + safe))
+                #endif
+                return
+            }
+        }
+        throw Stop.input
+    }
+
+    static func confirmStop() throws {
+        #if !SC_PACKAGE
+        let audio=AudioManager.shared
+        guard !audio.isEngineRunning, !audio.engineAvailability.isInputAvailable,
+              !audio.engineAvailability.isOutputAvailable else { throw Stop.engine }
+        #endif
+    }
+
+    #if !SC_PACKAGE
+    static func feed(_ data: Data, blocks: Int, capture: Probe) async throws {
+        guard (1...362).contains(blocks), let format = AVAudioFormat(standardFormatWithSampleRate:48000,channels:1)
+        else { throw Stop.input }
+        let pcm = data.withUnsafeBytes { Array($0.bindMemory(to:Int16.self)) }
+        let baseline = capture.count
+        let deadline = ContinuousClock.now.advanced(by:.seconds(12))
+        for index in 0..<blocks {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:960) else { throw Stop.input }
+            buffer.frameLength = 960
+            let block = index/7
+            for j in 0..<960 {
+                buffer.floatChannelData![0][j] = block < 50 ? Float(pcm[block*960+j])/32768 : 0
+            }
+            AudioManager.shared.mixer.capture(appAudio:buffer)
+            let consumed = baseline + 2 * (index + 1 == blocks ? blocks : max(0,index-2))
+            while capture.count < consumed {
+                guard ContinuousClock.now < deadline else { throw Stop.delay }
+                try await Task.sleep(for:.milliseconds(4))
+            }
+        }
+        try await Task.sleep(for:.milliseconds(250))
+    }
+    #endif
+}

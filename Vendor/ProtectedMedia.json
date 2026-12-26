@@ -1,0 +1,51 @@
+{
+  "scope": "Private v0.5 integration build, arm64 iOS 27 and simulator, Xcode 27C47",
+  "signedSuite": "0002",
+  "sframe": {
+    "implementation": "cisco/sframe",
+    "revision": "6a37f061f4eda0c6594c91ecf99b5ff498c8c124",
+    "archiveSHA256": "91528ae4a8dbb2c39915b5335d8d382d4daa8e41961da20341955992090dc388",
+    "cipherSuite": "0x0005"
+  },
+  "openssl": {
+    "version": "3.5.10",
+    "archiveSHA256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "signer": "B146647E45A7B33947AB226B2A2C87D161692D40"
+  },
+  "webrtc": {
+    "repository": "livekit/libwebrtc",
+    "revision": "7c1a802ab4e0d74f28ee997678346b3e753ef42a",
+    "recipe": "0d1a5f8344c05bf0cf92efd313edcf3f4caf398c",
+    "depotTools": "f16280dcfa3b87960a46ddd57f019f0f6a66c683",
+    "graphSHA256": "cd007c81c82d8037f71f3527eacc1a86e5e3328edaad287e53887872b0a539da"
+  },
+  "recipes": [
+    "SecureCom.xcodeproj/project.xcproj",
+    "SecureCom.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "Vendor/dependencies.json",
+    "scripts/build-peer-tls.sh",
+    "scripts/build-protected-call.sh",
+    "scripts/build-protected-crypto.sh",
+    "scripts/build-protected-native.sh",
+    "scripts/build-protected-rtc.sh",
+    "scripts/build-protected-sdk.sh",
+    "scripts/package-protected-call.sh",
+    "scripts/sync-protected-rtc.sh",
+    "scripts/verify-protected-abi.py",
+    "scripts/verify-protected-source.py"
+  ],
+  "inputSHA256": "8b5a9590a89b7de6331bd9a59c30a5cca2ccf0d3c8a6156c671abce8765c2fce",
+  "exports": 130,
+  "exportSHA256": "c48b513a9a6b4f6511e59989144906cff40b940eca207ae2baffbfca7a8b58e4",
+  "binaries": {
+    "LiveKitWebRTC": {
+      "iphoneos": "95a9d58a98ea1ba495b723ad0ae7638ee8f5c38740edeb78f461b91e204bcea2",
+      "iphonesimulator": "32091b6097ce8e8d98db6d3356ddce89cd8c0089498a7fd8ea3cf103f29aae76"
+    },
+    "SecureMedia": {
+      "iphoneos": "6dd8434765f5b455f8fef082d97da6fb7c748c6251379b2203c41a05abd7908f",
+      "iphonesimulator": "2feb972f2df9bce01cb240850066d2941edea7fb08fc799644c5aa85bf98dcbb"
+    }
+  },
+  "distributionSHA256": "ee1723b943633a29ff483dfe29efb70b26eeefd5be300bbf2fcc778fb7fb43be"
+}

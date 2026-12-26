@@ -1,0 +1,435 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+import Synchronization
+internal import LiveKit
+internal import CProtectedMedia
+
+// The service owner submits one event at a time. The only network bytes this
+// API returns are opaque TLS records. Local hangup may interrupt any await.
+public actor ProtectedAudioCall {
+    public enum Event: Sendable {
+        case start(CallConsent)
+        case wire(Data)
+        case begin(MediaGrant, token: String)
+        case poll
+        case activate(MediaGrant)
+        case release(MediaGrant)
+        case renew(MediaGrant)
+        case finish
+        case endOfStream
+        case pause
+        case replaced(MediaGrant, token: String)
+        case available(MediaGrant)
+        case resume(MediaGrant)
+    }
+    public enum End: String, Sendable { case local, peerControl, peerAlert, peerControlAndAlert }
+    public struct Output: Sendable {
+        public let end: End?
+        public let phase: ProtectedStage
+        public let generation: UInt32
+        public let wire: [Data]
+        public let encoded, submitted, droppedBeforePacer: UInt64
+        public let sealed, sent, received, probes, inserted, discarded: UInt64
+        public let inputAdmitted, playoutAdmitted: Bool
+    }
+    enum Refusal: Error { case interrupted, busy, stage, room, track, grant, attachment, timeout, engine, progress }
+    private let session: CallSecuritySession
+    private struct Admission: Sendable {
+        var closed = false
+        var gate: SCProtectedGate?
+        var engine: AudioEngineLease?
+        var operation: Task<Output,any Error>?
+    }
+    private let fence = Mutex(Admission())
+    public nonisolated let publicKey: Data
+    private var busy = false
+    private var engine: AudioEngineLease?
+    private var closingWaiters: [CheckedContinuation<Void,Never>] = []
+    private var renewedThrough: UInt64 = 0
+    private var credential: String?
+    private var credentialHashes: Set<SHA256.Digest> = []
+    private var room: Room?
+    private var local: LocalAudioTrack?
+    private var remote: RemoteAudioTrack?
+    private var localSID: String?
+    private var participants: (local: String, remote: String)?
+    private var proof = ReceiverProgress()
+    private var launched: ContinuousClock.Instant?
+
+    public init() throws {
+        let session = try CallSecuritySession()
+        self.session = session
+        publicKey = session.spki
+    }
+    // Called from cancellation and local lifecycle callbacks without waiting
+    // on an actor blocked inside the transport or a suspended SDK operation.
+    public nonisolated func revoke() { interrupt(cancel:true) }
+
+    private nonisolated func interrupt(cancel: Bool) {
+        let state = fence.withLock { value in
+            value.closed = true
+            return value
+        }
+        state.gate?.stop()
+        state.engine?.interrupt()
+        if cancel { state.operation?.cancel() }
+    }
+    deinit {
+        let activeEngine = engine
+        let activeRoom = room
+        revoke()
+        if let activeEngine {
+            Task { try? await activeEngine.disconnect(activeRoom) }
+        }
+    }
+
+    // A second caller waits for the outstanding SDK operation to unwind.
+    // A false result retains exclusive ownership until a confirmed retry.
+    @discardableResult public func close() async -> Bool {
+        revoke()
+        while busy { await withCheckedContinuation { closingWaiters.append($0) } }
+        busy = true
+        defer { leave() }
+        return await terminate()
+    }
+    private func leave() {
+        busy = false
+        let waiters = closingWaiters
+        closingWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+    private func terminate() async -> Bool {
+        session.close()
+        credential = nil
+        do { try await tearDown(); return true }
+        catch { return false }
+    }
+    private func check() throws {
+        guard !fence.withLock({ $0.closed }) else { throw Refusal.interrupted }
+        try session.check()
+        if room?.protectedRetirementFailed == true { throw Refusal.room }
+    }
+    public func advance(_ event: Event) async throws -> Output {
+        guard !busy else { revoke(); throw Refusal.busy }
+        busy = true
+        // A nonisolated hangup needs a handle to interrupt a suspended SDK
+        // call. Exactly one task runs. Always join it before releasing busy.
+        let operation = Task { try await process(event) }
+        let closed = fence.withLock { state in
+            state.operation = operation
+            return state.closed
+        }
+        if closed { operation.cancel() }
+        defer {
+            fence.withLock { $0.operation = nil }
+            leave()
+        }
+        do {
+            let output = try await withTaskCancellationHandler {
+                try await operation.value
+            } onCancel: { self.revoke() }
+            if output.phase != .closed { try check() }
+            return output
+        } catch {
+            revoke()
+            guard await terminate() else { throw Refusal.engine }
+            throw error
+        }
+    }
+    private func process(_ event: Event) async throws -> Output {
+        try check()
+        if case .finish = event { return try await finish() }
+        try await handle(event)
+        if session.remoteClose || session.remoteAlert { return try await finish() }
+        try check()
+        return try report()
+    }
+    private func finish() async throws -> Output {
+        interrupt(cancel:false)
+        let end: End = session.remoteClose ? (session.remoteAlert ? .peerControlAndAlert : .peerControl)
+            : (session.remoteAlert ? .peerAlert : .local)
+        let final = try session.finish()
+        guard await terminate() else { throw Refusal.engine }
+        return try report(final:final,end:end)
+    }
+    private func report(final: [Data]? = nil, end: End? = nil) throws -> Output {
+        let gate = session.media
+        let wire = try final ?? session.drain()
+        return Output(end:end, phase:session.stage, generation:session.generation, wire:wire,
+                      encoded:gate?.encodedFrames ?? 0, submitted:gate?.submittedFrames ?? 0,
+                      droppedBeforePacer:gate?.discardedEncodes ?? 0,
+                      sealed:gate?.protectedFrames ?? 0, sent:gate?.sentFrames ?? 0,
+                      received:gate?.receivedFrames ?? 0, probes:gate?.acceptedProbes ?? 0,
+                      inserted:gate?.decodedFrames ?? 0, discarded:gate?.discardedFrames ?? 0,
+                      inputAdmitted:gate?.permitsCapture() == true, playoutAdmitted:gate?.permitsRender() == true)
+    }
+    private func store(_ token: String) throws {
+        guard credential == nil, (1...16384).contains(token.utf8.count),
+              credentialHashes.insert(SHA256.hash(data:Data(token.utf8))).inserted else { throw Refusal.grant }
+        credential = token
+    }
+    private func handle(_ event: Event) async throws {
+        switch event {
+        case .start(let consent): try session.start(consent.verified)
+        case .wire(let chunk):
+            try session.ingest(chunk)
+            if session.remoteClose || session.remoteAlert { return }
+        case .endOfStream: throw CallSecuritySession.Failure.channel
+        case .finish: throw Refusal.stage
+        case .poll: break
+        case .begin(let grant,let token):
+            guard session.stage == .accepted else { throw Refusal.stage }
+            try store(token)
+            try session.begin(grant)
+        case .activate(let grant):
+            guard session.stage == .refreshing, let gate = session.media else { throw Refusal.stage }
+            try session.preflight(grant)
+            try await validateBinding()
+            try proof.requireFresh()
+            guard gate.beginProbeDrain() else { throw CallSecuritySession.Failure.media }
+            while !gate.probesDrained() {
+                try check()
+                try await Task.sleep(for:.milliseconds(1))
+            }
+            try check()
+            try inspectTracks()
+            try proof.requireFresh()
+            try session.activate(grant)
+        case .release(let grant):
+            guard session.stage == .confirmed, let gate = session.media, engine != nil else { throw Refusal.stage }
+            try session.preflight(grant)
+            try await validateBinding()
+            try proof.requireFresh()
+            #if !targetEnvironment(simulator)
+            guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
+            guard let engine else { throw Refusal.engine }
+            try await engine.configure(manual:false)
+            try await validateBinding()
+            guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
+            try proof.requireFresh()
+            #endif
+            try check()
+            try session.release(grant)
+            guard gate.permitsCapture() else { throw Refusal.engine }
+            #if !targetEnvironment(simulator)
+            try await engine.start(probes:false)
+            #endif
+            try await validateBinding()
+        case .renew(let grant):
+            guard session.stage == .released, let gate = session.media, let remote else { throw Refusal.stage }
+            try session.preflight(grant)
+            try await validateBinding()
+            let since = ContinuousClock.now
+            let before = gate.decodedFrames
+            guard before > renewedThrough, let stats = await remote.currentInboundStatistics()
+            else { throw Refusal.progress }
+            try await validateBinding()
+            try proof.observe(stats, authenticated:gate.acceptedProbes + before, since:since)
+            guard proof.latest == since else { throw Refusal.progress }
+            try proof.requireFresh()
+            try session.renew(grant)
+            renewedThrough = before
+        case .pause:
+            try session.pause()
+        case .replaced(let grant,let token):
+            try store(token)
+            try session.replaced(grant)
+        case .available(let grant): try session.available(grant)
+        case .resume(let grant):
+            guard session.stage == .resuming, credential != nil else { throw Refusal.stage }
+            try session.begin(grant)
+        }
+        if let gate = session.media {
+            let closed = fence.withLock { value in
+                value.gate = gate
+                return value.closed
+            }
+            if closed { gate.stop(); throw Refusal.interrupted }
+        }
+        // Local effects may make a single buffered next message consumable.
+        // Stop as soon as a service decision or a peer response is needed.
+        switch session.stage {
+        case .matched: try await publish()
+        case .binding: try await subscribe()
+        case .probes, .ready:
+            try await probe()
+        case .pausing, .paused:
+            guard let gate = session.media, let engine else { throw Refusal.engine }
+            // The native 100 ms deadline includes time suspended by the OS.
+            // No PAUSE output may leave this actor until settlement.
+            while !gate.finishPause() {
+                try check()
+                guard gate.failure == 0 else { throw CallSecuritySession.Failure.media }
+                try await Task.sleep(for:.milliseconds(1))
+            }
+            try await engine.park()
+            try check()
+            try session.acknowledgePause()
+            if session.stage == .paused {
+                let retiring = room
+                try await tearDown()
+                guard retiring?.protectedRetirementFailed == false else { throw Refusal.room }
+                try session.parked()
+            }
+        case .released: try inspectTracks()
+        default: break
+        }
+    }
+    private func publish() async throws {
+        guard let binding = session.binding, let token = credential,
+              room == nil, let gate = session.media else { throw Refusal.stage }
+        credential = nil
+        let origin = binding.mediaOrigin
+        #if !targetEnvironment(simulator)
+        guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
+        #endif
+        let engine = try AudioEngineLease(gate)
+        self.engine = engine
+        fence.withLock { $0.engine = engine }
+        try check()
+        guard gate.reserve() else { throw Refusal.attachment }
+        let audio = AudioManager.shared
+        try await engine.configure(manual:true)
+        try check()
+        let room = Room()
+        self.room = room
+        let me = binding.participants[Int(binding.slot)-1], other = binding.participants[2-Int(binding.slot)]
+        try room.protectedBegin(me:me,other:other)
+        try await room.connect(url:origin, token:token,
+                               connectOptions:ConnectOptions(autoSubscribe:false, reconnectAttempts:0))
+        try check()
+        guard room.name == "securecom-" + binding.callID,
+              room.localParticipant.identity?.stringValue == me,
+              room.localParticipant.trackPublications.isEmpty, room.e2eeManager == nil,
+              !room.protectedTrailer.isEmpty, audio.isManualRenderingMode,
+              !audio.engineAvailability.isInputAvailable, !gate.permitsCapture()
+        else { throw Refusal.room }
+        let source = await LocalAudioTrack.createTrack(options: AudioCaptureOptions(
+            echoCancellation:false,autoGainControl:false,noiseSuppression:false))
+        try check()
+        local = source
+        let pub = try await room.localParticipant.publish(audioTrack:source,
+            options:AudioPublishOptions(encoding:AudioEncoding(maxBitrate:64000),dtx:false,red:false))
+        try check()
+        guard pub.source == .microphone, pub.encryptionType == .custom, pub.protectedVerified,
+              pub.track === source, !audio.engineAvailability.isInputAvailable else { throw Refusal.track }
+        localSID = pub.sid.stringValue
+        try session.track(pub.sid.stringValue)
+    }
+
+    private func subscribe() async throws {
+        guard let binding = session.binding, let room, let local, let localSID,
+              let gate = session.media, let sid = session.remoteSID,
+              let owner = room.localParticipant.sid?.stringValue else { throw Refusal.stage }
+        let other = binding.participants[2-Int(binding.slot)]
+        let until = ContinuousClock.now.advanced(by:.seconds(6))
+        var requested = false
+        while ContinuousClock.now < until {
+            try check()
+            guard room.connectionState == .connected, room.remoteParticipants.count <= 1 else { throw Refusal.room }
+            if let peer = room.remoteParticipants.values.first {
+                guard peer.identity?.stringValue == other, let peerSID = peer.sid?.stringValue,
+                      peerSID != owner, peer.trackPublications.count <= 1 else { throw Refusal.room }
+                if let pub = peer.audioTracks.first as? RemoteTrackPublication {
+                    guard pub.sid.stringValue == sid, pub.source == .microphone,
+                          pub.encryptionType == .custom, pub.protectedVerified else { throw Refusal.track }
+                    if !requested {
+                        participants = (owner,peerSID)
+                        room.protectedWatch(local:local,owner:owner,other:other,peerSID:peerSID,
+                                            trackSID:sid,localSID:localSID) { gate.invalidate() }
+                        try check()
+                        try await pub.set(subscribed:true)
+                        try check()
+                        requested = true
+                    }
+                    if let track = pub.track as? RemoteAudioTrack, track.protectedReceiverInstalled {
+                        remote = track
+                        room.protectedWatchReceiver(track)
+                        try inspectTracks()
+                        let trailer = room.protectedTrailer
+                        guard await local.protectedBind(remote:track, {
+                            gate.attachSender($0,receiver:$1,trailer:trailer)
+                        }) else { throw Refusal.attachment }
+                        try await validateBinding()
+                        try session.armed()
+                        return
+                    }
+                }
+            }
+            try await Task.sleep(for:.milliseconds(15))
+        }
+        throw Refusal.timeout
+    }
+
+    private func inspectTracks() throws {
+        try check()
+        guard let room, let local, let remote, let participants, let binding = session.binding,
+              room.connectionState == .connected, room.name == "securecom-" + binding.callID,
+              room.localParticipant.sid?.stringValue == participants.local,
+              room.localParticipant.identity?.stringValue == binding.participants[Int(binding.slot)-1],
+              room.localParticipant.trackPublications.count == 1,
+              let own = room.localParticipant.audioTracks.first, own.sid.stringValue == localSID,
+              own.track === local, own.protectedVerified, room.e2eeManager == nil,
+              room.remoteParticipants.count == 1, let peer = room.remoteParticipants.values.first,
+              peer.identity?.stringValue == binding.participants[2-Int(binding.slot)],
+              peer.sid?.stringValue == participants.remote, peer.trackPublications.count == 1,
+              let pub = peer.audioTracks.first, pub.sid.stringValue == session.remoteSID,
+              pub.track === remote, pub.protectedVerified else { throw Refusal.track }
+    }
+    private func validateBinding() async throws {
+        try inspectTracks()
+        guard let local, let remote, let gate = session.media, let room, await room.protectedConnected,
+              await local.protectedBind(remote:remote, { gate.matchesSender($0,receiver:$1) })
+        else { throw Refusal.attachment }
+        try inspectTracks()
+    }
+    private func probe() async throws {
+        guard let remote, let gate = session.media, !gate.permitsCapture(), !gate.permitsRender()
+        else { throw Refusal.engine }
+        if launched == nil {
+            try await validateBinding()
+            guard let engine, AudioManager.shared.isManualRenderingMode else { throw Refusal.engine }
+            launched = .now
+            try await engine.start(probes:true)
+            try await validateBinding()
+        }
+        guard let launched, ContinuousClock.now < launched.advanced(by:.seconds(session.generation == 1 ? 4 : 2))
+        else { throw Refusal.timeout }
+        try inspectTracks()
+        let since = ContinuousClock.now
+        if let stats = await remote.currentInboundStatistics() {
+            try inspectTracks()
+            guard ContinuousClock.now < launched.advanced(by:.seconds(session.generation == 1 ? 4 : 2))
+            else { throw Refusal.timeout }
+            try proof.observe(stats,authenticated:gate.acceptedProbes,since:since)
+        }
+        if session.stage == .probes, proof.complete, gate.ready() { try session.ready() }
+    }
+    private func tearDown() async throws {
+        guard let engine else { return }
+        session.media?.stop()
+        try await engine.disconnect(room)
+        room = nil
+        local = nil
+        remote = nil
+        localSID = nil
+        participants = nil
+        launched = nil
+        proof = ReceiverProgress()
+        renewedThrough = 0
+        fence.withLock { $0.gate = nil; $0.engine = nil }
+        self.engine = nil
+    }
+}
+
+private extension ReceiverProgress {
+    mutating func observe(_ stats: TrackStatistics, authenticated: UInt64, since now: ContinuousClock.Instant) throws {
+        let values = stats.inboundRtpStream
+        if values.isEmpty { return }
+        guard values.count == 1, let item = values.first, let source = item.ssrc,
+              let packets = item.packetsReceived else { throw ProtectedAudioCall.Refusal.progress }
+        try observe(id:item.id, source:source, stamp:item.timestamp, packets:packets,
+                    authenticated:authenticated, started:now, completed:.now)
+    }
+}

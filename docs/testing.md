@@ -6,10 +6,22 @@ Run commands from the repository root after [installing the prerequisites](simul
 
 | Question | Check |
 | --- | --- |
+| Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
+| Do both apps still work across normal, interrupted and declined calls? | Run the [eight-call regression](expanded-campaign.md) during development. Keep the [40-call campaign](call-test-strategy.md#two-simulators-automated-ui) for release. |
 | Can both participants complete a call and shut down cleanly? | [Two-simulator smoke test](#two-simulator-smoke-test) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
 | Do the controls fit at large text sizes? | [Accessibility checks](#accessibility-checks) |
+
+## Swift security checks
+
+The [Swift workflow](../.github/workflows/codeql.yml) runs two CodeQL analyses. Debug covers diagnostics. Standard Release covers the app and all Swift sources under `SecureMedia`. The [verification step](../.github/codeql/check-swift.py) checks for required app and media files in the database and fails on missing results or findings. The [mobile workflow](../.github/workflows/security.yml) also checks both directories and the device plist with MobSFscan. It reports all results and fails if the diagnostic ID or keyboard alerts return.
+
+GitHub [requires an older toolchain for traced Swift builds](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/). Only the analysis jobs use macOS 26 and Xcode 26.5. The project still builds with Xcode 27 and targets iOS 27. To check compilation locally, run `bash .github/codeql/build-swift.sh debug` and then `bash .github/codeql/build-swift.sh release`. Both commands use temporary build directories. GitHub runs the queries.
+
+Each workflow runs one Mac job at a time. SwiftPM builds pinned LiveKit dependencies before CodeQL starts tracing. Release prepares separate stock and protected SDK copies, with the protected Swift patch applied in a temporary directory. The traced step invokes `swiftc` directly so SwiftPM cannot rebuild the SDK during analysis. It compiles the app against the stock API and the media module against the protected API. The check requires every app Swift file in both databases and every SecureMedia Swift file in Release. Keep the [native and integration checks](protected-audio.md) and the iOS 27 audio notification test, since the older SDK lacks those two notifications.
+
+While GitHub default setup handles JavaScript, TypeScript and Python, read the Swift results in Actions. GitHub [rejects custom CodeQL uploads under default setup](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/troubleshoot-sarif-uploads/default-setup-enabled). A branch check cannot clear an earlier failed configuration on `main`. For a future repository-wide migration, first land the workflow on the default branch, then switch off default setup and set the repository variable `SECURECOM_ADVANCED_CODEQL=true` together. Run the workflow on `main`, verify both Swift categories, JavaScript/TypeScript, Python and Actions, and only then review stale configurations. If migration fails, unset the variable and restore default setup.
 
 ## Focused phone readiness checks
 
@@ -93,9 +105,12 @@ Before tagging, run `bash scripts/node.sh npm audit --prefix Backend --omit=dev 
 These focused checks use disposable records, synthetic enrollment files and simulated provider responses. They do not start a call or change an installed app.
 
 ```sh
+# Reader and driver only
 bash scripts/node.sh --test scripts/release-acceptance.test.mjs
 python3 -B scripts/test_release_regression.py
-bash scripts/node.sh --test --test-name-pattern='Mac observations|pause cannot|Live windows|observer shares|rejoin time|performance rows|CPU windows|standard launch uses' DiagnosticsCollector/test.mjs
+
+# Full fast suite including the checked collector selection and synthetic audio
+bash scripts/test-fast.sh
 ```
 
 For Group H use the [paired release driver](diagnostics.md#repeatable-release-measurements) on the verified candidate. Check both scenarios and both release variants. Keep performance measurements even if a trial fails security acceptance. Investigate inconclusive checks before accepting a replacement batch.
@@ -117,6 +132,41 @@ JOHN_SIMULATOR_ID='john-simulator-id'
 xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id=$JOHN_SIMULATOR_ID" \
   -parallel-testing-enabled NO -only-testing:SecureComTests test
 ```
+
+### Isolated Swift fixtures
+
+Use the [protected audio build instructions](protected-audio.md#reproduce-a-candidate) and [simulator checks](protected-audio.md#exercise-the-boundaries) for signed suite `0002`. The [matrix runner](../scripts/test-protected-matrix.sh) separates the public package from the internal SDK, renderer and independent frame-verification tools. Standard app tests and the older standalone peer suite do not run this matrix.
+
+The [Phase 1B comparison and reproduction steps](frame-comparison.md#reproduce) cover the separate [Opus fixture](../scripts/test-frame-fixture.sh), [local forwarding and Swift rooms](../scripts/test-frame-room.sh) and [native WebRTC checks](../scripts/test-native-frame.sh). These use disposable keys and synthetic signals. Running only `FrameInteropTests` covers the PCM and gate model, without exercising the codecs, network or native cryptor.
+
+The [mandatory SFrame test](sframe-prototype.md#reproduce) adds separate SDK and WebRTC builds, two simulator clients, [callback and recovery tests](sframe-prototype.md#qualification-runs), server disconnect and [matched clear and protected playout](frame-comparison.md#matched-room-measurements). The [transport suite](sframe-prototype.md#transport-and-replacement) checks subscriber-side packet reordering and loss, genuine feedback, server silence, remote mute and retained tasks across fresh sessions. The [packet accounting checks](sframe-prototype.md#packet-accounting-at-shutdown) add a private server build, per-generation reconciliation, mirrored receiver and sender faults, and stop-race tests. Run [the observer suite](../scripts/test-frame-receipts.sh) after linking both framework builds. The independent rebuild is a separate command. Its framework build downloads a large source tree. All new code runs outside the app targets.
+
+Use a disposable iOS 27 simulator. These two schemes run XCTest bundles without an app host, enrolled identities, microphone access or a provider. Supply the disposable simulator’s ID in `FIXTURE_SIMULATOR_ID`.
+
+The standalone command-line peer scripts default to historical profile `0001`. Set `SC_TEST_SUITE=0002` for both scripts together to exercise the current profile. The Swift peer test target uses `0002` by default. To compare historical cases in Xcode, set `SC_M1_FIXTURE` for both the Swift and C compilers in that test build. The protected package only accepts `0002`.
+
+For the peer target on an Apple silicon Mac, use Xcode 27, GnuPG, Perl, Make and the pinned Node toolchain. The [build script](../scripts/build-peer-tls.sh) fetches OpenSSL 3.5.10 from the [official release](https://openssl-library.org/source/), checks the pinned SHA-256 and signature against the published primary fingerprint in a separate keyring, then builds static libraries under the ignored `build/PeerTLS` directory. The Apache 2.0 license is copied with each build. Only the peer test target links these archives. Rebuild them after changing SDKs or the dependency pin. The frame target needs no OpenSSL build.
+
+The [reference build](../scripts/build-peer-reference.sh) checks pinned hashes for the BoringSSL source and [RFC 9881 public key example](https://www.rfc-editor.org/rfc/rfc9881.html#appendix-C.2). It builds a second TLS implementation for macOS only. Supply CMake 3.22 or later. If CMake is absent, the script uses Python 3 and pip to fetch a pinned, hash-checked CMake 3.31.6 wheel into the ignored build directory.
+
+```sh
+bash scripts/build-peer-tls.sh
+bash scripts/build-peer-reference.sh
+# Boot the disposable simulator first. Omit the ID from both scripts for Mac-only endpoints.
+bash scripts/test-peer-tls.sh "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-peer-reference.sh "$FIXTURE_SIMULATOR_ID"
+# The XCTest schemes below require the simulator.
+for scheme in PeerTLSInteropTests FrameInteropTests; do
+  xcodebuild -project SecureCom.xcodeproj -scheme "$scheme" -destination "id=$FIXTURE_SIMULATOR_ID" \
+    -parallel-testing-enabled NO test || exit 1
+done
+```
+
+The [peer tests](../PeerTLSInteropTests/PeerHandshakeTests.swift) exercise the provisional hybrid TLS profile, signed approvals, both caller roles, rejection cases, single-use ownership and directional exporter comparisons in process. Repeat the peer scheme with `-configuration Release` for timings. Run separately with `-enableAddressSanitizer YES -enableUndefinedBehaviorSanitizer YES` and `-enableThreadSanitizer YES` for the harness. These flags do not instrument prebuilt archives.
+
+The [OpenSSL run](../scripts/test-peer-tls.sh) builds the endpoints, checks the service and relay fixtures and runs both caller roles in both approval orders over local pipes. The [reference run](../scripts/test-peer-reference.sh) reuses those endpoints and replaces the first Mac peer with BoringSSL. The two stacks share the Swift application logic and the wire observer. Node independently checks the approval bytes, signatures, transcript and generation context. The driver reports body sizes, local timings and remaining simulated lease. It never sends exporter material over the pipes. The [native comparison](../scripts/peer-tls-native.c) checks cross-library exporters in memory and exercises certificate, resumption and early-data policy.
+
+For cold measurements, run `xcrun simctl spawn "$FIXTURE_SIMULATOR_ID" "$PWD/build/PeerTLS/iphonesimulator-cold"` ten times. Each process measures native setup, TLS and the change in resident memory for two synthetic peers. The generic iOS endpoint is compile-only. The [PCM test](../FrameInteropTests/SyntheticPCMTests.swift) checks both synthetic directions against the Node fixture. Neither experiment sends voice or exercises the production service.
 
 ### Mac controller
 

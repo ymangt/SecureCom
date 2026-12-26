@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import LocalAuthentication
 import Security
@@ -7,6 +8,16 @@ import XCTest
 @testable import SecureCom
 
 final class CallModelTests: XCTestCase {
+    @MainActor
+    func testApplicationRejectsOnlyKeyboardExtensions() throws {
+        // Exercise the delegate installed by SwiftUI, including the forwarding path.
+        let application = UIApplication.shared
+        let delegate = try XCTUnwrap(application.delegate)
+        let other = UIApplication.ExtensionPointIdentifier(rawValue: "test.unrelated-extension")
+        XCTAssertEqual(delegate.application?(application, shouldAllowExtensionPointIdentifier: .keyboard), false)
+        XCTAssertEqual(delegate.application?(application, shouldAllowExtensionPointIdentifier: other), true)
+    }
+
     @MainActor
     func testRecoveryPresentationWaitsForConfirmationWithoutRepeatingPacketUpdates() async throws {
         let fixture = try CallFixture()
@@ -586,6 +597,66 @@ final class CallModelTests: XCTestCase {
         await log.deleteRun()
         XCTAssertTrue(log.deleted)
         XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+    }
+
+    @MainActor
+    func testDiagnosticsObserveBothIOS27AudioNotifications() async throws {
+        let run = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let log = try XCTUnwrap(Diagnostics(run: run, source: "A"))
+        let center = NotificationCenter.default
+        center.post(name: AVAudioSession.didBecomeInactiveNotification, object: nil)
+        center.post(name: AVAudioSession.resumptionRecommendationNotification, object: nil)
+        // Wait for the two records, independently of concurrent network path events.
+        var reasons: [Cause] = []
+        let deadline = ContinuousClock.now + .seconds(3)
+        while reasons.count < 2, !log.failed, ContinuousClock.now < deadline {
+            await Task.yield()
+            guard let data = try? Data(contentsOf: log.epochFile) else { continue }
+            reasons = data.split(separator: 10).compactMap { line in
+                let event = try? JSONDecoder().decode(RunEvent.self, from: Data(line))
+                return event?.kind == .interruption ? event?.reason : nil
+            }
+        }
+        log.stop()
+        await log.drain()
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        XCTAssertFalse(log.failed)
+        XCTAssertTrue(reasons.contains(.inactive))
+        XCTAssertTrue(reasons.contains(.recommendation))
+    }
+
+    @MainActor
+    func testDiagnosticIDsKeepWireFormatAndStaySeparateFromAuthorization() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let server = try XCTUnwrap(URL(string: "https://approval.example.test:8788"))
+        let run = String(repeating: "a", count: 32)
+        let log = try XCTUnwrap(Diagnostics(run: run, source: "A", server: server, directory: directory))
+        var first = URLRequest(url: server)
+        first.setValue("Bearer test-only", forHTTPHeaderField: "Authorization")
+        var second = URLRequest(url: server)
+        var unrelated = URLRequest(url: server)
+        let firstAlias = log.link(&first, server: server)
+        let secondAlias = log.link(&second, server: server)
+        _ = log.link(&unrelated, server: URL(string: "https://other.example.test:8788"))
+        log.stop()
+        await log.drain()
+
+        XCTAssertFalse(log.failed)
+        XCTAssertTrue(log.epoch.scHex())
+        XCTAssertEqual(first.value(forHTTPHeaderField: "Authorization"), "Bearer test-only")
+        XCTAssertNil(second.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(unrelated.value(forHTTPHeaderField: "X-SC-Observation"))
+        var ids: Set<String> = [log.epoch]
+        for (request, alias) in [(first, firstAlias), (second, secondAlias)] {
+            let header = try XCTUnwrap(request.value(forHTTPHeaderField: "X-SC-Observation"))
+            let id = String(header.suffix(32))
+            XCTAssertTrue(id.scHex())
+            XCTAssertEqual(header, "\(run).A.\(id)")
+            XCTAssertEqual(alias, log.alias(id))
+            XCTAssertTrue(ids.insert(id).inserted)
+        }
     }
 
     @MainActor

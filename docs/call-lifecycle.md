@@ -44,7 +44,7 @@ All windows share one call session. While active, the app waits for an authentic
 | Room access | The backend issues a 60-second LiveKit JWT authenticated with HMAC-SHA-256 (`HS256`). It permits joining the specified room, subscribing to tracks and publishing microphone audio only. Data publishing is disabled. [Token grants](../Backend/media.mjs) |
 | Transport | The simulator approval API and LiveKit signaling use loopback HTTP and WebSocket. WebRTC uses DTLS-SRTP for media transport between each client and LiveKit. [WebRTC security architecture](https://www.rfc-editor.org/rfc/rfc8827.html) |
 
-LiveKit is a trusted media server. WebRTC encrypts each device’s connection to LiveKit. End-to-end media encryption between participants remains on the [roadmap](../README.md#roadmap).
+WebRTC encrypts each device’s connection to LiveKit. The server can access the audio, so calls are not end-to-end encrypted.
 
 **Why I use both signatures.** I made ML-DSA-65 mandatory to test post-quantum call approval. I kept P-256 ECDSA as an optional check so I could compare results and verification times. NIST’s transition guidance and the November 30 to December 2, 2026 research discussion informed that choice. [NIST guidance](https://csrc.nist.gov/pubs/ir/8547/final) · [November 30 assessment](https://cirg.org/statements/1/) · [December 2 statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography)
 

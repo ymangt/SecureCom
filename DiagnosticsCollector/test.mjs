@@ -644,6 +644,11 @@ test('rejoin time is anchored to the returning participant and excludes the oper
     assert.equal(metric('rejoin request to observed Live').a,'2970 ms');
     auth.slot=1;
     assert.equal(metric('rejoin request to observed Live'),undefined);
+    // A relaunch after hangup still has a measurable pause, with no Join or rejoin.
+    data.segments[2]={source:'B',start:13100,samples:[seen(13500,'ready')]};
+    assert.equal(metric('observed mic pause').a,'3010 ms');
+    assert.equal(metric('relaunch to observed Join'),undefined);
+    assert.equal(metric('rejoin request to observed Live'),undefined);
 });
 
 test('Live windows account for observer cost and never cross a process exit',async()=>{
@@ -717,4 +722,64 @@ test('screen quality distinguishes a delayed window from a slow final read and m
     assert.equal(screenQuality({read:100,low:0,observed:8800}),'Delayed');
     assert.equal(screenQuality({read:1700,low:0,observed:500}),'Delayed');
     assert.equal(screenQuality({read:600,low:120,observed:1300}),'Bounded');
+});
+
+test('Live windows after Join use closer spaced independent reads only in expanded trials',async()=>{
+    const {Monitor}=await import('./performance.mjs');
+    const {observation,screenQuality}=await import('../scripts/performance.mjs');
+    const monitor=new Monitor({profile:{variant:'standard'}});
+    const channel={active:()=>true,reserved:101};
+    monitor.channels.set('A',channel);
+    const release={source:'A',operation:'release',version:101,transition:true};
+    const pending={states:['active','mic']};
+    // Measured reads from the prior visible recovery. The old 220 ms sleep
+    // alone puts their combined observation interval over 1.5 seconds.
+    const grade=()=>{
+        const request=1096+monitor.readDelay(pending,0);
+        return screenQuality(observation([{samples:[
+            {...pending,request:429,until:1096,readMs:667},
+            {states:['active','live'],request,until:request+641,readMs:641}
+        ]}],0,4000,'live'));
+    };
+    assert.equal(grade(),'Delayed');
+    monitor.observation({...release,version:100});
+    assert.equal(grade(),'Delayed');
+    monitor.observation(release);
+    assert.equal(grade(),'Bounded');
+    assert.equal(monitor.readDelay({states:['active','live','mic']},0),330);
+    assert.equal(monitor.readDelay({states:['ready']},0),220);
+    assert.equal(monitor.readDelay({unavailable:true},2),700);
+    monitor.transitionUntil=performance.now()-1;
+    assert.equal(grade(),'Delayed');
+    channel.reserved=101;
+    monitor.observation({...release,transition:false});
+    assert.equal(grade(),'Delayed');
+});
+
+test('recovery order keeps every aligned Live update in the current launch regardless of raw wall time',async()=>{
+    const {renewalOrder}=await import('../scripts/assertions-v3.mjs');
+    const confirmed={source:'N',epoch:'server',seq:10,wall:11000,ms:1000,call:'call'};
+    const screen={request:11001,until:11015,states:['live']};
+    const data={variant:'instrumented',segments:[
+        {source:'A',epoch:'a',samples:[{states:['live']},{states:['paused'],request:9000,until:9010},screen]},
+        {source:'B',epoch:'b',processLost:8999,samples:[{states:['live']}]},
+        {source:'B',epoch:'c',samples:[screen]}
+    ]};
+    const live=(source,epoch,seq)=>({source,epoch,seq,kind:'render',live:true,call:'call',wall:8000});
+    const files=[[live('A','a',1),{source:'A',epoch:'a',kind:'peerPause',reason:'confirmed',seq:2,call:'call'},
+        live('A','a',3),live('A','a',4)],[live('B','b',1)],[live('B','c',1)]];
+    const aligned={server:'server',low:1010,high:1020};
+    const order=['A/a/3','A/a/4','B/c/1'].map(ref=>({ref,aligned}));
+    const check=()=>renewalOrder({confirmed,files,data,analysis:{order},returningSource:'B'});
+    for (const [low,high,status] of [[1001,1002,'pass'],[1000,1010,'inconclusive'],[990,1000,'inconclusive'],
+        [995,1005,'inconclusive'],[990,999,'fail']]) {
+        order[0].aligned={...aligned,low,high};
+        assert.equal(check(),status);
+    }
+    order[0].aligned={...aligned,server:'previous'};
+    assert.equal(check(),'inconclusive');
+    order[0].aligned=undefined;
+    assert.equal(check(),'inconclusive');
+    order[2].aligned={...aligned,low:800,high:900};
+    assert.equal(check(),'fail');
 });

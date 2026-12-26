@@ -72,6 +72,14 @@ final class TwoSimulatorCallTests: XCTestCase {
         XCTAssertTrue(app.buttons["Mark"].exists)
         XCTAssertTrue(app.textFields["Approval server"].exists)
         XCTAssertFalse(app.buttons["Complete Setup"].isEnabled)
+        // Use a synthetic value and leave setup without contacting the service.
+        field.tap()
+        let sample = "TestCode42"
+        field.typeText(sample)
+        XCTAssertTrue(app.buttons["Complete Setup"].isEnabled)
+        let displayed = try XCTUnwrap(field.value as? String)
+        XCTAssertFalse(displayed.contains(sample))
+        XCTAssertFalse(app.textFields["setup-code"].exists)
         app.terminate()
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()

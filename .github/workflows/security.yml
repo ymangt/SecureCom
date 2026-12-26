@@ -28,10 +28,20 @@ jobs:
       # symlink so the SARIF formatter resolves it back to the tracked file.
       - name: Expose the app plist as Info.plist
         run: ln -s SecureCom-Info.plist Info.plist
-      - name: Check iOS sources and Info.plist
+      - name: Check the iOS app, SecureMedia Swift sources and Info.plist
         uses: MobSF/mobsfscan@e48f780d04c4fdd38ec07c1de3d2210513f48ecd # 1.2.0
         with:
-          args: SecureCom "$GITHUB_WORKSPACE/Info.plist" --type ios --sarif --output mobsfscan.sarif
+          args: SecureCom SecureMedia "$GITHUB_WORKSPACE/Info.plist" --type ios --sarif --output mobsfscan.sarif
+      - name: Check for regressions in diagnostic IDs and keyboard protection
+        run: |
+          jq -e '
+            (.runs | length > 0) and
+            all(.runs[]; (.results | type == "array")) and
+            all(.runs[].results[];
+              .ruleId != "ios_insecure_random_no_generator" and
+              .ruleId != "ios_keyboard_cache" and
+              .ruleId != "ios_custom_keyboard_disabled")
+          ' mobsfscan.sarif
       - name: Publish results even when findings fail the check
         if: ${{ !cancelled() && hashFiles('mobsfscan.sarif') != '' }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

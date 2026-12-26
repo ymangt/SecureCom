@@ -1,8 +1,22 @@
 import LiveKit
 import SwiftUI
+import UIKit
+
+final class SecureComAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        shouldAllowExtensionPointIdentifier extensionPointIdentifier: UIApplication.ExtensionPointIdentifier
+    ) -> Bool {
+        // Keep text entry on the system keyboard, including any future setup fields.
+        if extensionPointIdentifier == .keyboard { return false }
+        return true
+    }
+}
 
 @main
 struct SecureComApp: App {
+    @UIApplicationDelegateAdaptor(SecureComAppDelegate.self) private var appDelegate
+
     // All windows share the installation and LiveKit's process-wide audio engine.
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = CallModel()

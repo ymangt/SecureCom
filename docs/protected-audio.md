@@ -1,0 +1,187 @@
+# Protected audio integration
+
+The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. Two simulator processes can negotiate, authenticate, publish, recover and stop through the same Swift API a future caller will use. **The installed SecureCom app and service still use the earlier call flow.** No shipping build should advertise this profile until the pairing, service, application, lifecycle and physical tests have passed.
+
+## Where the audio goes
+
+Each endpoint uses the authenticated TLS session to derive matching sender keys locally. Audio follows a separate path. The diagram shows one direction. In the other direction, the peers use the other sender key.
+
+```text
+Control     Peer A  <--- encrypted TLS records via the relay --->  Peer B
+               |                                                     |
+          derive key A                                          derive key A
+               |                                                     |
+Audio      Opus → SFrame  ---->  LiveKit forwards  ---->  verify SFrame → Opus
+```
+
+The [simulator client](../ProtectedMediaHarness/Integrated/Client.swift) compiled with `SC_PACKAGE` shows the public call interface. Its disposable grant issuer and synthetic identities are test inputs. The [device consumer](../ProtectedMediaHarness/Integrated/Consumer.swift) only checks that the library links.
+
+## What the two endpoints trust
+
+- The caller supplies provisioned origins, a locally verified device pair, the exact approval submitted for this call and the two immutable accepted records. [CallConsent](../SecureMedia/Session/CallConsent.swift) checks the pair, signatures, order, clocks and signed suite `0002`. Slots are stable. The initiator is the TLS client. The order in which people approve does not determine either slot.
+- Each [ProtectedAudioCall](../SecureMedia/Session/ProtectedAudioCall.swift) generates one ephemeral peer credential. Sign its `publicKey` before submission. Construct a fresh owner for a new attempt. The other key must match the signed peer record. The [TLS adapter](../SecureMedia/TLS/PeerTLS.c) requires TLS 1.3, raw public keys, ML-DSA-65, X25519MLKEM768, TLS_AES_256_GCM_SHA384 and ALPN `securecom-call/3`. No tickets, resumption, early data or negotiation down to another profile.
+- TLS carries control records. Each generation binds the approval transcript, generation number and optional recovery UUID. OpenSSL derives a 32-byte secret per sender using this context and separate `EXPERIMENTAL-SecureCom-v3-SFrame-slot1` and `EXPERIMENTAL-SecureCom-v3-SFrame-slot2` labels. The native installer receives the pair once. There is no public media-key API. See [OpenSSL exporters](https://docs.openssl.org/3.5/man3/SSL_export_keying_material/) and the [installation checks](../ProtectedMediaHarness/Integrated/TLSTests.c).
+- [RFC 9605 SFrame](https://www.rfc-editor.org/rfc/rfc9605.html) protects the compressed Opus frames. The [pinned Cisco transform](../SecureMedia/Native/cisco.patch) uses cipher suite `0x0005`, AES-256-GCM with HKDF-SHA512, full tags, the sender slot as key ID and no external metadata. The counter starts at zero under each new sender key. RTP timestamps do not supply nonces. The server can still observe participants, timing, packet sizes and routing metadata.
+- The [protected SDK](../SecureMedia/RTC/livekit.patch) and [WebRTC build](../SecureMedia/RTC/webrtc.patch) admit a single custom-encrypted microphone publication per participant. Opus has DTX and RED disabled. The [native gate](../SecureMedia/Native/Gate.hpp) checks attachment, direction, source, generation, deadlines and actual send and decoder handoffs. A metadata flag alone never releases audio. See the [earlier comparison](frame-comparison.md) for why the stock LiveKit integration was excluded.
+
+The private SDK starts audio without LiveKit’s camera discovery observers. Camera enumeration returns an empty list and camera capture fails. The [package check](../scripts/verify-protected-release.py) rejects the former discovery symbols in SecureMedia and in the simulator clients. The WebRTC dependency still contains video APIs. The stock SDK remains separate.
+
+WebRTC creates and destroys its encoder and decoder adapters inside its own binary. The bridge passes borrowed byte buffers, lengths and scalar values synchronously. [The build check](../scripts/verify-protected-abi.py) checks for the expected native methods and rejects WebRTC C++ types on the application side. This keeps the two C++ standard library implementations separate.
+
+## Driving one call
+
+Use only the public module in `SecureMedia.xcframework`. Embed and sign the accompanying `LiveKitWebRTC` and `RustLiveKitFFI` frameworks with the application. Keep the supplied notices. The SDK is linked inside SecureMedia. Do not simultaneously load the stock LiveKit SDK or another RTC audio owner. The library assumes a trusted process, one exclusive engine, arm64 and iOS 27 or later. Device builds accept canonical HTTPS and WSS origins. The simulator uses a loopback WebSocket, manual rendering and no device microphone.
+
+Drive one event at a time using `try await call.advance(event)`. A concurrent operation revokes the call. Associate every result with its attempt and generation. Relay all returned `wire` chunks in order on the same bounded peer lane. Feed peer chunks back as `.wire`, including partial TLS records. Pass transport EOF as `.endOfStream`. Never treat relay delivery, a local write or an SDK connection as proof that the peer accepted a control.
+
+| Point in the flow | Owner action and required evidence |
+| --- | --- |
+| Fresh | Start with `.start(consent)`. The peer handshake, CONFIRM and ACCEPT must succeed before room access. |
+| Accepted | Supply a current local [MediaGrant](../SecureMedia/Session/Authorization.swift) and the exact authorized LiveKit token with `.begin`. Check the intended room, participant and publication before subscribing. |
+| Preparing | Drive peer messages and `.poll` at a reasonable cadence. The actor exchanges track IDs under TLS and binds both native endpoints before ARMED. Probes are protected silence. Require authenticated progress on the same receiver, with two advances spaced by at least 100 ms, before READY. |
+| Refreshing | Submit a new `.activate` grant. Stop new probes and allow up to 100 ms for the remaining encoder jobs and send handoffs to finish. Every sealed probe must have a successful send. Exchange ACTIVE with each final counter and verify both counters in the two-way RECEIPT. Counters at or below the peer cutoff cannot authorize speech. |
+| Confirmed | Submit another current grant with `.release`. The actor rechecks attachment, progress younger than one second and device permission. Capture admission and playout admission are separate. Playout also needs a successful authenticated decoder insertion. |
+| Released | Continue processing peer input, polling and renewing from fresh authoritative presence with `.renew`. Local foreground, permission, intent and presence must all be true. Each grant needs a strictly newer revision and a conservative monotonic deadline. Never synthesize these values from a cached positive response. |
+| Recovery | Use `.pause` only for an authorized voluntary pause. Stop capture, playout and new handoffs immediately. Join any executing send or insertion within 100 ms, then retire. Disconnect and drain the old generation before PARKED. Replace with fresh sessions and tokens via `.replaced`, initiator first. Supply the same fresh recovery identifier to both sides via `.available`. At resuming, send `.resume` with a fresh grant. Repeat negotiation, probes and both activation checks under new keys. No implicit reconnect or republish. |
+| End | Use `.finish` for an orderly local end and deliver its returned close bytes. On peer termination also forward the returned reply. For immediate cancellation or lost authorization use `revoke()` synchronously, then await `close()`. A false return retains ownership and requires another shutdown attempt. Abort on any thrown error. An already revoked call cannot be restarted. |
+
+The actor checks each activation, release and renewal grant before waiting on the SDK and again before acting. A shorter deadline applies immediately. The setup lease cannot be extended by intermediate grants. Limits are 35 seconds per lease, two hours per call, 2^20 seals and incoming authentication attempts per generation, 1 GiB per direction and 1,000 bytes per Opus frame. Once released, the native progress deadline is four seconds until first insertion and two seconds thereafter. A deadline or integrity failure, ambiguous retirement, participant replacement or lost binding ends the attempt. The caller must still revoke on lifecycle changes and loss of local authority. The engine monitor and drain timeout cannot guarantee completion of a permanently blocked platform operation.
+
+`encoded` counts encoder callbacks. At a drained boundary each is either `submitted` to the pacer or `droppedBeforePacer`. A sealed frame can still be refused at the final send boundary. `sent` counts distinct successful handoffs. A receiver may withhold valid probes or early frames. `inserted` counts successful handoffs to NetEq. Use separate renderer measurements to claim playout. An orderly TLS shutdown proves local queueing only. See [OpenSSL shutdown](https://docs.openssl.org/3.5/man3/SSL_shutdown/).
+
+## Reproduce a candidate
+
+Use a private Apple silicon build machine, the Xcode version in [the lock](../Vendor/ProtectedMedia.json), an isolated iOS 27 simulator, Python 3.13, GnuPG, the pinned Node environment, Git, Perl, Make and the [peer and frame prerequisites](testing.md#isolated-swift-fixtures). Work from the repository root. Set `FIXTURE_SIMULATOR_ID` to the specific booted disposable simulator. The two endpoints run as processes on that simulator. The loopback server and Go receipt build require the pinned [frame prerequisites](sframe-prototype.md#reproduce). No user account, mic, recording or personal simulator is needed.
+
+Prepare the peer and comparison dependencies first. The two WebRTC source builds need substantial time and disk space. A previously downloaded unmodified source tree is usable after verification. A fresh sync and a build from a verified local copy are different claims.
+
+```bash
+set -eu
+umask 077
+bash scripts/build-peer-tls.sh
+bash scripts/build-peer-reference.sh
+bash scripts/build-frame-fixture.sh
+xcodebuild -resolvePackageDependencies -project SecureCom.xcodeproj \
+    -scheme SecureCom -derivedDataPath "$PWD/build/PeerTLS/DD" -onlyUsePackageVersionsFromResolvedFile
+bash scripts/node.sh scripts/release-check.mjs dependencies build/PeerTLS/DD/SourcePackages
+mkdir -p "$PWD/build/Phase1B/production"
+w=$(mktemp -d "$PWD/build/Phase1B/production/run.XXXXXXXX")
+bash scripts/build-peer-tls.sh --protected "$w/tls"
+bash scripts/build-protected-crypto.sh "$w"
+bash scripts/sync-protected-rtc.sh "$w"
+bash scripts/build-protected-rtc.sh "$w"
+python3.13 -B scripts/verify-protected-source.py "$w" --applied
+bash scripts/build-protected-sdk.sh "$w"
+bash scripts/build-protected-call.sh "$w" iphonesimulator iphoneos
+bash scripts/package-protected-call.sh "$w"
+python3.13 -B scripts/verify-protected-release.py "$w"
+```
+
+Repeat in a different private root with independent build outputs. Compare both roots with `python3.13 -B scripts/verify-protected-release.py "$w" "$second"`. It checks the complete input digest, distribution inventory, architecture, binary and API hashes, link maps, notices and independently linked consumers. A mismatch blocks use of that package. Review changes before updating the pins. Only `shipment/Distribution` is the integration payload. Consumers, link maps, build trees, raw tool logs and instrumentation stay private. The package is unsigned for distribution. Use `python3.13 -B scripts/archive-protected-call.py "$w" "$second" "$destination"` with a new destination directory. The [archiver](../scripts/archive-protected-call.py) requires both builds to produce identical ZIP bytes, checks every entry and writes separate archive and content checksums. Verify the archive with `shasum -a 256 -c archive.sha256` in that directory and verify the extracted Distribution against `contents.sha256`.
+
+Run `python3.13 -B scripts/test-protected-release.py "$w" "$destination/"*.zip` to check [invalid packages](../scripts/test-protected-release.py) against a disposable copy. The checks cover missing or extra files, executable permissions, embedded test or host references, mismatched consumers and modified archive contents. Only the six framework binaries should have the executable bit set.
+
+Run `bash scripts/test-protected-consent.sh "$w" "$FIXTURE_SIMULATOR_ID" "$destination/"*.zip` to exercise the [public consent API](../ProtectedMediaHarness/ConsentTests.swift) from a checked extraction. This uses the same packaged framework twice, first with a fixture that signs the selected profile and then with a fixture that signs the historical profile. Correctly signed historical approvals must pass their own fixture verifier and fail at the current framework, including when the outer profile is relabeled.
+
+## Exercise the boundaries
+
+The following commands use the same private root. The optional trailing numbers on the matrix runner select the initiator and first approver, each either 1 or 2. Omit both to run all four combinations. Run one simulator group at a time.
+
+```bash
+bash scripts/test-fast.sh
+export SC_TEST_SUITE=0002 SC_TLS_ARCHIVES="$w/tls" SC_PEER_BIN="$w/peer-checks"
+bash scripts/test-peer-tls.sh "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-peer-reference.sh "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-protected-controls.sh "$w"
+bash scripts/test-protected-gate.sh "$w"
+bash scripts/test-protected-vectors.sh "$w" "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-protected-vectors.sh "$second" "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-protected-packets.sh "$w" "$FIXTURE_SIMULATOR_ID"
+bash scripts/test-protected-packets.sh "$second" "$FIXTURE_SIMULATOR_ID"
+bash scripts/build-protected-probes.sh "$w"
+bash scripts/build-observed-client.sh "$w"
+bash scripts/build-frame-peer.sh Forwarding
+bash scripts/build-frame-receipts.sh
+bash scripts/build-frame-receipts.sh --integrated "$w"
+bash scripts/node.sh scripts/test-protected-classifier.mjs "$w"
+for group in direct package sdk observed external; do
+    bash scripts/test-protected-matrix.sh "$w" "$FIXTURE_SIMULATOR_ID" "$group"
+done
+```
+
+| Group | What is exercised |
+| --- | --- |
+| direct | Optimized library, SDK and RTC objects with a separately linked manual audio harness. Tests both legitimate media and refusal across setup, activation, recovery, cancellation and shutdown. |
+| package | Consumer of only the public framework API. The suite excludes private engine inspection and sample injection. A separate unprivileged client exercises replacement under the same identity. |
+| sdk | A separately compiled, testable copy of the SDK with [internal callback probes](../ProtectedMediaHarness/Integrated/SDKProbes.swift). Exercise reconnect, republish, track, participant, permission and token changes both during playback and while waiting for peer PAUSE. |
+| observed | Independent simulator-only CryptoKit verifier and ephemeral per-frame ledger joined to the local server and socket receipts. Includes first and last synthetic markers across recovery. After finite input, hold further synthetic silence outside the gate and wait for a stable, matched boundary. |
+| external | The unchanged packaged client and a separate keyless server. Match final encoder dispositions, counters, header shape, ingress, writes and receiver counts. The test waits for a bidirectional progress checkpoint and counts any subsequent traffic through close. A missing observation fails this run. The server cannot authenticate SFrame or prove playout. |
+
+Set `direct`, `package`, `sdk`, `observed` and `external` to the five private evidence directories printed by the runner. The [report](../scripts/report-protected-matrix.py) requires all four role pairs per group. It checks input and result hashes, each required outcome, peer refusals, individual sender and receiver counts, marker generations and timing before aggregating. The [negative tests](../scripts/test-protected-report.py) alter disposable copies and require rejection even after recomputing log hashes. A focused rerun provides debugging evidence only.
+
+```bash
+python3.13 -B scripts/report-protected-matrix.py "$direct" "$package" "$sdk" "$observed" "$external"
+python3.13 -B scripts/test-protected-report.py "$direct" "$package" "$sdk" "$observed" "$external"
+python3.13 -B scripts/verify-protected-release.py "$w" "$second"
+```
+
+After the five groups finish, run the [two focused regressions](../scripts/test-protected-repeats.py) on the same isolated simulator. The first launches 64 fresh pairs in the role order of the camera discovery crash and requires every pair to reject a changed binding message. The second runs three rounds of the ten-call sequence that once lost three labels. The same checks for receiver observations, first and last marker timing and both recovery generations apply. These results are separate from the five groups. Set `repeats` to the evidence directory printed at the start of the run. The offline check reads the retained logs and fingerprints without launching any process on the simulator.
+
+```bash
+python3.13 -B scripts/test-protected-repeats.py "$w" "$FIXTURE_SIMULATOR_ID"
+# For an offline check, use the directory printed by that command.
+python3.13 -B scripts/test-protected-repeats.py --verify "$repeats"
+```
+
+The [driver](../ProtectedMediaHarness/Integrated/rooms.mjs) also accepts explicit scenario names for a narrow rerun. The [ledger](../ProtectedMediaHarness/Integrated/ledger.mjs) keeps only counts and timing summaries in its output. Its per-frame joins and marker measurements use synthetic material in memory. The production library exposes no digest stream, key observer or test source. Each matrix group fingerprints its inputs and retains private verdicts. Preserve failed runs. A later finite-input run cannot establish the fate of a packet from an earlier abrupt shutdown.
+
+The [packet checks](../ProtectedMediaHarness/Integrated/PacketTests.cpp) use the pinned WebRTC packet writer and parser. They change timestamps, sequence numbers and source identifiers across a forwarding hop, exercise retries, and verify that clear Opus closes playback. The [separate host control](../scripts/test-protected-classifier.mjs) sends known clear Opus and known SFrame to the keyless observer. A valid-looking header alone cannot establish confidentiality or integrity.
+
+The manual audio tests check the original [calibrated marker criteria](sframe-prototype.md) at both the input and the receiver. Each direction must recover all 50 ordered labels in the correct band, with 4–19 confident 10 ms windows per label and a total of 6.86–7.15 seconds. First and last marker delays must each be between zero and 250 ms on the shared simulator clock. A failed sequence still fails the run after both clients return their evidence.
+
+The [conformance fixture](../ProtectedMediaHarness/ProtectedVectors.cpp) links each build’s actual SFrame and OpenSSL static libraries. It reads 289 header examples and the [suite 5 example](https://www.rfc-editor.org/rfc/rfc9605.html#appendix-C.3) from a pinned public test file. It checks both directions, disabled suites, key replacement, metadata and tags. The example’s extended key ID and metadata are confined to this fixture. The call profile uses only IDs 1 and 2 with no external metadata.
+
+The [shutdown fixture](../ProtectedMediaHarness/ProtectedShutdown.cpp) first inserts valid audio. It then closes the gate with work queued, sealed, sent, opened or already inserted. It checks both directions with a stop, a voluntary pause, a lost binding and an expired grant. A seal can be waiting for the pacer when a call stops. A completed send can be waiting at the receiver. After the stop, the test retries those operations and requires zero new send or decoder callbacks. This is a controlled native test of those states. It cannot identify the fate of an individual packet from another run.
+
+[Native tests](../ProtectedMediaHarness/Integrated/GateTests.cpp) exercise key absence, deliberate clear Opus, replay, reordering, source binding, lifetime, counter exhaustion, stale workers, in-flight handoffs and the real-time fence. Sanitizers cover the host gate, harness and Cisco sources. The OpenSSL archive and full RTC application are outside that sanitizer claim. These checks complement the [acceptance plan](e2ee-acceptance.md) and [earlier synthetic measurements](sframe-prototype.md). They do not establish real microphone, speaker, route-change or physical interruption behavior.
+
+## Simulator measurements for the selected build
+
+The 26 December 2026 UTC run used [pinned build `ee1723b94363`](../Vendor/ProtectedMedia.json). The five groups passed all **972 two-party scenarios** with both caller roles and both approval orders. The two endpoints ran on one isolated simulator. The direct, SDK callback and independently observed groups recovered all **3,200 receiver labels**. Relative to their input timestamps, the first labels arrived after 32.8–72.8 ms and the last after 31.1–59.5 ms. The largest recorded callback gap was 20.4 ms. These tests do not measure a physical microphone or speaker.
+
+### Controlled endings
+
+The independent verifier compares authenticated plaintext with the original compressed audio in memory. It runs only in the observed build. The packaged client uses its public API. The external server checks packet structure and counts without a media key. These two groups exercise separate calls.
+
+| Measurement | Independent verifier | Packaged client and keyless server |
+| --- | ---: | ---: |
+| Two-party scenarios | 24 | 20 |
+| Sender and generation combinations | 56 | 48 |
+| Encoded frames | 12,320 | 2,441 |
+| Dropped before pacing | 1,004 | 605 |
+| Submitted for pacing | 11,316 | 1,836 |
+| Protected sends | 11,316 | 1,836 |
+| Successful server writes of those frames | 11,316 | 1,836 |
+| Corresponding receiver observations | 11,316 | 1,836 |
+| Decoder insertions | 10,664 | 1,265 |
+| Missing protected observations at close | 0 | 0 |
+| Server silence indicators written | 130 | 141 |
+| Failed writes of server silence indicators | 0 | 0 |
+
+The observed build accounted for all 1,004 pre-pacing drops. The synthetic source held 296 callbacks, the gate refused 706, and the queue dropped two. Every sealed frame had a completed send. The receiver withheld 652 protected frames, including probes and early arrivals. Every decoder insertion in this group was traced to a successful authenticated open.
+
+The packaged client saw 571 more receive events than decoder insertions. Its external observer cannot classify every local decision. No further sends occurred after the final matched checkpoints. Server silence indicators are separate from peer SFrames.
+
+For the 56 observed sender and generation combinations, the range of per-frame medians was 8–24 µs for sealing and 7–16 µs for opening. The corresponding ranges for the 99th percentiles were 21–110 µs and 13–52 µs. The measurements include simulator instrumentation and exclude the handshake. They do not predict iPhone battery use or end-to-end call latency.
+
+### Immediate hangup
+
+The other three groups stop without waiting for delivery. They read final counters when local shutdown returns. The table includes only successful duplex cases and only the final generation of each. A protected frame can still be waiting to be sent, and a sent frame can still be in transit when the receiver stops. The last three columns sum positive differences separately for each sender. A receive surplus can include duplicate arrivals. No opposing differences cancel.
+
+| Group | Duplex cases | Seals | Sends | Receive events | Seals over sends | Sends over receives | Receives over sends |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 92 | 11,776 | 11,774 | 11,772 | 2 | 2 | 0 |
+| SDK callbacks | 4 | 3,330 | 3,330 | 3,330 | 0 | 0 | 0 |
+| Packaged | 88 | 5,293 | 5,290 | 5,288 | 3 | 2 | 0 |
+
+Across 184 such endings, five encrypted frames had no counted successful send. Four sends had no matching receiver count at close. No direction showed a surplus of receives. These snapshots cannot locate individual frames. Revocation does not wait for delivery. The historical run with 552 unmatched observations also lacks retained per-packet identifiers. Later calls cannot establish the fate of those packets.
