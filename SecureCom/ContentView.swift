@@ -231,7 +231,7 @@ struct ContentView: View {
                     .keyboardType(.URL)
                     .textContentType(.URL)
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                 #else
                 if let server = DeploymentPolicy.phone?.approval {
                     Text(server)
@@ -257,7 +257,7 @@ struct ContentView: View {
                     .accessibilityHint("Enter the code for \(model.person.rawValue).")
                     .disabled(model.busy || missingServer)
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                     .accessibilityIdentifier("setup-code")
                 Text("Use the code your server administrator provided for \(model.person.rawValue).")
                     .font(.footnote)

@@ -8,6 +8,16 @@ import XCTest
 
 final class CallModelTests: XCTestCase {
     @MainActor
+    func testApplicationRejectsOnlyKeyboardExtensions() throws {
+        // Exercise the delegate installed by SwiftUI, including the forwarding path.
+        let application = UIApplication.shared
+        let delegate = try XCTUnwrap(application.delegate)
+        let other = UIApplication.ExtensionPointIdentifier(rawValue: "test.unrelated-extension")
+        XCTAssertEqual(delegate.application?(application, shouldAllowExtensionPointIdentifier: .keyboard), false)
+        XCTAssertEqual(delegate.application?(application, shouldAllowExtensionPointIdentifier: other), true)
+    }
+
+    @MainActor
     func testRecoveryPresentationWaitsForConfirmationWithoutRepeatingPacketUpdates() async throws {
         let fixture = try CallFixture()
         defer { fixture.clear() }
