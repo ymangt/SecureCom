@@ -22,12 +22,12 @@ function save(path, data) {
 function plist(path) {
     return JSON.parse(run('/usr/bin/plutil','-convert','json','-o','-',join(path,'Info.plist')));
 }
-function files(dir) {
+function files(dir,includeAll=false) {
     return readdirSync(dir,{withFileTypes:true}).flatMap(item=>{
         const path=join(dir,item.name);
-        if (['.DS_Store','.build','xcuserdata'].includes(item.name)) return [];
+        if (!includeAll && ['.DS_Store','.build','xcuserdata'].includes(item.name)) return [];
         assert(!item.isSymbolicLink(),'Unexpected link in build sources: '+path);
-        return item.isDirectory()?files(path):[path];
+        return item.isDirectory()?files(path,includeAll):[path];
     }).sort();
 }
 function fingerprint(paths) {
@@ -60,6 +60,17 @@ function verifyApp(variant, app, platform='iphonesimulator') {
     assert.equal(existsSync(dylib),debug,'Unexpected debug image layout');
     const binary=debug?dylib:join(app,'SecureCom');
     const data=readFileSync(binary);
+    assert(existsSync(join(app,'Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC')));
+    // Include the debug launcher, auxiliary frameworks and packaged resources.
+    // The standalone harness link requires these markers as a positive control.
+    const fixture=['SCNativeGate','scSetAudioFixture:invoke:generation:','fixtureRejectObsoleteTrack',
+        'takeReceipts','SC_LOOPBACK_RECEIPTS','sc_fixture_observe','ObservedGate',
+        'scInstallProtection:perform:ticket:','scInstallProtection:perform:prepare:transform:ticket:',
+        'scBindReceiver:ticket:trailer:','SCProtectedGate','EXPERIMENTAL-SecureCom-v3-SFrame-'];
+    for (const file of files(app,true)) {
+        const bytes=file===binary ? data : readFileSync(file);
+        assert(!fixture.some(marker=>bytes.includes(marker)),'Unexpected media fixture in app package');
+    }
     const developer=debug || variant==='optimizedDeveloper';
     const capture=variant!=='standard';
     // Positive controls use long strings retained even by optimized Swift.
@@ -79,7 +90,13 @@ function verifyApp(variant, app, platform='iphonesimulator') {
         image:sha(binary),executable:sha(join(app,'SecureCom')),developer,capture};
 }
 // Compare against reviewed pins, never regenerate expectations from the workspace.
-function verifyDependencies(checkBinaries=false) {
+function verifyProtectedInputs() {
+    const protectedMedia=json('Vendor/ProtectedMedia.json');
+    assert.equal(fingerprint([...files('SecureMedia',true),...protectedMedia.recipes].sort()),
+        protectedMedia.inputSHA256,'Protected media sources or build recipes changed');
+    return sha('Vendor/ProtectedMedia.json');
+}
+function verifyDependencies(checkBinaries=false,root='build/SimulatorBuild/SourcePackages') {
     const sdk='Vendor/client-sdk-swift';
     const {liveKitSwift,frameworks}=json('Vendor/dependencies.json');
     for (const [path,expected] of Object.entries(liveKitSwift.localSHA256))
@@ -88,7 +105,6 @@ function verifyDependencies(checkBinaries=false) {
     assert.equal(fingerprint(snapshot),liveKitSwift.snapshotSHA256,'LiveKit snapshot or notices changed');
     const pins=json(lock).pins;
     assert.deepEqual(pins.map(p=>p.identity).sort(),Object.keys(frameworks).sort());
-    const root='build/SimulatorBuild/SourcePackages';
     for (const {identity,location,state} of pins) {
         const pin=frameworks[identity];
         assert.equal(location,pin.repository);
@@ -118,7 +134,7 @@ function inputs() {
     const inventory=verifyDependencies();
     const npm=Object.entries(json('Backend/package-lock.json').packages).filter(([path])=>path)
         .map(([path,{version,resolved,integrity}])=>({path,version,resolved,integrity}));
-    return {inventory,npm,node:pin,backend:backendBuild(),npmLock:sha('Backend/package-lock.json'),
+    return {inventory,protectedMedia:verifyProtectedInputs(),npm,node:pin,backend:backendBuild(),npmLock:sha('Backend/package-lock.json'),
         swiftLock:sha(lock),packages:json(lock).pins.map(({identity,state})=>({identity,...state})),
         liveKitServerSDK:json('Backend/package-lock.json').packages['node_modules/livekit-server-sdk'].version,
         liveKitSwift:{base:'2.20.1',source:fingerprint([join(sdk,'Package.swift'),...files(join(sdk,'Sources'))])},
@@ -185,13 +201,63 @@ function checkSources() {
         'SecureCom.xcodeproj/xcshareddata/xcschemes/PeerTLSInteropTests.xcscheme',
         'SecureCom.xcodeproj/xcshareddata/xcschemes/FrameInteropTests.xcscheme',
         'PeerTLSInteropTests/PublicEncodingTests.swift','FrameInteropTests/SyntheticPCMTests.swift',
+        'FrameInteropTests/MediaGate.swift','FrameInteropTests/MediaGateTests.swift',
+        'ProtectedMediaHarness/FrameBridge.h','ProtectedMediaHarness/FrameBridge.cpp',
+        'ProtectedMediaHarness/ProtectedMediaHarness.swift','ProtectedMediaHarness/NativePeer.m',
+        'ProtectedMediaHarness/RoomPeer.swift','ProtectedMediaHarness/Observer/main.go',
+        'ProtectedMediaHarness/Observer/go.mod','ProtectedMediaHarness/Observer/go.sum','ProtectedMediaHarness/Observer/sframe.go',
+        'ProtectedMediaHarness/Forwarding/main.go','ProtectedMediaHarness/Forwarding/go.mod',
+        'ProtectedMediaHarness/Forwarding/go.sum','scripts/build-frame-peer.sh',
+        'scripts/build-frame-fixture.sh','scripts/test-frame-fixture.sh','scripts/test-native-frame.sh',
+        'scripts/test-frame-room.sh','scripts/test-frame-room.mjs','docs/frame-comparison.md',
+        'ProtectedMediaHarness/Mandatory/SFrameGate.hpp','ProtectedMediaHarness/Mandatory/GateTests.cpp',
+        'ProtectedMediaHarness/Mandatory/QueueScope.hpp','ProtectedMediaHarness/Mandatory/verify_rebuild.py',
+        'ProtectedMediaHarness/Mandatory/NativeGate.h','ProtectedMediaHarness/Mandatory/NativeGate.mm',
+        'ProtectedMediaHarness/Mandatory/Room.swift','ProtectedMediaHarness/Mandatory/verify-room.mjs',
+        'ProtectedMediaHarness/Mandatory/markers.mjs','ProtectedMediaHarness/Mandatory/markers.test.mjs',
+        'ProtectedMediaHarness/Mandatory/receipts.mjs','ProtectedMediaHarness/Mandatory/receipts.test.mjs',
+        'ProtectedMediaHarness/Mandatory/relay.py','scripts/build-frame-receipts.sh','scripts/test-frame-receipts.sh',
+        'ProtectedMediaHarness/Mandatory/prepare_sdk.py','ProtectedMediaHarness/Mandatory/boundaries.py',
+        'scripts/build-sframe-native.sh','scripts/build-sframe-sdk.sh','scripts/build-sframe-webrtc.sh',
+        'scripts/link-sframe-room.sh','scripts/test-sframe-gate.sh','scripts/test-sframe-room.sh',
+        'docs/sframe-prototype.md',
         'PeerTLSInteropTests/PeerTLS.c','PeerTLSInteropTests/PeerTLS.h',
         'PeerTLSInteropTests/PeerHarness.swift','PeerTLSInteropTests/PeerHandshakeTests.swift',
-        'PeerTLSInteropTests/ApprovalV3.swift','PeerTLSInteropTests/ApprovalV3Tests.swift',
+        'SecureMedia/Approval/ApprovalV3.swift','PeerTLSInteropTests/ApprovalV3Tests.swift',
         'scripts/build-peer-tls.sh','scripts/test-peer-tls.sh','scripts/peer-tls-smoke.c',
         'scripts/peer-tls-endpoint.swift','scripts/peer-tls-interop.mjs',
         'scripts/peer-tls-relay.mjs','scripts/peer-tls-relay.test.mjs',
-        'PeerTLSInteropTests/ApprovalRecord.swift','PeerTLSInteropTests/PeerWire.h',
+        'SecureMedia/Approval/ApprovalRecord.swift','SecureMedia/TLS/PeerWire.h',
+        'SecureMedia/TLS/PeerTLS.c','SecureMedia/TLS/PeerTLS.h','SecureMedia/Native/Gate.hpp',
+        'SecureMedia/Native/Media.mm','SecureMedia/Native/Media.h','SecureMedia/Native/Install.h',
+        'SecureMedia/Native/module.modulemap','SecureMedia/Native/cisco.patch',
+        'SecureMedia/Session/Authorization.swift','SecureMedia/Session/CallConsent.swift',
+        'SecureMedia/Session/Deployment.swift','SecureMedia/Session/ReceiverProgress.swift',
+        'Vendor/ProtectedMedia.json','docs/protected-audio.md','ProtectedMediaHarness/Integrated/relay.py',
+        'SecureMedia/Session/CallSecuritySession.swift','SecureMedia/Session/AudioEngineLease.swift',
+        'SecureMedia/Session/MediaControl.swift','SecureMedia/Session/ProtectedAudioCall.swift',
+        'SecureMedia/RTC/Fence.hpp','SecureMedia/RTC/device.gn','SecureMedia/RTC/simulator.gn',
+        'SecureMedia/RTC/livekit.patch','SecureMedia/RTC/webrtc.patch',
+        'scripts/peer-approval-fixture.swift','scripts/peer-tls-profile.mjs',
+        'scripts/build-protected-rtc.sh','scripts/build-protected-crypto.sh','scripts/build-protected-sdk.sh',
+        'scripts/build-protected-native.sh','scripts/build-protected-call.sh','scripts/build-protected-probes.sh',
+        'ProtectedMediaHarness/Integrated/SDKProbes.swift','scripts/verify-protected-abi.py',
+        'ProtectedMediaHarness/Integrated/PacketTests.cpp','ProtectedMediaHarness/Integrated/PacketRTC.cc',
+        'ProtectedMediaHarness/Integrated/GateFixture.hpp','scripts/test-protected-packets.sh',
+        'scripts/test-protected-classifier.mjs','scripts/report-protected-matrix.py','scripts/test-protected-report.py',
+        'scripts/archive-protected-call.py','scripts/test-protected-release.py','scripts/test-protected-repeats.py',
+        'scripts/test-protected-consent.sh','ProtectedMediaHarness/ConsentTests.swift',
+        'scripts/test-protected-vectors.sh','ProtectedMediaHarness/ProtectedVectors.cpp',
+        'ProtectedMediaHarness/ProtectedShutdown.cpp',
+        'scripts/test-protected-controls.sh','scripts/test-protected-gate.sh','scripts/test-protected-matrix.sh',
+        'ProtectedMediaHarness/Integrated/Client.swift','ProtectedMediaHarness/Integrated/rooms.mjs',
+        'ProtectedMediaHarness/Integrated/Controls.swift','ProtectedMediaHarness/Integrated/controls.mjs',
+        'ProtectedMediaHarness/Integrated/GateTests.cpp','ProtectedMediaHarness/Integrated/TLSTests.c',
+        'ProtectedMediaHarness/Integrated/Observed.mm','ProtectedMediaHarness/Integrated/Independent.swift',
+        'ProtectedMediaHarness/Integrated/Consumer.swift','ProtectedMediaHarness/Integrated/ledger.mjs',
+        'ProtectedMediaHarness/Integrated/ledger.test.mjs','scripts/build-observed-client.sh',
+        'scripts/verify-protected-release.py','scripts/package-protected-call.sh',
+        'scripts/sync-protected-rtc.sh','scripts/verify-protected-source.py',
         'PeerTLSInteropTests/PeerBoundaryTests.swift','scripts/build-peer-reference.sh',
         'scripts/test-peer-reference.sh','scripts/peer-tls-reference.c','scripts/peer-tls-native.c',
         'scripts/peer-tls-json.mjs','scripts/peer-tls-service.mjs','scripts/peer-tls-service.test.mjs',
@@ -201,7 +267,7 @@ function checkSources() {
         'SecureCom/BuildPolicy.swift','SecureCom/CallPresentation.swift','SecureCom/CallStatusGroup.swift',
         'SecureCom/CallStyle.swift','SecureCom/ReleaseCallView.swift','DiagnosticsCollector/performance.mjs',
         'Vendor/client-sdk-swift/Sources/LiveKit/Track/Remote/RemoteAudioTrack+Progress.swift']);
-    for (const root of ['SecureCom','SecureComTests','SecureComSmokeTests','PeerTLSInteropTests','FrameInteropTests','DiagnosticsMac/Sources',
+    for (const root of ['SecureCom','SecureComTests','SecureComSmokeTests','PeerTLSInteropTests','FrameInteropTests','ProtectedMediaHarness','SecureMedia','DiagnosticsMac/Sources',
         'DiagnosticsMac/Tests','SecureCom.xcodeproj/xcshareddata/xcschemes','Vendor/client-sdk-swift/Sources']) {
         if (!existsSync(root)) { required.add(root); continue; }
         for (const path of files(root)) required.add(path);
@@ -227,6 +293,7 @@ function checkSources() {
 const [command,variant,app,out]=process.argv.slice(2);
 switch (command) {
 case 'sources':
+    verifyProtectedInputs();
     checkSources();
     break;
 case 'app':
@@ -240,7 +307,7 @@ case 'mac':
     save(app,{...provenance(),inputs:inputs(),mac:mac(variant)});
     break;
 case 'dependencies':
-    verifyDependencies(true);
+    verifyDependencies(true,variant);
     console.log('Verified LiveKit source, local patches, binary manifests and four iOS slices.');
     break;
 case 'verify': {

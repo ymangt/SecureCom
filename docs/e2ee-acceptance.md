@@ -1,6 +1,8 @@
 # v0.5 audio acceptance plan
 
-**Phase 1A is complete.** The [isolated peer tests](testing.md#isolated-swift-fixtures) verified mutual authentication, encrypted control messages and directional key exports with disposable identities. OpenSSL and BoringSSL interoperated in both caller roles. Production calls are unchanged. Phase 1B will compare LiveKit and SFrame using synthetic media against the [paired baseline](expanded-campaign.md). Encrypted audio and physical microphone behavior remain unverified.
+**Phase 1A is complete.** The [isolated peer tests](testing.md#isolated-swift-fixtures) verified mutual authentication, encrypted control messages and directional key exports with disposable identities. OpenSSL and BoringSSL interoperated in both caller roles. Production calls are unchanged.
+
+**Phase 1B uses signed suite `0002`.** The [integrated library](protected-audio.md) binds SFrame keys to the Phase 1A channel and checks activation, protected audio and retirement on a local simulator pair. See the [format comparison](frame-comparison.md) and [earlier prototype](sframe-prototype.md) for the selection evidence. Keep the app, backend and real audio acceptance work below separate from this synthetic qualification. The installed app still uses its original media path.
 
 Independent human review is optional. The Phase 1A evidence includes AI review, primary sources, interoperability tests and failure cases. No professional security audit has been performed. The integration and release checks below still apply.
 

@@ -125,7 +125,15 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id
 
 ### Isolated Swift fixtures
 
+Use the [protected audio build instructions](protected-audio.md#reproduce-a-candidate) and [simulator checks](protected-audio.md#exercise-the-boundaries) for signed suite `0002`. The [matrix runner](../scripts/test-protected-matrix.sh) separates the public package from the internal SDK, renderer and independent frame-verification tools. Standard app tests and the older standalone peer suite do not run this matrix.
+
+The [Phase 1B comparison and reproduction steps](frame-comparison.md#reproduce) cover the separate [Opus fixture](../scripts/test-frame-fixture.sh), [local forwarding and Swift rooms](../scripts/test-frame-room.sh) and [native WebRTC checks](../scripts/test-native-frame.sh). These use disposable keys and synthetic signals. Running only `FrameInteropTests` covers the PCM and gate model, without exercising the codecs, network or native cryptor.
+
+The [mandatory SFrame test](sframe-prototype.md#reproduce) adds separate SDK and WebRTC builds, two simulator clients, [callback and recovery tests](sframe-prototype.md#qualification-runs), server disconnect and [matched clear and protected playout](frame-comparison.md#matched-room-measurements). The [transport suite](sframe-prototype.md#transport-and-replacement) checks subscriber-side packet reordering and loss, genuine feedback, server silence, remote mute and retained tasks across fresh sessions. The [packet accounting checks](sframe-prototype.md#packet-accounting-at-shutdown) add a private server build, per-generation reconciliation, mirrored receiver and sender faults, and stop-race tests. Run [the observer suite](../scripts/test-frame-receipts.sh) after linking both framework builds. The independent rebuild is a separate command. Its framework build downloads a large source tree. All new code runs outside the app targets.
+
 Use a disposable iOS 27 simulator. These two schemes run XCTest bundles without an app host, enrolled identities, microphone access or a provider. Supply the disposable simulator’s ID in `FIXTURE_SIMULATOR_ID`.
+
+The standalone command-line peer scripts default to historical profile `0001`. Set `SC_TEST_SUITE=0002` for both scripts together to exercise the current profile. The Swift peer test target uses `0002` by default. To compare historical cases in Xcode, set `SC_M1_FIXTURE` for both the Swift and C compilers in that test build. The protected package only accepts `0002`.
 
 For the peer target on an Apple silicon Mac, use Xcode 27, GnuPG, Perl, Make and the pinned Node toolchain. The [build script](../scripts/build-peer-tls.sh) fetches OpenSSL 3.5.10 from the [official release](https://openssl-library.org/source/), checks the pinned SHA-256 and signature against the published primary fingerprint in a separate keyring, then builds static libraries under the ignored `build/PeerTLS` directory. The Apache 2.0 license is copied with each build. Only the peer test target links these archives. Rebuild them after changing SDKs or the dependency pin. The frame target needs no OpenSSL build.
 
