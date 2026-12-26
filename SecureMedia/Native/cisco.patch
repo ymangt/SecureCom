@@ -1,0 +1,83 @@
+diff -uNr cisco-base/include/sframe/vector.h cisco-patch/include/sframe/vector.h
+--- cisco-base/include/sframe/vector.h	2026-09-23 10:33:05
++++ cisco-patch/include/sframe/vector.h	2026-12-25 18:21:15
+@@ -101,14 +101,31 @@
+ #else // ifdef NO_ALLOC
+ 
+ #include <vector>
++#include <openssl/crypto.h>
+ 
+ namespace SFRAME_NAMESPACE {
+ 
++// Clear the entire allocation, including spare capacity and old storage on resize.
++// Applies to temporary HKDF values, nonce storage and retained keys alike.
++template<typename T>
++struct ClearingAllocator {
++  using value_type = T;
++  ClearingAllocator() = default;
++  template<typename U> ClearingAllocator(const ClearingAllocator<U>&) noexcept {}
++  T* allocate(size_t n) { return std::allocator<T>{}.allocate(n); }
++  void deallocate(T* data, size_t n) noexcept {
++    OPENSSL_cleanse(data, n * sizeof(T));
++    std::allocator<T>{}.deallocate(data, n);
++  }
++  template<typename U>
++  bool operator==(const ClearingAllocator<U>&) const noexcept { return true; }
++};
++
+ template<typename T, size_t N>
+-class vector : private std::vector<T>
++class vector : private std::vector<T, ClearingAllocator<T>>
+ {
+ private:
+-  using parent = std::vector<T>;
++  using parent = std::vector<T, ClearingAllocator<T>>;
+ 
+ public:
+   constexpr vector()
+diff -uNr cisco-base/src/crypto_openssl3.cpp cisco-patch/src/crypto_openssl3.cpp
+--- cisco-base/src/crypto_openssl3.cpp	2026-09-23 10:33:05
++++ cisco-patch/src/crypto_openssl3.cpp	2026-12-25 18:21:15
+@@ -105,13 +105,18 @@
+ 
+   const auto kdf =
+     scoped_evp_kdf(EVP_KDF_fetch(NULL, "HKDF", NULL), EVP_KDF_free);
++  if (!kdf) return SFrameErrorType::crypto_error;
+   const auto ctx =
+     scoped_evp_kdf_ctx(EVP_KDF_CTX_new(kdf.get()), EVP_KDF_CTX_free);
++  if (!ctx) return SFrameErrorType::crypto_error;
+   if (1 != EVP_KDF_CTX_set_params(ctx.get(), params.data())) {
+     return SFrameErrorType::crypto_error;
+   }
+ 
+   const auto digest_size = EVP_KDF_CTX_get_kdf_size(ctx.get());
++  if (suite != CipherSuite::AES_GCM_256_SHA512 || digest_size != 64) {
++    return SFrameErrorType::crypto_error;
++  }
+   auto out = owned_bytes<max_hkdf_extract_size>(digest_size);
+   if (1 != EVP_KDF_derive(ctx.get(), out.data(), out.size(), nullptr)) {
+     return SFrameErrorType::crypto_error;
+@@ -142,8 +147,10 @@
+ 
+   const auto kdf =
+     scoped_evp_kdf(EVP_KDF_fetch(NULL, "HKDF", NULL), EVP_KDF_free);
++  if (!kdf) return SFrameErrorType::crypto_error;
+   const auto ctx =
+     scoped_evp_kdf_ctx(EVP_KDF_CTX_new(kdf.get()), EVP_KDF_CTX_free);
++  if (!ctx) return SFrameErrorType::crypto_error;
+ 
+   auto out = owned_bytes<max_hkdf_expand_size>(size);
+   if (1 != EVP_KDF_derive(ctx.get(), out.data(), out.size(), params.data())) {
+diff -uNr cisco-base/src/sframe.cpp cisco-patch/src/sframe.cpp
+--- cisco-base/src/sframe.cpp	2026-09-23 10:33:05
++++ cisco-patch/src/sframe.cpp	2026-12-25 18:21:15
+@@ -94,6 +94,9 @@
+ Result<void>
+ Context::add_key(KeyID key_id, KeyUsage usage, input_bytes base_key)
+ {
++  if (suite != CipherSuite::AES_GCM_256_SHA512 || keys.contains(key_id)) {
++    return SFrameErrorType::invalid_parameter_error;
++  }
+   SFRAME_VALUE_OR_RETURN(
+     record, KeyRecord::from_base_key(suite, key_id, usage, base_key));
+   keys.emplace(key_id, record);
