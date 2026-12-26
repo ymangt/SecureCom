@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {audit, auditPackage, requireComplete} from './ledger.mjs';
+
+// A miniature successful run with independent fields at all three boundaries.
+function run(edit=()=>{},external=false) {
+    const clients=[[],[]], relay=[], sockets=[];
+    const row=(kind,id,ordinal=0,us=0)=>{
+        const b=Buffer.alloc(42);
+        b[0]=1;
+        b[1]=kind;
+        b.writeUInt32BE(ordinal,2);
+        b.writeUInt32BE(us,6);
+        b.fill(id,10);
+        return b;
+    };
+    for(let i=0;i<2;++i) clients[i].push(row(1,88));
+    for(let i=0;i<2;++i) {
+        for(let j=0;j<3;++j) {
+            const id=i*10+j+1;
+            clients[i].push(row(2,id,j,j+10),row(4,id));
+            clients[1-i].push(row(j===2?7:8,id,0,20));
+            if(j===2) clients[1-i].push(row(9,id));
+            const h=Buffer.from([128,111,0,j,0,0,0,30*j,0,0,0,i+1]);
+            sockets.push(h);
+            for(const k of [7,1,2]) {
+                const b=Buffer.alloc(39);
+                b[0]=k;
+                b.writeUInt32BE(i+1,1);
+                b.writeUInt16BE(j,5);
+                b.fill(id,7);
+                relay.push(b);
+            }
+        }
+    }
+    for(const c of clients) for(let j=0;j<3;++j) c.push(row(14,0),row(16,0));
+    if(external) {
+        const indicator=Buffer.alloc(39,88);
+        indicator[0]=8;
+        indicator.writeUInt32BE(1,1);
+        indicator.writeUInt16BE(0,5);
+        relay.push(indicator);
+        for (const row of relay.filter(b=>b[0]===7)) {
+            const header=Buffer.from(row);
+            header[0]=row.readUInt32BE(1)+8;
+            header.writeUInt32BE(row.readUInt16BE(5)+1,1);
+            header.writeUInt16BE(20,5);
+            relay.push(header);
+        }
+        const pair=[0,1].map(()=>({generation:1,encoded:3,submitted:3,droppedBeforePacer:0,sent:3,sealed:3,received:3,probes:2,inserted:1}));
+        edit(pair,relay,sockets);
+        return auditPackage(Buffer.concat(relay),Buffer.concat(sockets),[pair]);
+    }
+    edit(clients,relay,sockets);
+    const result=audit(clients.map(a=>Buffer.concat(a)),Buffer.concat(relay),Buffer.concat(sockets),1);
+    requireComplete(result);
+    return result;
+}
+test('every generated packet maps to its own sender, server and receiver',()=>{
+    const {totals}=run();
+    assert.equal(totals.length,2);
+    for(const t of totals) {
+        assert.deepEqual([t.sealed,t.sent,t.serverWrites,t.received,t.withheld,t.inserted],[3,3,3,3,2,1]);
+        assert.deepEqual(t.sealUs,[11,12,12]);
+        assert.deepEqual(t.openUs,[20,20,20]);
+    }
+});
+for (const [description,change] of [
+    ['duplicate sender receipt',c=>c[0].push(c[0][2])],
+    ['silent sealed frame',c=>{const b=Buffer.from(c[0][1]);b[5]=3;b[10]=99;c[0].push(b);}],
+    ['missing sealed frame',c=>c[0].splice(1,1)],
+    ['unexpected submitted digest',c=>c[0][2][11]^=1],
+    ['wrong direction',c=>c.reverse().forEach(a=>a[1][1]=7)],
+    ['missing socket',(_c,_r,s)=>s.pop()],
+    ['extra socket',(_c,_r,s)=>s.push(Buffer.from(s[0]))],
+    ['mismatched server sequence',(_c,r)=>r[1][6]++],
+    ['duplicate ingress',(_c,r)=>r.push(r[0])],
+    ['unaccounted server payload',(_c,r)=>{const b=Buffer.from(r[0]);b[7]^=1;r.push(b);}],
+    ['extra server write',(_c,r)=>r.splice(3,0,r[2])],
+    ['missing downtrack write',(_c,r)=>r.splice(2,1)],
+    ['missing receiver',c=>c[1].splice(1,1)],
+    ['duplicate decoder insert',c=>c[0].push(c[0].find(b=>b[1]===9))],
+    ['disappeared encoder task',c=>c[0].pop()],
+    ['missing decoder insert',c=>c[0].splice(c[0].findIndex(b=>b[1]===9),1)],
+    ['unrelated counter',c=>c[0][1][5]=9],
+    ['unrelated generation',c=>c[0][1][0]=2],
+    ['malformed indicator',c=>{const b=Buffer.from(c[0][0]);b[1]=12;b[10]^=1;c[0].push(b);}],
+    ['unverified blank',c=>{const b=Buffer.from(c[0][0]);b[1]=12;c[0].push(b);}],
+    ['malformed time field',c=>c[0][1].writeUInt32BE(0xffffffff,6)],
+    ['truncated row',c=>c[0].push(Buffer.alloc(1))],
+    ['late send',c=>c[0][2][1]=5],
+    ['late decode',c=>c[0].find(b=>b[1]===9)[1]=10],
+]) test('refuse '+description,()=>assert.throws(()=>run(change),e=>!!e.receiptStage));
+
+test('the uninstrumented consumer has separate keyless server evidence',()=>{
+    const r=run(undefined,true);
+    assert.deepEqual(r.totals.map(t=>[t.sent,t.ingress,t.writes,t.unobservedAtClose]),[[3,3,3,0],[3,3,3,0]]);
+});
+for(const [description,change] of [
+    ['clear Opus',(_p,r)=>r.at(-1)[0]=11],
+    ['replacement with unrelated digest',(_p,r)=>r.at(-1)[7]++],
+    ['mixed slots',(_p,r)=>r.at(-1)[0]=9],
+    ['counter reused',(_p,r)=>r.at(-1).writeUInt32BE(2,1)],
+    ['missing encoder result',p=>p[0].encoded++],
+    ['missing sender',p=>p[1].sent--],
+    ['unobserved protected output',p=>p[0].sealed++],
+    ['receiver increase',p=>p[0].received++],
+    ['no indicator',(_p,r)=>r.splice(18,1)],
+    ['unaccounted write',(_p,r)=>r.push(r[2])],
+    ['truncated ingress',(_p,_r,s)=>s.pop()],
+]) test('public package check refuses '+description,()=>assert.throws(()=>run(change,true),e=>!!e.receiptStage));

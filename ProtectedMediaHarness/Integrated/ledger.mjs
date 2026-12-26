@@ -1,0 +1,196 @@
+// Only fixed-size digests and counters leave the synthetic simulator.
+// The server reports its own observations after hop decryption. Neither
+// keys nor media payloads belong in this driver or its failure messages.
+import {RelayReceipts,SocketReceipts} from '../Mandatory/receipts.mjs';
+
+function require(ok,stage) {
+    if(!ok) {
+        const failure=Error('coverage');
+        failure.receiptStage=stage;
+        throw failure;
+    }
+}
+function parse(data) {
+    require(Buffer.isBuffer(data) && data.length && data.length%42===0 && data.length<=42*24000,'length');
+    const rows=[];
+    for(let i=0;i<data.length;i+=42) {
+        const g=data[i],kind=data[i+1],ordinal=data.readUInt32BE(i+2),us=data.readUInt32BE(i+6);
+        require(g>=1 && g<=8 && [1,2,3,4,6,7,8,9,11,12,13,14,15,16].includes(kind),'late-or-invalid');
+        require((kind===2 || ordinal===0) && us!==0xffffffff &&
+            (us===0 || [2,3,7,8,12,13].includes(kind)),'fields');
+        rows.push({g,kind,ordinal,us,id:data.toString('hex',i+10,i+42)});
+    }
+    return rows;
+}
+
+function percentiles(rows) {
+    const v=rows.map(r=>r.us).sort((a,b)=>a-b);
+    return [50,95,99].map(p=>v[Math.ceil(v.length*p/100)-1]);
+}
+
+function socketCapture(headers) {
+    const ticks=new Map(),socket=new SocketReceipts();
+    require(headers.length%12===0,'socket-framing');
+    socket.ingest(headers);
+    for(let i=0;i<headers.length;i+=12) {
+        const id=headers.readUInt32BE(i+8)*65536+headers.readUInt16BE(i+2);
+        require(!ticks.has(id),'socket-reuse');
+        ticks.set(id,headers.readUInt32BE(i+4));
+    }
+    return {
+        consume(_,input) {
+            require(input,'absent-ingress');
+            const key=input.source*65536+input.sequence;
+            require(ticks.has(key),'missing-socket');
+            socket.consume({senderSource:input.source,senderTimestamp:ticks.get(key),passes:1},input,false);
+            ticks.delete(key);
+        },
+        finish() { socket.finish();require(!ticks.size,'extra-socket'); }
+    };
+}
+
+export function audit(evidence,server,headers,generations) {
+    const rows=evidence.map(parse);
+    require(rows.length===2 && Number.isInteger(generations) && generations>0 && generations<=8,'clients');
+    const blanks=rows.flatMap(records=>records.filter(r=>r.kind===1).map(r=>Buffer.from(r.id,'hex').toString('base64')));
+    const relay=new RelayReceipts();
+    relay.begin(blanks);
+    relay.ingest(server);
+    const socket=socketCapture(headers);
+    const inbound=new Map();
+    for(let i=0;i+39<=server.length;i+=39) {
+        if(server[i]===7) {
+            const id=server.toString('hex',i+7,i+39);
+            require(!inbound.has(id),'repeated-input');
+            inbound.set(id,{source:server.readUInt32BE(i+1),sequence:server.readUInt16BE(i+5)});
+        }
+    }
+    const totals=[];
+    const known=new Set();
+    for(let g=1;g<=generations;g++) for(let slot=0;slot<2;slot++) {
+        const only=(i,...kinds)=>rows[i].filter(r=>r.g===g && kinds.includes(r.kind));
+        const sealed=only(slot,2), sent=only(slot,4), rejected=only(slot,6), dropped=only(slot,3);
+        const received=only(1-slot,7,8), opened=only(1-slot,7), inserted=only(1-slot,9);
+        const withheld=only(1-slot,8), before=only(slot,1), after=only(1-slot,1);
+        require(before.length===1 && after.length===1 && sent.length>2 && inserted.length>0 && withheld.length>=2,
+            'empty-boundary');
+        require(only(slot,12).every(r=>r.id===before[0].id),'blank-digest');
+        const source=new Set();
+        for(const [i,r] of sealed.entries()) {
+            require(!known.has(r.id) && r.ordinal===i,'counter-reuse');
+            known.add(r.id);
+            source.add(r.id);
+        }
+        const passages=new Map();
+        let sentOnce=0,serverWrites=0,irregular=0;
+        for(const {id} of sent) {
+            require(source.has(id) && !passages.has(id),'unknown-or-duplicate-send');
+            socket.consume(null,inbound.get(id));
+            const delivery=relay.lookup(id,true,'disconnect');
+            require(delivery.copies>=0,'server-result');
+            passages.set(id,delivery.copies);
+            if(delivery.copies!==1) ++irregular;
+            serverWrites+=delivery.copies;
+            sentOnce++;
+        }
+        for(const id of passages.keys()) source.delete(id);
+        for(const {id} of rejected) require(source.delete(id),'rejection');
+        require(!source.size,'unaccounted-seal');
+        for(const {id} of received) {
+            require(passages.get(id)>0,'receive-without-write');
+            passages.set(id,passages.get(id)-1);
+        }
+        const pending=Array.from(passages.values()).reduce((x,n)=>x+n,0);
+        const tail=sent.findIndex(r=>passages.get(r.id)>0);
+        const tailOnly=tail<0 || sent.slice(tail).every(r=>passages.get(r.id)>0);
+        const authorized=new Set(opened.map(r=>r.id));
+        require(authorized.size===opened.length,'replayed-plaintext');
+        for(const {id} of [...inserted,...only(1-slot,11)]) require(authorized.delete(id),'unauthorized-insert');
+        require(!authorized.size && !only(1-slot,11).length,'missing-insert');
+        const encoded=only(slot,14).length, droppedBeforePacer=only(slot,15).length, submitted=only(slot,16).length;
+        const heldAtSource=only(slot,13).length;
+        const queueDrops=droppedBeforePacer-dropped.length-heldAtSource;
+        require(encoded===droppedBeforePacer+submitted && submitted===sealed.length && queueDrops>=0,'encoder-gap');
+        totals.push({g,slot:slot+1,encoded,droppedBeforePacer,submitted,queueDrops,sealAttempts:sealed.length+dropped.length,gateRefusals:dropped.length,
+            heldAtSource,tailOnly,
+            sealed:sealed.length,unsent:rejected.length,sent:sentOnce,serverWrites,
+            irregular,unreceived:pending,received:received.length,withheld:withheld.length,inserted:inserted.length,
+            sealUs:percentiles(sealed),openUs:percentiles(opened)});
+    }
+    require(rows.every(records=>records.every(r=>r.g<=generations)),'unexpected-generation');
+    const extras=relay.closeout();
+    socket.finish();
+    require(rows.flat().filter(r=>r.kind===12).length<=extras.writes,'blank-without-write');
+    return {totals,blanks:extras};
+}
+
+// Keep the diagnostic counts available when a run itself is incomplete.
+export function requireComplete(result) {
+    for(const row of result.totals) {
+        require(!row.irregular && !row.unreceived && row.sent===row.serverWrites &&
+            row.received===row.withheld+row.inserted,'downstream-gap');
+    }
+}
+
+// The package has no digest or key observer. Correlate its terminal counts
+// with the server's independent ingress, header and write evidence only.
+// A canonical header does not establish successful authentication or play.
+export function auditPackage(server,headers,generations) {
+    require(server.length>0 && server.length%39===0 && server.length<=39*65536,'external-framing');
+    const socket=socketCapture(headers), relay=new RelayReceipts();
+    const blanks=new Set(), shape=new Map(), inputs=new Map(), forwarded=[];
+    for (let i=0;i<server.length;i+=39) {
+        const kind=server[i], a=server.readUInt32BE(i+1), b=server.readUInt16BE(i+5);
+        const id=server.toString('hex',i+7,i+39);
+        if(kind===8) {
+            require(a===1 && b===0,'external-indicator');
+            blanks.add(id);
+        } else if(kind===9 || kind===10) {
+            require(!shape.has(id) && a>0 && a<=2**20 && b>=18 && b<=1020,'external-header');
+            shape.set(id,{slot:kind-9,counter:a-1});
+        } else {
+            require(kind!==11,'clear-or-unsupported');
+            require(kind>=1 && kind<=7,'external-kind');
+            if(kind===7) {
+                require(!inputs.has(id),'external-repeat');
+                inputs.set(id,{source:a,sequence:b});
+            }
+            forwarded.push(server.subarray(i,i+39));
+        }
+    }
+    require(blanks.size===1 && shape.size===inputs.size,'external-coverage');
+    relay.begin([...blanks].map(id=>Buffer.from(id,'hex').toString('base64')));
+    relay.ingest(Buffer.concat(forwarded));
+    const groups=[new Map(),new Map()];
+    for (const [id,input] of inputs) {
+        require(shape.has(id),'external-unclassified');
+        const {slot,counter}=shape.get(id);
+        socket.consume(null,input);
+        const path=relay.lookup(id,false,'disconnect');
+        require(path.copies===1,'external-writer');
+        const streams=groups[slot];
+        require(!groups[1-slot].has(input.source),'external-slot');
+        if(!streams.has(input.source)) streams.set(input.source,new Set());
+        const counters=streams.get(input.source);
+        require(!counters.has(counter),'external-reuse');
+        counters.add(counter);
+    }
+    socket.finish();
+    const extra=relay.closeout();
+    require(generations.length>0 && groups.every(x=>x.size===generations.length),'external-sources');
+    const totals=[];
+    for(const [i,pair] of generations.entries()) for(const slot of [0,1]) {
+        const local=pair[slot], remote=pair[1-slot];
+        const counters=[...groups[slot].values()][i];
+        require(local.encoded===local.droppedBeforePacer+local.submitted &&
+            local.sealed===local.submitted && local.droppedBeforePacer>=0,'external-encoder');
+        require(local.generation===i+1 && counters.size===local.sent && local.sent>2 &&
+            local.sealed===local.sent && [...counters].every(n=>n<local.sealed),'external-sender');
+        require(remote.received<=local.sent && remote.received>=remote.probes+remote.inserted &&
+            remote.probes>=2 && remote.inserted>0,'external-receiver');
+        totals.push({g:i+1,slot:slot+1,encoded:local.encoded,droppedBeforePacer:local.droppedBeforePacer,
+            submitted:local.submitted,sent:local.sent,ingress:counters.size,writes:counters.size,
+            received:remote.received,inserted:remote.inserted,unobservedAtClose:local.sent-remote.received});
+    }
+    return {totals,blanks:extra};
+}
