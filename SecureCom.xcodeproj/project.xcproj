@@ -19,6 +19,7 @@
   "files": [
     { "kind": "folder", "path": "SecureCom", "target-membership": [ "SecureCom" ] },
     { "kind": "folder", "path": "SecureComTests", "target-membership": [ "SecureComTests" ] },
+    { "kind": "folder", "path": "SecureMedia/Approval", "target-membership": [ "PeerTLSInteropTests" ] },
     { "kind": "folder", "path": "PeerTLSInteropTests", "target-membership": [ "PeerTLSInteropTests" ] },
     { "kind": "folder", "path": "FrameInteropTests", "target-membership": [ "FrameInteropTests" ] },
     { "kind": "folder", "path": "SecureComSmokeTests", "target-membership": [ "SecureComSmokeTests" ] },

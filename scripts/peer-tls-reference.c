@@ -1,7 +1,7 @@
 // macOS test peer only. Built separately with BoringSSL, never linked into the app.
 // Uses BoringSSL's credential and protocol-ID APIs independently of PeerTLS.c.
 #include "PeerTLS.h"
-#include "PeerWire.h"
+#include "../SecureMedia/TLS/PeerWire.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <stdlib.h>
@@ -184,7 +184,11 @@ int sc_read_control(SCPeer *p, uint8_t *bytes, size_t n) {
 // Called only by the in-process native test. No exporter leaves that process.
 int sc_reference_matches(SCPeer *p, const uint8_t *expected, const uint8_t *context, int slot) {
     if (sc_state(p) != SC_VERIFIED || !expected || !context || (slot != 1 && slot != 2)) return -1;
+#ifdef SC_M1_FIXTURE
     const char *label = slot == 1 ? "EXPERIMENTAL-SecureCom-v3-M1-slot1" : "EXPERIMENTAL-SecureCom-v3-M1-slot2";
+#else
+    const char *label = slot == 1 ? "EXPERIMENTAL-SecureCom-v3-SFrame-slot1" : "EXPERIMENTAL-SecureCom-v3-SFrame-slot2";
+#endif
     uint8_t output[32];
     int result = SSL_export_keying_material(p->ssl,output,sizeof(output),label,strlen(label),context,32,1);
     int ok = result == 1 ? !CRYPTO_memcmp(output,expected,sizeof(output)) : -1;

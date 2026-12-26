@@ -1,3 +1,4 @@
+import { suite } from './peer-tls-profile.mjs';
 // Isolated service contract double. No network, persistence, tokens or real accounts.
 import { verify } from 'node:crypto';
 import { RelayLane } from './peer-tls-relay.mjs';
@@ -28,7 +29,7 @@ export class ApprovalWindow {
     approve(slot,body) {
         const input=flatRecord(body,['protocol','suite','callID','challengeID','mlDsaSignature','audioLease'],['ecdsaSignature']);
         const row=this.#pending.get(slot);
-        requireField(!this.#closed && row && input.protocol==='sc3' && input.suite==='0001' &&
+        requireField(!this.#closed && row && input.protocol==='sc3' && input.suite===suite &&
             input.callID===this.#id && input.challengeID===row.challengeID && input.audioLease==='v2');
         this.#pending.delete(slot);
         const signature=binary(input.mlDsaSignature,3309);
@@ -45,7 +46,7 @@ export class ApprovalWindow {
         const acceptedAt=this.#time();
         requireField(timely(acceptedAt));
         this.#records.set(slot,Object.freeze({
-            protocol:'sc3',suite:'0001',callID:this.#id,slot,challengeID:row.challengeID,
+            protocol:'sc3',suite,callID:this.#id,slot,challengeID:row.challengeID,
             issuedAt:row.issuedAt,expires:row.expires,nonce:row.nonce.toString('base64url'),
             spki:row.spki.toString('base64'),mlDsaSignature:input.mlDsaSignature,acceptedAt
         }));

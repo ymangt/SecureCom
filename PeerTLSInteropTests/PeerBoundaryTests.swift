@@ -35,7 +35,7 @@ final class PeerBoundaryTests: XCTestCase {
         for r in f.records {
             let c = r.consent
             let values: [String: Any] = [
-                "protocol":"sc3", "suite":"0001", "callID":f.call.id, "slot":Int(c.slot),
+                "protocol":"sc3", "suite":V.wireSuite, "callID":f.call.id, "slot":Int(c.slot),
                 "challengeID":c.challenge, "issuedAt":c.issued, "expires":c.expiry,
                 "nonce":V.base64URL(c.nonce), "spki":c.spki.base64EncodedString(),
                 "mlDsaSignature":r.signature.base64EncodedString(), "acceptedAt":r.accepted
@@ -60,7 +60,7 @@ final class PeerBoundaryTests: XCTestCase {
                 let bad = text.replacingOccurrences(of: "\"slot\":\(c.slot)", with: "\"slot\":" + replacement)
                 XCTAssertThrowsError(try read(Data(bad.utf8)))
             }
-            for (key, value) in [("protocol","sc2"),("suite","0002"),("nonce","Q=="),
+            for (key, value) in [("protocol","sc2"),("suite",V.suite == 2 ? "0001" : "0002"),("nonce","Q=="),
                                  ("spki","AA=="),("mlDsaSignature",""),("callID",c.challenge)] {
                 var changed = values
                 changed[key] = value

@@ -43,6 +43,21 @@ int main(void) {
            (long long)delta);
     printf("handshake bytes=%d client=%d server=%d reasons=%lu,%lu\n",
            sent, sc_state(a), sc_state(b), sc_reason(a), sc_reason(b));
+    if (ok) {
+        uint8_t chunk[514];
+        assert(sc_shutdown(a) && sc_state(a)==SC_ENDED && !sc_shutdown(a));
+        int n = sc_drain(a,chunk,sizeof(chunk));
+        assert(n > 1 && !sc_drain(a,chunk,sizeof(chunk)));
+        for (int i=0; i<n; ++i) {
+            assert(sc_receive(b,chunk+i,1));
+            uint8_t output[1];
+            assert(sc_read_control(b,output,1) == (i==n-1 ? -2 : 0));
+        }
+        assert(sc_state(b)==SC_PEER_ENDED && sc_shutdown(b) && sc_state(b)==SC_ENDED);
+        assert(sc_drain(b,chunk,sizeof(chunk))>0 && !sc_drain(b,chunk,sizeof(chunk)));
+        assert(!sc_send_control(a,chunk,1) && !sc_send_control(b,chunk,1));
+        assert(!sc_shutdown(a) && !sc_shutdown(b));
+    }
     sc_free(a);
     sc_free(b);
     return !ok;

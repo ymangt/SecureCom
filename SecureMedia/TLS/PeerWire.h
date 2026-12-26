@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 
-// Observe complete, decrypted TLS handshake messages only in the isolated test
-// target. Compare in place and retain counters, never a copy of the transcript.
+// Observe complete, decrypted TLS handshake messages to validate the peer
+// profile. Compare in place and retain counters, never a copy of the transcript.
 typedef struct {
     unsigned certificates, signatures, finished, alerts;
     int invalid;

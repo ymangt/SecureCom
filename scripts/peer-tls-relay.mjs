@@ -1,9 +1,10 @@
+import { suite } from './peer-tls-profile.mjs';
 // Bounded, in-memory fixture only. One lane per call and direction. No HTTP or credentials.
 import { flatRecord } from './peer-tls-json.mjs';
 const syntax = () => new Error('invalid push');
 export function parsePush(body) {
     const packet=flatRecord(body,['protocol','suite','callID','seq','data']);
-    if (packet.protocol !== 'sc3' || packet.suite !== '0001' ||
+    if (packet.protocol !== 'sc3' || packet.suite !== suite ||
         typeof packet.callID !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-)4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(packet.callID) ||
         !Number.isInteger(packet.seq) || packet.seq < 1 || packet.seq > 0xffffffff ||
         typeof packet.data !== 'string' || !packet.data || packet.data.length > 10924) throw syntax();

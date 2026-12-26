@@ -1,9 +1,19 @@
 import CryptoKit
 import Foundation
 
-// Pure fixture codec. Inputs are typed, locally agreed values, never a server-supplied
-// signing payload. This is not a JSON parser, enrollment store or production verifier.
+// Signed bytes come from locally selected, typed inputs. There is no profile
+// negotiation on the wire. The old profile is built for regression tests only.
 enum ApprovalV3 {
+    #if SC_M1_FIXTURE
+    static let suite: UInt16 = 1
+    static let wireSuite = "0001"
+    static let mediaDomain = "SecureCom media v3"
+    #else
+    static let suite: UInt16 = 2
+    static let wireSuite = "0002"
+    static let mediaDomain = "SecureCom SFrame media v3"
+    #endif
+
     enum Rejection: Error { case encoding, identity, timing, signature, submission }
 
     struct Call {
@@ -13,7 +23,7 @@ enum ApprovalV3 {
         var initiator: UInt8
         var participants: [String]
         var devices: [Data]
-        var suite: UInt16 = 1
+        var suite: UInt16 = ApprovalV3.suite
     }
 
     struct Consent {
@@ -32,20 +42,26 @@ enum ApprovalV3 {
     }
 
     struct Verified {
+        let callID: String
+        let participants: [String]
+        let mediaOrigin: String
         let transcript: Data
         let own: Data
         let peer: Data
         let slot: UInt8
         let client: Bool
         let deadline: ContinuousClock.Instant
-        fileprivate init(_ t: Data, _ records: [Record], _ slot: UInt8, _ initiator: UInt8,
+        fileprivate init(_ t: Data, _ records: [Record], _ slot: UInt8, _ call: Call,
                          deadline: ContinuousClock.Instant) {
             self.deadline = deadline
+            callID = call.id
+            participants = call.participants
+            mediaOrigin = call.mediaOrigin
             transcript = t
             own = records[Int(slot)-1].consent.spki
             peer = records[2-Int(slot)].consent.spki
             self.slot = slot
-            client = slot == initiator
+            client = slot == call.initiator
         }
     }
 
@@ -55,7 +71,7 @@ enum ApprovalV3 {
 
     static func hash(_ d: Data) -> Data { Data(SHA256.hash(data: d)) }
 
-    // The trusted comparison comes from the fixture's provisioning channel.
+    // The trusted comparison comes from local provisioning.
     // Never populate it from the directory response being validated.
     static func checkPair(_ call: Call, compared: Data, ownSlot: UInt8, ownKey: Data) throws {
         guard (1...2).contains(ownSlot), call.devices.count == 2,
@@ -109,7 +125,7 @@ enum ApprovalV3 {
     }
 
     static func context(_ call: Call) throws -> Data {
-        guard call.suite == 1, (1...2).contains(call.initiator),
+        guard call.suite == suite, (1...2).contains(call.initiator),
               call.participants.count == 2, Set(call.participants + [call.id]).count == 3,
               call.devices.count == 2, call.devices[0] != call.devices[1] else { throw Rejection.identity }
         let domain = try field(call.approvalOrigin) + field(call.mediaOrigin)
@@ -174,13 +190,13 @@ enum ApprovalV3 {
         guard last < first + 60_000, now < last + 35_000 else { throw Rejection.timing }
         // Future wall-clock tolerance cannot lengthen local authorization.
         let budget = min(leaseRemaining, last + 35_000 - now)
-        return Verified(hash(input), records, ownSlot, call.initiator,
+        return Verified(hash(input), records, ownSlot, call,
                         deadline: observedAt.advanced(by: .milliseconds(Int64(budget))))
     }
 
     static func generation(_ transcript: Data, number: UInt32, recovery: String? = nil) throws -> Data {
         guard transcript.count == 32, number != 0 else { throw Rejection.encoding }
-        var input = try field("SecureCom media v3") + transcript + be(number)
+        var input = try field(mediaDomain) + transcript + be(number)
         if let recovery { input += try Data([1]) + uuid(recovery) }
         else { input.append(0) }
         return hash(input)

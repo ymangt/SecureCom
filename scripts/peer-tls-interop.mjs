@@ -1,3 +1,4 @@
+import { suite } from './peer-tls-profile.mjs';
 // Independent approval codec and stdio relay. Synthetic test keys only.
 // Do not log child output, signatures, transcripts or wire data, even on failure.
 import { spawn } from 'node:child_process';
@@ -48,7 +49,7 @@ if(reference) {
 
 function endpoint(slot,initiator) {
     const ios=slot===2 && simulator;
-    const path=resolve('build/PeerTLS',ios?'iphonesimulator-peer':
+    const path=resolve(process.env.SC_PEER_BIN ?? 'build/PeerTLS',ios?'iphonesimulator-peer':
         reference && slot===1 ? 'reference-peer' : 'macosx-peer');
     const args=[String(slot),String(initiator)];
     const proc=ios ? spawn('xcrun',['simctl','spawn',simulator,path,...args]) : spawn(path,args);
@@ -76,7 +77,7 @@ function endpoint(slot,initiator) {
     return {proc,finished,write,read,bytes};
 }
 
-async function records(peers,id,initiator,first,window,setTime) {
+export async function records(peers,id,initiator,first,window,setTime,origin='wss://media.invalid') {
     const devices=await Promise.all(peers.map(p=>p.bytes(1952)));
     const spkis=await Promise.all(peers.map(p=>p.bytes(1974)));
     const approvalStarted=performance.now();
@@ -86,8 +87,8 @@ async function records(peers,id,initiator,first,window,setTime) {
         check(spki.subarray(0,22).equals(der) &&
             publicKey(spki.subarray(22)).export({type:'spki',format:'der'}).equals(spki),'SPKI');
     }
-    const domain=concat(field('https://approval.invalid'),field('wss://media.invalid'));
-    const context=hash(field('SecureCom call v3'),[0,1],field(domain),uuid(id),[initiator],
+    const domain=concat(field('https://approval.invalid'),field(origin));
+    const context=hash(field('SecureCom call v3'),[0,Number(suite)],field(domain),uuid(id),[initiator],
         ...devices.map((d,i)=>concat([i+1],hash(d),uuid('00000000-0000-4000-8000-00000000000'+(i+1)))),
         field('securecom-'+id));
     // Provision an independent test anchor from the two original endpoint
@@ -121,7 +122,7 @@ async function records(peers,id,initiator,first,window,setTime) {
         check(verify(null,message,key,sig) && !verify(null,concat(message,[10]),key,sig)
             && !verify(null,message,publicKey(devices[1-i]),sig),'Swift signature');
         setTime(i+1===first ? 1799999999500 : 1799999999900);
-        const body=Buffer.from(JSON.stringify({protocol:'sc3',suite:'0001',callID:id,
+        const body=Buffer.from(JSON.stringify({protocol:'sc3',suite,callID:id,
             challengeID,mlDsaSignature:sig.toString('base64'),audioLease:'v2',ecdsaSignature:approvals[i].ecdsaSignature}));
         submissionBytes+=body.length;
         const comparison=window.approve(i+1,body);
@@ -133,7 +134,7 @@ async function records(peers,id,initiator,first,window,setTime) {
     }
     setTime(1800000000000, true);
     const transcript=hash(field('SecureCom accepted v3'),context,...approvals);
-    const generation=hash(field('SecureCom media v3'),transcript,[0,0,0,1,0]);
+    const generation=hash(field(suite==='0002'?'SecureCom SFrame media v3':'SecureCom media v3'),transcript,[0,0,0,1,0]);
     for(const p of peers){
         p.write('accepted:'+window.acceptedSlots.join(','));
         for(const row of window.records()) {
@@ -182,7 +183,7 @@ async function run(initiator,first) {
             for(;;){
                 const line=await p.read();
                 if(line.startsWith('.')) { stages[i]=line.slice(1); break; }
-                const packet={protocol:'sc3',suite:'0001',callID,seq:++seq[i],data:line};
+                const packet={protocol:'sc3',suite,callID,seq:++seq[i],data:line};
                 const lane=lanes[i];
                 lane.push(packet);
                 check(lane.push(packet)===seq[i],'lost push retry');
@@ -209,7 +210,7 @@ async function run(initiator,first) {
             p.proc.stdin.end();
             check(await p.read()==='done' && await p.finished===0,'endpoint exit');
         }
-        console.log('Peer interop passed', {initiator,first,reference,simulator:Boolean(simulator),...approvals,
+        console.log('Peer interop passed', {suite,initiator,first,reference,simulator:Boolean(simulator),...approvals,
             bytes,pushes,pullMs:+pullMs.toFixed(3),bilateralMs:+bilateralMs.toFixed(2),leaseRemainingMs,
             peakDepth:Math.max(...lanes.map(l=>l.peak)),handshakeAndControlsMs:+elapsed.toFixed(2)});
     } finally {
@@ -222,5 +223,7 @@ async function run(initiator,first) {
     }
 }
 
-if(simulator) check(/^[a-f0-9-]{36}$/i.test(simulator),'use an explicit disposable simulator UUID');
-for(const initiator of [1,2]) for(const first of [1,2]) await run(initiator,first);
+if(import.meta.main) {
+    if(simulator) check(/^[a-f0-9-]{36}$/i.test(simulator),'use an explicit disposable simulator UUID');
+    for(const initiator of [1,2]) for(const first of [1,2]) await run(initiator,first);
+}

@@ -1,6 +1,6 @@
 import Foundation
 
-// Test-only decoder for the flat /approvalRecord response. Count keys before
+// Strict decoder for the flat /approvalRecord response. Count keys before
 // decoding because keyed JSON decoders can silently merge duplicate names.
 extension ApprovalV3 {
     private struct WireRecord: Decodable {
@@ -35,7 +35,7 @@ extension ApprovalV3 {
         let r: WireRecord
         do { r = try JSONDecoder().decode(WireRecord.self, from: body) }
         catch { throw Rejection.encoding }
-        guard r.protocol == "sc3", r.suite == "0001", r.callID == call.id, r.slot == expectedSlot,
+        guard r.protocol == "sc3", r.suite == wireSuite, r.callID == call.id, r.slot == expectedSlot,
               r.acceptedAt <= maxTime else { throw Rejection.identity }
         let consent = Consent(slot: r.slot, challenge: r.challengeID, issued: r.issuedAt, expiry: r.expires,
                               nonce: try decode(r.nonce, count: 32, url: true), spki: try decode(r.spki, count: 1974))

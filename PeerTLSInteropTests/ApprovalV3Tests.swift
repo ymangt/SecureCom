@@ -13,9 +13,15 @@ final class ApprovalV3Tests: XCTestCase {
                           id: "11111111-1111-4111-8111-111111111111", initiator: 2,
                           participants: [id(1), id(2)],
                           devices: [Data(repeating: 1, count: 1952), Data(repeating: 2, count: 1952)])
+        #if SC_M1_FIXTURE
         XCTAssertEqual(try hex(V.context(call)), "acd556c1f78ae45ea858a3bdda2214f3cec99132aec764f1316e0cee788c6fb5")
         let expected = ["829e89e320f73fcebcd2acbba607a89e3bd632d7f901a6baba261366f501a4cf",
                         "3beadbd0b693c3c4af6504af404de218fafcbac8b3695636e8c648fe726abbc7"]
+        #else
+        XCTAssertEqual(try hex(V.context(call)), "62373faf0f17b234373183501e7cfadb1f67e14f97bbc37ac62b707fc56500f7")
+        let expected = ["5345f31ff542d33e1be50c7f2e41fddac41dec03ff6af97610d87b9febf3654d",
+                        "03016155ce7430add68263c00d1d1d80b7e75f9dc59d105f3fd249edf4000395"]
+        #endif
         for slot in UInt8(1)...2 {
             let consent = V.Consent(slot: slot, challenge: id(slot+2),
                                     issued: 1_800_000_000_000, expiry: 1_800_000_060_000,
@@ -49,7 +55,7 @@ final class ApprovalV3Tests: XCTestCase {
         let f = try TestCall()
         let changes: [(inout V.Call) -> Void] = [
             { $0.approvalOrigin += "x" }, { $0.mediaOrigin += "x" },
-            { $0.id = UUID().uuidString.lowercased() }, { $0.initiator = 2 }, { $0.suite = 2 },
+            { $0.id = UUID().uuidString.lowercased() }, { $0.initiator = 2 }, { $0.suite = V.suite == 2 ? 1 : 2 },
             { $0.participants.swapAt(0, 1) }, { $0.participants.append($0.id) },
             { $0.participants[1] = $0.id }, { $0.devices[1][123] ^= 1 },
             { $0.devices.swapAt(0,1) }, { $0.devices[0] = $0.devices[1] }, { $0.devices.removeLast() }

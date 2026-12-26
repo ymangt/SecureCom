@@ -1,9 +1,10 @@
+import { suite, otherSuite } from './peer-tls-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RelayLane, parsePush } from './peer-tls-relay.mjs';
 
 const id = '00000000-0000-4000-9000-000000000001';
-const packet = (seq, data='YQ==') => ({protocol:'sc3', suite:'0001', callID:id, seq, data});
+const packet = (seq, data='YQ==') => ({protocol:'sc3', suite, callID:id, seq, data});
 const bytes = obj => Buffer.from(JSON.stringify(obj));
 
 test('opaque retry, duplicate read and monotone delivery', async () => {
@@ -81,7 +82,7 @@ test('strict fixture envelope, canonical binary and exact encoded ceilings',()=>
     for(const data of ['','AA','AB==','AA===','AA==\n','_w==',Buffer.alloc(8193).toString('base64')])
         assert.throws(()=>parsePush(bytes(packet(1,data))));
     for(const seq of [0,-1,1.5,2**32,'1',null]) assert.throws(()=>parsePush(bytes(packet(seq))));
-    for(const value of [{...packet(1), extra:1},{...packet(1),suite:'0002'},{...packet(1),protocol:'sc2'}])
+    for(const value of [{...packet(1), extra:1},{...packet(1),suite:otherSuite},{...packet(1),protocol:'sc2'}])
         assert.throws(()=>parsePush(bytes(value)));
     for(const item of ['"seq":1,"seq":1','"se\\u0071":1,"seq":1','"seq":1e0','"seq":1.0'])
         assert.throws(()=>parsePush(Buffer.from(JSON.stringify(packet(1)).replace('"seq":1',item))));
