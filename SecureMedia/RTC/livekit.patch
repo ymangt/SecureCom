@@ -1,0 +1,2095 @@
+--- a/Package.swift
++++ b/Package.swift
+@@ -19,11 +19,11 @@
+         ),
+     ],
+     dependencies: [
+-        // LK-Prefixed Dynamic WebRTC XCFramework
+-        .package(url: "https://github.com/livekit/webrtc-xcframework.git", exact: "150.7871.08"),
+-        .package(url: "https://github.com/livekit/livekit-ffi-xcframework.git", exact: "0.13.4"),
++
++        .package(path: "../livekit-ffi-xcframework"),
+     ],
+     targets: [
++        .binaryTarget(name: "LiveKitWebRTC", path: "LiveKitWebRTC.xcframework"),
+         .target(
+             name: "CLiveKitProto",
+             exclude: ["LICENSE-nanopb.txt", "module.modulemap"],
+@@ -45,7 +45,7 @@
+         .target(
+             name: "LiveKit",
+             dependencies: [
+-                .product(name: "LiveKitWebRTC", package: "webrtc-xcframework"),
++                "LiveKitWebRTC",
+                 .product(name: "LiveKitFFI", package: "livekit-ffi-xcframework"),
+                 "LiveKitNanopb",
+                 "CLiveKitProto",
+--- a/Sources/LiveKit/Audio/Manager/AudioManager.swift
++++ b/Sources/LiveKit/Audio/Manager/AudioManager.swift
+@@ -209,6 +209,7 @@
+     /// Add a delegate to modify the local audio buffer before it is sent to the network
+     /// - Note: Only one delegate can be set at a time, but you can create one to wrap others if needed
+     /// - Note: If you only need to observe the buffer (rather than modify it), use ``add(localAudioRenderer:)`` instead
++    #if targetEnvironment(simulator)
+     public var capturePostProcessingDelegate: AudioCustomProcessingDelegate? {
+         didSet {
+             capturePostProcessingDelegateAdapter.set(target: capturePostProcessingDelegate, oldTarget: oldValue)
+@@ -225,6 +226,10 @@
+             renderPreProcessingDelegateAdapter.set(target: renderPreProcessingDelegate, oldTarget: oldValue)
+         }
+     }
++
++    #else
++    var capturePostProcessingDelegate: AudioCustomProcessingDelegate? { nil }
++    #endif
+ 
+     // MARK: - AudioDeviceModule
+ 
+@@ -439,9 +444,7 @@
+         _ enabled: Bool,
+         audioProcessingOptions: AudioProcessingOptions? = nil,
+     ) async throws {
+-        if enabled {
+-            updateExpectedPlatformVoiceProcessing(for: audioProcessingOptions)
+-        }
++        guard !enabled else { throw LiveKitError(.invalidState) }
+         let result = RTC.audioDeviceModule.setRecordingAlwaysPreparedMode(
+             enabled,
+             audioProcessingOptions: audioProcessingOptions?.toRTCType(),
+@@ -455,6 +458,10 @@
+     /// - Note: Being synchronous, this cannot request microphone permission. Ensure permission is granted first (for example via
+     ///   ``LiveKitSDK/ensureDeviceAccess(for:)``), otherwise it throws ``LiveKitError`` of type ``LiveKitErrorType/deviceAccessDenied``.
+     public func startLocalRecording(audioProcessingOptions: AudioProcessingOptions? = nil) throws {
++        throw LiveKitError(.invalidState)
++    }
++    internal func protectedStart(audioProcessingOptions: AudioProcessingOptions?) throws {
++        guard isManualRenderingMode, !engineAvailability.isInputAvailable else { throw LiveKitError(.invalidState) }
+         updateExpectedPlatformVoiceProcessing(for: audioProcessingOptions)
+         // Always unmute APM if muted by last session.
+         RTC.audioProcessingModule.isMuted = false // TODO: Possibly not required anymore with new libs
+@@ -508,7 +515,7 @@
+     ///
+     /// Objects set here will be retained.
+     public func set(engineObservers: [any AudioEngineObserver]) {
+-        _state.mutate { $0.engineObservers = engineObservers }
++        return
+     }
+ 
+     public var isEngineRunning: Bool {
+@@ -572,7 +579,7 @@
+     /// Only ``AudioRenderer/render(pcmBuffer:)`` will be called.
+     /// Usage: `AudioManager.shared.add(localAudioRenderer: localRenderer)`
+     func add(localAudioRenderer delegate: AudioRenderer) {
+-        capturePostProcessingDelegateAdapter.add(delegate: delegate)
++        return
+     }
+ 
+     func remove(localAudioRenderer delegate: AudioRenderer) {
+@@ -586,7 +593,7 @@
+     /// To receive buffer for individual tracks, use ``RemoteAudioTrack/add(audioRenderer:)`` instead.
+     /// Usage: `AudioManager.shared.add(remoteAudioRenderer: localRenderer)`
+     func add(remoteAudioRenderer delegate: AudioRenderer) {
+-        renderPreProcessingDelegateAdapter.add(delegate: delegate)
++        return
+     }
+ 
+     func remove(remoteAudioRenderer delegate: AudioRenderer) {
+--- a/Sources/LiveKit/Audio/MixerEngineObserver.swift
++++ b/Sources/LiveKit/Audio/MixerEngineObserver.swift
+@@ -292,48 +292,13 @@
+     /// Play a sound buffer through the input path for remote participants via WebRTC.
+     @discardableResult
+     func playSound(_ inputBuffer: AVAudioPCMBuffer, loop: Bool = false) -> SoundPlayback? {
+-        let (isInputConnected, soundPlayerNodes, playerNodeFormat) = _state.read {
+-            ($0.isInputConnected, $0.soundPlayerNodes, $0.playerNodeFormat)
+-        }
+-
+-        guard isInputConnected else {
+-            log("Remote sound playback skipped because the microphone is not published. Publish the microphone to send SoundPlayer audio to remote participants.", .warning)
+-            return nil
+-        }
+-
+-        guard let playerNodeFormat, let engine = soundPlayerNodes.engine, engine.isRunning else {
+-            log("Remote sound playback skipped because the remote sound path is temporarily unavailable.", .warning)
+-            return nil
+-        }
+-
+-        // Convert buffer to engine format with a properly-sized converter.
+-        let bufferToSchedule: AVAudioPCMBuffer
+-        if inputBuffer.format != playerNodeFormat {
+-            let outputBufferCapacity = AudioConverter.frameCapacity(from: inputBuffer.format,
+-                                                                    to: playerNodeFormat,
+-                                                                    inputFrameCount: inputBuffer.frameLength)
+-            guard let converter = AudioConverter(from: inputBuffer.format,
+-                                                 to: playerNodeFormat,
+-                                                 outputBufferCapacity: outputBufferCapacity)
+-            else {
+-                log("Failed to create converter for sound buffer, skipping remote sound playback", .debug)
+-                return nil
+-            }
+-            bufferToSchedule = converter.convert(from: inputBuffer)
+-        } else {
+-            bufferToSchedule = inputBuffer
+-        }
+-
+-        do {
+-            return try soundPlayerNodes.play(bufferToSchedule, loop: loop)
+-        } catch {
+-            log("Failed to play sound remotely: \(error)", .debug)
+-            return nil
+-        }
+-    }
+-
+-    // Capture appAudio and apply conversion automatically suitable for internal audio engine.
++        nil
++    }
++
++    #if targetEnvironment(simulator)
++    // Manual rendering is restricted to the simulator in the protected SDK.
+     public func capture(appAudio inputBuffer: AVAudioPCMBuffer) {
++        guard AudioManager.shared.isManualRenderingMode else { return }
+         guard let converter = converter(for: inputBuffer.format) else {
+             log("Failed to get converter for input buffer format: \(inputBuffer.format)", .warning)
+             return
+@@ -356,4 +321,5 @@
+             appNode.play()
+         }
+     }
++    #endif
+ }
+--- a/Sources/LiveKit/Broadcast/BroadcastScreenCapturer.swift
++++ b/Sources/LiveKit/Broadcast/BroadcastScreenCapturer.swift
+@@ -96,7 +96,7 @@
+                 for try await sample in receiver.incomingSamples {
+                     switch sample {
+                     case let .image(buffer, rotation): capture(buffer, rotation: rotation)
+-                    case let .audio(buffer): AudioManager.shared.mixer.capture(appAudio: buffer)
++                    case .audio: return
+                     }
+                 }
+             } onCancel: {
+--- a/Sources/LiveKit/Core/PreConnectAudioBuffer.swift
++++ b/Sources/LiveKit/Core/PreConnectAudioBuffer.swift
+@@ -79,37 +79,7 @@
+     /// before the timeout is reached. Otherwise, the audio stream will be flushed without sending.
+     ///   - recorder: Optional custom recorder instance. If not provided, a new one will be created.
+     public func startRecording(timeout: TimeInterval = Constants.timeout, recorder: LocalAudioTrackRecorder? = nil) async throws {
+-        let timeout = timeout.isFinite ? min(max(timeout, 0), 86400) : Constants.timeout
+-        let roomOptions = room?._state.roomOptions
+-        let newRecorder: LocalAudioTrackRecorder
+-        if let recorder {
+-            newRecorder = recorder
+-        } else {
+-            let track = await LocalAudioTrack.createTrack(options: roomOptions?.defaultAudioCaptureOptions,
+-                                                          reportStatistics: roomOptions?.reportRemoteTrackStatistics ?? false)
+-            newRecorder = LocalAudioTrackRecorder(track: track,
+-                                                  format: .pcmFormatInt16,
+-                                                  sampleRate: Constants.sampleRate,
+-                                                  maxSize: Constants.maxSize)
+-        }
+-
+-        let stream = try await newRecorder.start()
+-        log("Started capturing audio", .info)
+-
+-        agentCompleter.reset()
+-        agentCompleter.set(defaultTimeout: timeout)
+-
+-        state.mutate { state in
+-            state.recorder = newRecorder
+-            state.audioStream = stream
+-            state.timeoutTask = Task { [weak self] in
+-                try await Task.sleep(nanoseconds: UInt64(timeout * TimeInterval(NSEC_PER_SEC)))
+-                try Task.checkCancellation()
+-                self?.stopRecording(flush: true)
+-            }.cancellable()
+-        }
+-
+-        room?.add(delegate: self)
++        throw LiveKitError(.invalidState)
+     }
+ 
+     /// Stop capturing audio.
+--- a/Sources/LiveKit/Core/Room+DataTrack.swift
++++ b/Sources/LiveKit/Core/Room+DataTrack.swift
+@@ -109,35 +109,7 @@
+     // MARK: - Publishing
+ 
+     func publish(name: String, options: DataTrackPublishOptions? = nil) async throws -> LocalDataTrack {
+-        // A data-track-only publisher in subscriber-primary mode has no negotiated publisher
+-        // transport yet — establish it and wait for the channel to open, or frames would be
+-        // silently dropped (`sendData` on a non-open channel fails). Gate failures are reported
+-        // as publish errors, since that's what the caller asked for.
+-        do {
+-            try await room?.ensurePublisherConnected()
+-            try await publisher.whenOpen.wait()
+-            try await republished.wait()
+-        } catch let error as LiveKitError where error.type == .timedOut {
+-            throw DataTrackPublishError.timeout("Timed out establishing the publisher data track channel")
+-        } catch let error as LiveKitError where error.type == .cancelled {
+-            // Cancellation is the caller's own doing; laundering it into a publish error would
+-            // make a cancelled publish indistinguishable from a lost connection.
+-            throw error
+-        } catch is CancellationError {
+-            throw CancellationError()
+-        } catch {
+-            throw DataTrackPublishError.disconnected("Lost the connection while establishing the publisher data track channel")
+-        }
+-        do {
+-            let ffiOptions = DataTrackOptions(name: name,
+-                                              schema: options?.schema?.ffi,
+-                                              frameEncoding: options?.frameEncoding?.ffi)
+-            let track = try await local.publishTrack(options: ffiOptions)
+-            _hasPublished.mutate { $0 = true }
+-            return LocalDataTrack(track)
+-        } catch let error as PublishError {
+-            throw DataTrackPublishError(error)
+-        }
++        throw LiveKitError(.invalidState)
+     }
+ 
+     // MARK: - Signaling
+--- a/Sources/LiveKit/Core/Room+Engine.swift
++++ b/Sources/LiveKit/Core/Room+Engine.swift
+@@ -126,35 +126,7 @@
+     }
+ 
+     func send(dataPacket packet: consuming Livekit_DataPacket) async throws {
+-        // The same field `DataChannelPair.send` routes on, so the channel awaited here is the one
+-        // the packet is handed to.
+-        let kind = packet.kind
+-        try await ensureDataChannelReady(kind: kind)
+-
+-        // At this point publisher should be .connected and dc should be .open
+-        if await !(_state.transport?.publisher.isConnected ?? false) {
+-            log("publisher is not .connected", .error)
+-        }
+-
+-        // A data stream packet sent on behalf of another identity already names it, and the
+-        // server decides whether to accept that. Every other packet is sent as the local participant.
+-        let keepsIdentity = switch packet.value {
+-        case .streamHeader, .streamChunk, .streamTrailer: !packet.participantIdentity.isEmpty
+-        default: false
+-        }
+-
+-        // `modifying` is consuming: with no other owner this stamps in place,
+-        // where the per-field setters used to deep-copy the whole payload.
+-        let stamped = packet.modifying {
+-            if !keepsIdentity, let identity = localParticipant.identity?.stringValue {
+-                $0.participantIdentity = identity
+-            }
+-            if let sid = localParticipant.sid?.stringValue {
+-                $0.participantSid = sid
+-            }
+-        }
+-
+-        try await publisherDataChannel.send(dataPacket: stamped)
++        throw LiveKitError(.invalidState)
+     }
+ }
+ 
+@@ -309,7 +281,7 @@
+     }
+ 
+     // full connect sequence, doesn't update connection state
+-    func fullConnectSequence(_ url: URL, _ token: String) async throws {
++    @nonobjc func fullConnectSequence(_ url: URL, _ token: String) async throws {
+         // Taken before any peer connection or the signal socket exists, so every attempt (initial
+         // connect, full reconnect, region failover) times itself from scratch. See
+         // `Transport.set(connectionSetupTime:)`.
+@@ -410,201 +382,8 @@
+ 
+     // swiftlint:disable:next cyclomatic_complexity function_body_length
+     func startReconnect(reason: StartReconnectReason, nextReconnectMode: ReconnectMode? = nil) async throws {
+-        log("[Connect] Starting, reason: \(reason)")
+-
+-        guard case .connected = _state.connectionState else {
+-            log("[Connect] Must be called with connected state", .error)
+-            throw LiveKitError(.invalidState)
+-        }
+-
+-        let url = _state.read { $0.connectedUrl ?? $0.providedUrl }
+-        guard let url, let token = _state.token else {
+-            log("[Connect] Url or token is nil", .error)
+-            throw LiveKitError(.invalidState)
+-        }
+-
+-        guard _state.transport != nil else {
+-            log("[Connect] Transport is nil", .error)
+-            throw LiveKitError(.invalidState)
+-        }
+-
+-        guard _state.isReconnectingWithMode == nil else {
+-            log("[Connect] Reconnect already in progress...", .warning)
+-            throw LiveKitError(.invalidState)
+-        }
+-
+-        _state.mutate {
+-            // Mark as Re-connecting internally
+-            $0.isReconnectingWithMode = .quick
+-            $0.nextReconnectMode = nextReconnectMode
+-        }
+-
+-        // quick connect sequence, does not update connection state
+-        @Sendable func quickReconnectSequence() async throws {
+-            log("[Connect] Starting .quick reconnect sequence...")
+-
+-            let singlePC = await !signalClient.useV0SignalPath
+-            let connectResponse = try await signalClient.connect(url,
+-                                                                 token,
+-                                                                 connectOptions: _state.connectOptions,
+-                                                                 reconnectMode: _state.isReconnectingWithMode,
+-                                                                 participantSid: localParticipant.sid,
+-                                                                 adaptiveStream: _state.roomOptions.adaptiveStream,
+-                                                                 singlePeerConnection: singlePC)
+-            try Task.checkCancellation()
+-
+-            // Update configuration
+-            try await configureTransports(connectResponse: connectResponse,
+-                                          singlePeerConnection: singlePC)
+-            try Task.checkCancellation()
+-
+-            // Resume after configuring transports...
+-            await signalClient.resumeQueues()
+-
+-            log("[Connect] Waiting for subscriber to connect...")
+-            // Wait for primary transport to connect (if not already)
+-            do {
+-                try await primaryTransportConnectedCompleter.wait(timeout: _state.connectOptions.primaryTransportConnectTimeout)
+-                log("[Connect] Subscriber transport connected")
+-            } catch {
+-                log("[Connect] Subscriber transport failed to connect, error: \(error)", .error)
+-                throw error
+-            }
+-            try Task.checkCancellation()
+-
+-            // send SyncState before offer
+-            try await sendSyncState()
+-
+-            await _state.transport?.setSubscriberRestartingIce()
+-
+-            if let publisher = _state.transport?.publisher, _state.hasPublished {
+-                // Only if published, wait for publisher to connect...
+-                log("[Connect] Waiting for publisher to connect...")
+-                try await publisher.createAndSendOffer(iceRestart: true)
+-                do {
+-                    try await publisherTransportConnectedCompleter.wait(timeout: _state.connectOptions.publisherTransportConnectTimeout)
+-                    log("[Connect] Publisher transport connected")
+-                } catch {
+-                    log("[Connect] Publisher transport failed to connect, error: \(error)", .error)
+-                    throw error
+-                }
+-            }
+-
+-            dataTracks?.handleReconnect(fullReconnect: false)
+-        }
+-
+-        // "full" re-connection sequence
+-        // as a last resort, try to do a clean re-connection and re-publish existing tracks
+-        @Sendable func fullReconnectSequence() async throws {
+-            log("[Connect] starting .full reconnect sequence...")
+-
+-            _state.mutate {
+-                // Mark as Re-connecting
+-                $0.connectionState = .reconnecting
+-            }
+-
+-            let (providedUrl, connectedUrl, token) = _state.read { ($0.providedUrl, $0.connectedUrl, $0.token) }
+-
+-            guard let providedUrl, let connectedUrl, let token else {
+-                log("[Connect] Url or token is nil")
+-                throw LiveKitError(.invalidState)
+-            }
+-
+-            let finalUrl: URL
+-            await cleanUp(isFullReconnect: true)
+-            if providedUrl.isCloud {
+-                guard let regionManager = await regionManager(for: providedUrl) else {
+-                    throw LiveKitError(.onlyForCloud)
+-                }
+-
+-                finalUrl = try await connectWithCloudRegionFailover(regionManager: regionManager,
+-                                                                    initialUrl: connectedUrl,
+-                                                                    initialRegion: nil,
+-                                                                    token: token)
+-            } else {
+-                try await fullConnectSequence(connectedUrl, token)
+-                finalUrl = connectedUrl
+-            }
+-
+-            _state.mutate { $0.connectedUrl = finalUrl }
+-
+-            dataTracks?.handleReconnect(fullReconnect: true)
+-        }
+-
+-        do {
+-            let reconnectTask = Task.retrying(totalAttempts: _state.connectOptions.reconnectAttempts,
+-                                              retryDelay: { @Sendable attempt in
+-                                                  let delay = TimeInterval.computeReconnectDelay(forAttempt: attempt,
+-                                                                                                 baseDelay: self._state.connectOptions.reconnectAttemptDelay,
+-                                                                                                 maxDelay: self._state.connectOptions.reconnectMaxDelay,
+-                                                                                                 totalAttempts: self._state.connectOptions.reconnectAttempts,
+-                                                                                                 addJitter: true)
+-                                                  self.log("[Connect] Retry cycle waiting for \(String(format: "%.2f", delay)) seconds before attempt \(attempt + 1)")
+-                                                  return delay
+-                                              }) { currentAttempt, totalAttempts in
+-                // Not reconnecting state anymore
+-                guard let currentMode = self._state.isReconnectingWithMode else {
+-                    self.log("[Connect] Not in reconnect state anymore, exiting retry cycle.")
+-                    return
+-                }
+-
+-                self.log("[Connect] Starting retry attempt \(currentAttempt)/\(totalAttempts) with mode: \(currentMode)")
+-
+-                // Try full reconnect for the final attempt
+-                if totalAttempts == currentAttempt, self._state.nextReconnectMode == nil {
+-                    self._state.mutate { $0.nextReconnectMode = .full }
+-                }
+-
+-                let mode: ReconnectMode = self._state.mutate {
+-                    let mode: ReconnectMode = ($0.nextReconnectMode == .full || $0.isReconnectingWithMode == .full) ? .full : .quick
+-                    $0.isReconnectingWithMode = mode
+-                    $0.nextReconnectMode = nil
+-                    return mode
+-                }
+-
+-                do {
+-                    if case .quick = mode {
+-                        try await quickReconnectSequence()
+-                        self.log("[Connect] Quick reconnect succeeded for attempt \(currentAttempt)")
+-                    } else if case .full = mode {
+-                        try await fullReconnectSequence()
+-                        self.log("[Connect] Full reconnect succeeded for attempt \(currentAttempt)")
+-                    }
+-                } catch {
+-                    self.log("[Connect] Reconnect mode: \(mode) failed with error: \(error)", .error)
+-                    // Re-throw
+-                    throw error
+-                }
+-            }
+-
+-            _state.mutate {
+-                $0.reconnectTask = reconnectTask.cancellable()
+-            }
+-
+-            try await reconnectTask.value
+-
+-            // Re-connect sequence successful
+-            log("[Connect] Sequence completed")
+-            _state.mutate {
+-                $0.connectionState = .connected
+-                $0.reconnectTask = nil
+-                $0.isReconnectingWithMode = nil
+-                $0.nextReconnectMode = nil
+-            }
+-
+-            if let providedUrl = _state.providedUrl, providedUrl.isCloud, let regionManager = await regionManager(for: providedUrl) {
+-                // Clear failed region attempts after a successful reconnect.
+-                await regionManager.resetAttempts()
+-            }
+-        } catch {
+-            log("[Connect] Sequence failed with error: \(error)")
+-
+-            // Only clean up if the reconnect task wasn't cancelled — when cancelled,
+-            // the caller (disconnect() or a new reconnect) handles cleanup separately.
+-            if !Task.isCancelled {
+-                await cleanUp(withError: error)
+-            }
+-        }
++        retireProtected()
++        throw LiveKitError(.invalidState)
+     }
+ }
+ 
+--- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
++++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
+@@ -36,6 +36,7 @@
+            // engine is currently connected state
+            case .connected = _state.connectionState
+         {
++            retireProtected()
+             Task {
+                 do {
+                     try await startReconnect(reason: .websocket)
+@@ -47,6 +48,7 @@
+     }
+ 
+     func signalClient(_: SignalClient, didReceiveLeave action: Livekit_LeaveRequest_Action, reason: Livekit_DisconnectReason, regions: Livekit_RegionSettings?) async {
++        retireProtected()
+         log("action: \(action), reason: \(reason)")
+ 
+         if let regions, let providedUrl = _state.providedUrl, let regionManager = await regionManager(for: providedUrl) {
+@@ -107,6 +109,13 @@
+ 
+     func signalClient(_: SignalClient, didReceiveConnectResponse connectResponse: SignalClient.ConnectResponse) async {
+         if case let .join(joinResponse) = connectResponse {
++            guard !joinResponse.room.sid.isEmpty, !joinResponse.room.name.isEmpty,
++                  !joinResponse.room.activeRecording, sid == nil,
++                  joinResponse.otherParticipants.count <= 1,
++                  protectedUpdate.read({ check in
++                      guard let check else { return false }
++                      return check(joinResponse.participant) && joinResponse.otherParticipants.allSatisfy(check)
++                  }) else { retireProtected("participants"); return }
+             log("\(joinResponse.serverInfo)", .info)
+ 
+             if e2eeManager != nil, !joinResponse.sifTrailer.isEmpty {
+@@ -114,6 +123,7 @@
+             }
+ 
+             _state.mutate {
++                $0.protectedTrailer = joinResponse.sifTrailer
+                 $0.apply(roomInfo: joinResponse.room)
+                 $0.serverInfo = joinResponse.serverInfo.owned()
+ 
+@@ -130,10 +140,13 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUpdateRoom room: Livekit_Room) async {
++        guard !room.activeRecording, !room.sid.isEmpty, !room.name.isEmpty,
++              room.sid == sid?.stringValue, room.name == name else { retireProtected(); return }
+         _state.mutate { $0.apply(roomInfo: room) }
+     }
+ 
+     func signalClient(_: SignalClient, didReceiveRoomMoved response: Livekit_RoomMovedResponse) async {
++        retireProtected()
+         log("didReceiveRoomMoved to room: \(response.hasRoom ? response.room.name : "unknown")")
+ 
+         _updateState(for: response)
+@@ -208,6 +221,7 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUpdateRemoteMute trackSid: Track.Sid, muted: Bool) async {
++        retireProtected()
+         log("trackSid: \(trackSid) isMuted: \(muted)")
+ 
+         guard let publication = localParticipant._state.trackPublications[trackSid] as? LocalTrackPublication else {
+@@ -227,6 +241,10 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUpdateSubscriptionPermission subscriptionPermission: Livekit_SubscriptionPermissionUpdate) async {
++        if let valid = protectedPermission.read({ $0 }), !valid(subscriptionPermission) {
++            retireProtected()
++            return
++        }
+         log("did update subscriptionPermission: \(subscriptionPermission)")
+ 
+         let participantSid = Participant.Sid(from: subscriptionPermission.participantSid)
+@@ -242,6 +260,7 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUpdateTrackStreamStates trackStates: [Livekit_StreamStateInfo]) async {
++        if trackStates.contains(where: { $0.state.toLKType() != .active }) { retireProtected() }
+         log("did update trackStates: \(trackStates.map { "(\($0.trackSid): \(String(describing: $0.state)))" }.joined(separator: ", "))")
+ 
+         for update in trackStates {
+@@ -260,6 +279,13 @@
+     func signalClient(_: SignalClient, didUpdateParticipants participants: [Livekit_ParticipantInfo]) async {
+         log("participants: \(participants)")
+ 
++        if !protectedUpdate.read({ check in check.map { participants.allSatisfy($0) } ?? true }) {
++            // Only a departure of the exact pinned peer can accompany a
++            // normal pause. A different SID, track or token stays terminal.
++            let leaving = participants.count == 1 && protectedDeparture.read { $0?(participants[0]) == true }
++            retireProtected(departure: leaving)
++            return
++        }
+         var disconnectedParticipantIdentities = [Participant.Identity]()
+         var newParticipants = [RemoteParticipant]()
+ 
+@@ -312,6 +338,7 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUnpublishLocalTrack localTrack: Livekit_TrackUnpublishedResponse) async {
++        retireProtected()
+         log()
+ 
+         let trackSid = Track.Sid(from: localTrack.trackSid)
+@@ -390,8 +417,7 @@
+     }
+ 
+     func signalClient(_: SignalClient, didUpdateToken token: String) async {
+-        // update token
+-        _state.mutate { $0.token = token }
++        protectedTokenChanged()
+     }
+ 
+     func signalClient(_: SignalClient, didSubscribeTrack trackSid: Track.Sid) async {
+@@ -461,7 +487,7 @@
+         // Update room info if available
+         guard response.hasRoom else { return }
+ 
+-        _state.mutate { $0.apply(roomInfo: response.room) }
++        retireProtected()
+     }
+ 
+     func _disconnectAllParticipants() async {
+--- a/Sources/LiveKit/Core/Room+TransportDelegate.swift
++++ b/Sources/LiveKit/Core/Room+TransportDelegate.swift
+@@ -31,6 +31,11 @@
+     func transport(_ transport: Transport, didUpdateState pcState: LKRTCPeerConnectionState) {
+         log("target: \(transport.target), connectionState: \(pcState.description)")
+ 
++        if _state.connectionState == .connected,
++           (pcState.isDisconnected || pcState == .closed ||
++            (transport !== _state.transport?.publisher && transport !== _state.transport?.subscriber)) {
++            retireProtected()
++        }
+         let pcError: LiveKitError? = _state.connectionState.isTearingDown ? nil : LiveKitError(
+             .network, message: "Transport \(transport.target) state changed to \(pcState.description)",
+         )
+@@ -57,6 +62,7 @@
+            // Attempt re-connect if primary or publisher transport failed
+            transport.isPrimary || (_state.hasPublished && transport.target == .publisher), pcState.isDisconnected
+         {
++            retireProtected()
+             Task {
+                 do {
+                     try await startReconnect(reason: .transport)
+@@ -79,12 +85,15 @@
+     }
+ 
+     func transport(_ transport: Transport, didAddTrack track: RTCMediaTrack, rtpReceiver: RTCReceiver, streamIds: [String]) {
++        guard transport === _state.transport?.subscriber,
++              protectedAcceptsTrack(track.trackId, kind: track.kind, streams: streamIds)
++        else { retireProtected(); return }
+         guard let streamId = streamIds.first else {
+             log("Received onTrack with no streams!", .warning)
+             return
+         }
+ 
+-        guard transport.target == _state.transport?.subscriber.target else { return }
++        guard transport === _state.transport?.subscriber else { retireProtected(); return }
+ 
+         // execute block when connected
+         execute(when: { state, _ in state.connectionState == .connected },
+@@ -99,7 +108,11 @@
+     }
+ 
+     func transport(_ transport: Transport, didRemoveTrackWithId trackId: String) {
+-        guard transport.target == _state.transport?.subscriber.target else { return }
++        guard transport === _state.transport?.subscriber,
++              protectedIncomingID.read({ $0 == trackId }) else { retireProtected(); return }
++        // The only admitted subscriber track can disappear when the peer parks.
++        // In a live generation this still revokes the native gate immediately.
++        retireProtected(departure: true)
+ 
+         Task {
+             await engine(self, didRemoveTrackWithId: trackId)
+@@ -109,14 +122,10 @@
+     func transport(_ transport: Transport, didOpenDataChannel dataChannel: LKRTCDataChannel) {
+         log("Server opened data channel \(dataChannel.label)(\(dataChannel.readyState))")
+ 
+-        guard transport.target == _state.transport?.subscriber.target else { return }
++        guard transport === _state.transport?.subscriber else { retireProtected(); return }
+ 
+-        switch dataChannel.label {
+-        case LKRTCDataChannel.Labels.reliable: subscriberDataChannel.set(reliable: dataChannel)
+-        case LKRTCDataChannel.Labels.lossy: subscriberDataChannel.set(lossy: dataChannel)
+-        case LKRTCDataChannel.Labels.dataTrack: dataTracks?.setSubscriberChannel(dataChannel)
+-        default: log("Unknown data channel label \(dataChannel.label)", .warning)
+-        }
++        // Do not register a delegate or forward subscriber data.
++        return
+     }
+ 
+     func transportShouldNegotiate(_: Transport) {}
+--- a/Sources/LiveKit/Core/Room.swift
++++ b/Sources/LiveKit/Core/Room.swift
+@@ -40,6 +40,21 @@
+ 
+     /// Server assigned id of the Room.
+     public var sid: Sid? { _state.sid }
++    private let protectedConnect = StateSync<Bool>(false)
++    private let protectedTransports = StateSync<(ObjectIdentifier,ObjectIdentifier)?>(nil)
++    private let protectedBegan = StateSync<Bool>(false)
++    private let protectedStop = StateSync<(@Sendable () -> Void)?>(nil)
++    let protectedUpdate = StateSync<(@Sendable (Livekit_ParticipantInfo) -> Bool)?>(nil)
++    let protectedAwaitingTrack = StateSync<(@Sendable (String, String, [String]) -> Bool)?>(nil)
++    let protectedSeen = StateSync<[String: (String, String?)]>([:])
++    let protectedPermission = StateSync<(@Sendable (Livekit_SubscriptionPermissionUpdate) -> Bool)?>(nil)
++    let protectedCause = StateSync<String?>(nil)
++    // A voluntary pause has already revoked the media gate. Continue
++    // recording terminal SDK events until intentional local teardown.
++    private let protectedRetirement = StateSync((attached:false, failed:false))
++    let protectedIncomingID = StateSync<String?>(nil)
++    let protectedDeparture = StateSync<(@Sendable (Livekit_ParticipantInfo) -> Bool)?>(nil)
++    public var protectedRetirementFailed: Bool { protectedRetirement.read { $0.failed } }
+ 
+     /// Server assigned id of the Room. *async* version of ``Room/sid``.
+     public func sid() async throws -> Sid {
+@@ -100,7 +115,7 @@
+     /// exists, and lasts until that connection ends.
+     public var e2eeManager: E2EEManager? {
+         get { _state.stage.connection?.e2ee.copy() }
+-        set { _state.stage.connection?.e2ee.mutate { $0 = newValue } }
++        set { retireProtected() }
+     }
+ 
+     /// Enables or disables end-to-end encryption on this Room.
+@@ -116,7 +131,7 @@
+     ///
+     /// - Parameter enabled: Whether to enable encryption.
+     public func setE2EEEnabled(_ enabled: Bool) {
+-        e2eeManager?.enableE2EE(enabled: enabled)
++        retireProtected()
+     }
+ 
+     public lazy var localParticipant: LocalParticipant = .init(room: self)
+@@ -167,6 +182,7 @@
+         var connectOptions: ConnectOptions
+         var roomOptions: RoomOptions
+ 
++        var protectedTrailer = Data()
+         var sid: Sid?
+         var name: String?
+         var metadata: String?
+@@ -277,9 +293,8 @@
+                 connectOptions: ConnectOptions? = nil,
+                 roomOptions: RoomOptions? = nil)
+     {
+-        // Ensure manager shared objects are instantiated
++        // This SDK owns protected audio only. Do not start camera discovery.
+         #if !LK_BENCHMARK
+-        DeviceManager.prepare()
+         AudioManager.prepare()
+         #endif
+ 
+@@ -381,7 +396,7 @@
+     }
+ 
+     // swiftlint:disable:next cyclomatic_complexity function_body_length
+-    public func connect(url urlString: String,
++    @nonobjc public func connect(url urlString: String,
+                         token: String,
+                         connectOptions: ConnectOptions? = nil,
+                         roomOptions: RoomOptions? = nil) async throws
+@@ -391,26 +406,18 @@
+             throw LiveKitError(.failedToParseUrl)
+         }
+ 
+-        log("Connecting to room...", .info)
+-
+-        var state = _state.copy()
+-
+-        // update options if specified
+-        if let roomOptions, roomOptions != state.roomOptions {
+-            state = _state.mutate {
+-                $0.roomOptions = roomOptions
+-                return $0
+-            }
+-        }
+-
+-        // update options if specified
+-        if let connectOptions, connectOptions != _state.connectOptions {
+-            _state.mutate { $0.connectOptions = connectOptions }
+-        }
+-
+-        let preparedRegion = consumePreparedRegion(for: providedUrl)
++        guard protectedBegan.read({ $0 }), roomOptions == nil, let connectOptions,
++              !connectOptions.enableMicrophone, !connectOptions.autoSubscribe,
++              connectOptions.reconnectAttempts == 0,
++              protectedConnect.mutate({ if $0 { return false }; $0 = true; return true })
++        else { retireProtected(); throw LiveKitError(.invalidState) }
++        _state.mutate { $0.connectOptions = connectOptions }
++        let state = _state.copy()
+ 
+         await cleanUp()
++        protectedCause.mutate { $0 = nil }
++        // The new Room has run its pre-connect cleanup exactly once.
++        protectedRetirement.mutate { $0.attached = true }
+ 
+         try Task.checkCancellation()
+ 
+@@ -430,64 +437,10 @@
+             $0.connectionState = .connecting
+         }
+ 
+-        // E2EE wiring: delegate registration and cryptors, then the pairs' manager — installed
+-        // for every options branch: sending consults the manager's data-channel toggle, but
+-        // receiving needs the manager regardless — a frame-only (legacy e2eeOptions) room must
+-        // still decrypt packets from participants publishing with data-channel encryption enabled.
+-        e2eeManager?.setup(room: self)
+-        subscriberDataChannel.set(e2eeManager: e2eeManager)
+-        publisherDataChannel.set(e2eeManager: e2eeManager)
+-
+-        var nextUrl = providedUrl
+-        var nextRegion: RegionInfo?
+-        let regionManager = await regionManager(for: providedUrl)
+-
+-        if providedUrl.isCloud, let regionManager {
+-            await regionManager.resetAttempts(onlyIfExhausted: true)
+-
+-            if let preparedRegion {
+-                nextUrl = preparedRegion.url
+-                nextRegion = preparedRegion
+-            } else if await regionManager.shouldRequestSettings() {
+-                await regionManager.prepareSettingsFetch(token: token)
+-            }
+-        }
+-
+-        // Concurrent mic publish mode
+-        let enableMicrophone = _state.connectOptions.enableMicrophone
+-        log("Concurrent enable microphone mode: \(enableMicrophone)")
+-
+-        let createMicrophoneTrackTask: Task<LocalTrack, any Error>? = if let recorder = preConnectBuffer.recorder, recorder.isRecording {
+-            Task {
+-                recorder.track
+-            }
+-        } else if enableMicrophone {
+-            Task {
+-                let localTrack = await LocalAudioTrack.createTrack(options: _state.roomOptions.defaultAudioCaptureOptions,
+-                                                                   reportStatistics: _state.roomOptions.reportRemoteTrackStatistics)
+-                // Initializes AudioDeviceModule's recording
+-                try await localTrack.start()
+-                return localTrack
+-            }
+-        } else {
+-            nil
+-        }
+-
++        guard e2eeManager == nil else { retireProtected(); throw LiveKitError(.invalidState) }
+         do {
+-            let finalUrl: URL
+-            if providedUrl.isCloud {
+-                guard let regionManager else {
+-                    throw LiveKitError(.onlyForCloud)
+-                }
+-
+-                finalUrl = try await connectWithCloudRegionFailover(regionManager: regionManager,
+-                                                                    initialUrl: nextUrl,
+-                                                                    initialRegion: nextRegion,
+-                                                                    token: token)
+-            } else {
+-                try await fullConnectSequence(nextUrl, token)
+-                finalUrl = nextUrl
+-            }
++            try await fullConnectSequence(providedUrl, token)
++            let finalUrl = providedUrl
+ 
+             // Connect sequence successful
+             log("Connect sequence completed")
+@@ -503,20 +456,7 @@
+ 
+             connectSpan?.end()
+ 
+-            // Publish mic if mic task was created
+-            if let createMicrophoneTrackTask, !createMicrophoneTrackTask.isCancelled {
+-                let track = try await createMicrophoneTrackTask.value
+-                try await localParticipant._publish(track: track, options: _state.roomOptions.defaultAudioPublishOptions.withPreconnect(preConnectBuffer.recorder?.isRecording ?? false))
+-            }
+         } catch {
+-            log("Failed to resolve a region or connect: \(error)")
+-            // Stop the track if it was created but not published
+-            if let createMicrophoneTrackTask, !createMicrophoneTrackTask.isCancelled,
+-               case let .success(track) = await createMicrophoneTrackTask.result
+-            {
+-                try? await track.stop()
+-            }
+-
+             await cleanUp(withError: error)
+             throw error // Re-throw the original error
+         }
+@@ -525,6 +465,7 @@
+     }
+ 
+     public func disconnect() async {
++        retireProtected()
+         let shouldDisconnect = _state.mutate {
+             switch $0.connectionState {
+             case .disconnecting, .disconnected:
+@@ -598,6 +539,7 @@
+     @nonobjc func cleanUp(withError disconnectError: Error? = nil,
+                           isFullReconnect: Bool = false) async
+     {
++        retireProtected()
+         log("withError: \(String(describing: disconnectError)), isFullReconnect: \(isFullReconnect)")
+ 
+         // Reap all in-flight RPCs with `recipientDisconnected` (1503). Runs before the
+@@ -826,20 +768,7 @@
+ 
+ extension Room: DataChannelDelegate {
+     func dataChannel(_: DataChannelPair, didReceiveDataPacket dataPacket: Livekit_DataPacket, serialized: Data?, encryptionType: EncryptionType) {
+-        switch dataPacket.value {
+-        case let .speaker(update): engine(self, didUpdateSpeakers: update.speakers)
+-        case let .user(userPacket): engine(self, didReceiveUserPacket: userPacket, participantIdentity: dataPacket.participantIdentity, encryptionType: encryptionType)
+-        case let .transcription(packet): room(didReceiveTranscriptionPacket: packet)
+-        case let .rpcResponse(response): room(didReceiveRpcResponse: response)
+-        case let .rpcAck(ack): room(didReceiveRpcAck: ack)
+-        case let .rpcRequest(request): room(didReceiveRpcRequest: request, from: dataPacket.participantIdentity)
+-        case .streamHeader, .streamChunk, .streamTrailer:
+-            // Forward the whole (already-decrypted, deduped) packet; the UniFFI incoming manager
+-            // decodes the stream header/chunk/trailer itself. The encryption type travels beside it
+-            // because decryption consumed the packet field that carried it.
+-            dataStreams.handleIncoming(dataPacket, serialized: serialized, encryptionType: encryptionType)
+-        default: return
+-        }
++        return
+     }
+ 
+     func dataChannel(_: DataChannelPair, didFailToDecryptDataPacket _: Livekit_DataPacket, error: LiveKitError) {
+@@ -856,3 +785,150 @@
+         }
+     }
+ }
++
++extension Room {
++    func protectedTokenChanged() {
++        if protectedStop.read({ $0 }) != nil { retireProtected("token") }
++    }
++    public var protectedTrailer: Data { _state.protectedTrailer }
++    public func protectedBegin(me: String, other: String) throws {
++        guard me != other, !me.isEmpty, !other.isEmpty,
++              protectedBegan.mutate({ if $0 { return false }; $0 = true; return true })
++        else { retireProtected(); throw LiveKitError(.invalidState) }
++        protectedStop.mutate { $0 = nil }
++        protectedCause.mutate { $0 = nil }
++        protectedSeen.mutate { $0.removeAll() }
++        protectedPermission.mutate { $0 = { _ in false } }
++        protectedUpdate.mutate { check in
++            check = { [protectedSeen] info in
++                guard info.identity == me || info.identity == other, !info.sid.isEmpty,
++                      info.state == .joining || info.state == .joined || info.state == .active,
++                      info.tracks.count <= 1 else { return false }
++                if let track = info.tracks.first {
++                    guard !track.sid.isEmpty, track.type == .audio, track.source == .microphone,
++                          !track.muted, track.encryption == .custom else { return false }
++                }
++                return protectedSeen.mutate { seen in
++                    let sid = info.tracks.first?.sid
++                    if let old = seen[info.identity], old.0 != info.sid || (old.1 != nil && old.1 != sid) {
++                        return false
++                    }
++                    seen[info.identity] = (info.sid, sid)
++                    return true
++                }
++            }
++        }
++    }
++    func protectedAcceptsTrack(_ id: String, kind: String, streams: [String]) -> Bool {
++        protectedAwaitingTrack.mutate { waiting in
++            defer { waiting = nil }
++            guard !id.isEmpty, waiting?(id, kind, streams) == true else { return false }
++            return protectedIncomingID.mutate { observed in
++                guard observed == nil else { return false }
++                observed = id
++                return true
++            }
++        }
++    }
++    public func protectedWatch(local: Track, owner: String, other: String,
++                             peerSID: String, trackSID: String, localSID: String,
++                             retire: @escaping @Sendable () -> Void) {
++        guard let pair = _state.transport else { retire(); return }
++        protectedTransports.mutate { $0 = (ObjectIdentifier(pair.publisher), ObjectIdentifier(pair.subscriber)) }
++        protectedStop.mutate { $0 = retire }
++        if protectedCause.read({ $0 }) != nil { retire(); return }
++        local.protectedStop.mutate { $0 = retire }
++        protectedAwaitingTrack.mutate { waiting in
++            waiting = { id, kind, streams in
++                guard kind == "audio", streams.count == 1, let stream = streams.first,
++                      !stream.isEmpty, !stream.hasPrefix("|"), !stream.hasSuffix("|"),
++                      stream.split(separator: "|", omittingEmptySubsequences: false).count <= 2
++                else { return false }
++                let ids = parse(streamId: stream)
++                return ids.participantSid.stringValue == peerSID && (ids.trackId?.stringValue ?? id) == trackSID
++            }
++        }
++        protectedPermission.mutate { validate in
++            validate = { value in
++                value.allowed && value.participantSid == peerSID && value.trackSid == trackSID
++            }
++        }
++        let me = localParticipant.identity?.stringValue
++        protectedDeparture.mutate { allowed in
++            allowed = { info in
++                info.identity == other && info.sid == peerSID && info.state == .disconnected &&
++                    info.tracks.count <= 1 && info.tracks.allSatisfy { track in
++                        track.sid == trackSID && track.type == .audio &&
++                            track.source == .microphone && track.encryption == .custom
++                    }
++            }
++        }
++        protectedUpdate.mutate { check in
++            check = { info in
++                let mine = info.identity == me
++                guard info.state == .active, mine || info.identity == other,
++                      info.sid == (mine ? owner : peerSID), info.tracks.count == 1,
++                      let track = info.tracks.first else { return false }
++                return track.sid == (mine ? localSID : trackSID) && track.type == .audio &&
++                    !track.muted && track.source == .microphone && track.encryption == .custom
++            }
++        }
++        if !protectedSeen.read({ seen in
++            seen.allSatisfy { name, pair in
++                let mine = name == me
++                return pair.0 == (mine ? owner : peerSID) && (pair.1 == nil || pair.1 == (mine ? localSID : trackSID))
++            }
++        }) { retireProtected("participants") }
++    }
++    public var protectedConnected: Bool {
++        get async { await connectedPair }
++    }
++    @RTC private var connectedPair: Bool {
++        guard protectedCause.read({ $0 }) == nil, let pair = _state.transport,
++              let expected = protectedTransports.read({ $0 }) else { return false }
++        return expected.0 == ObjectIdentifier(pair.publisher) && expected.1 == ObjectIdentifier(pair.subscriber)
++            && pair.publisher.isConnected && pair.subscriber.isConnected
++    }
++    public func protectedWatchReceiver(_ remote: Track) {
++        protectedAwaitingTrack.mutate { $0 = nil }
++        remote.protectedStop.mutate { $0 = protectedStop.read { $0 } }
++    }
++    public func protectedFinish() {
++        protectedRetirement.mutate { $0.attached = false }
++        protectedDeparture.mutate { $0 = nil }
++        retireProtected()
++        protectedAwaitingTrack.mutate { $0 = nil }
++        protectedPermission.mutate { $0 = nil }
++        protectedUpdate.mutate { $0 = nil }
++    }
++    func retireProtected(_ source: String = #function, departure: Bool = false) {
++        if !departure {
++            protectedRetirement.mutate { if $0.attached { $0.failed = true } }
++        }
++        protectedCause.mutate { reason in
++            guard reason == nil else { return }
++            let kinds = ["permission","token","mute","stream","participants","addtrack","removetrack",
++                         "reconnect","disconnect","unpublish","moved","leave"]
++            reason = kinds.first(where: { source.lowercased().contains($0) }) ?? "other"
++        }
++        protectedStop.read { $0 }?()
++    }
++
++}
++
++extension TrackPublication {
++    public var protectedVerified: Bool {
++        guard let info = _state.latestInfo else { return false }
++        return info.sid == sid.stringValue && info.type == .audio && !info.muted &&
++            info.source == .microphone && info.encryption == .custom
++    }
++}
++
++extension Track {
++    public var protectedReceiverInstalled: Bool { _state.rtpReceiver != nil }
++    // The raw proxies remain on LiveKit's RTC executor for the whole call.
++    @nonobjc public func protectedBind(remote: Track, _ install: @escaping @Sendable (AnyObject, AnyObject) -> Bool) async -> Bool {
++        guard let tx = _state.rtpSender, let rx = remote._state.rtpReceiver else { return false }
++        return await RTC.run { install(tx.raw, rx.raw) }
++    }
++}
+--- a/Sources/LiveKit/Core/SignalClient.swift
++++ b/Sources/LiveKit/Core/SignalClient.swift
+@@ -230,44 +230,8 @@
+ 
+             return connectResponse
+         } catch let connectionError {
+-            // Skip validation if user cancelled
+-            if connectionError is CancellationError {
+-                await cleanUp(withError: connectionError)
+-                throw connectionError
+-            }
+-
+-            // Skip validation if reconnect mode
+-            if reconnectMode != nil {
+-                await cleanUp(withError: connectionError)
+-                throw LiveKitError(.network, internalError: connectionError)
+-            }
+-
+             await cleanUp(withError: connectionError)
+-
+-            // Attempt to validate with server, deriving validate URL from the actual WS URL
+-            let validateUrl = try Utils.toValidateUrl(url)
+-            log("Validating with url: \(validateUrl)...")
+-            do {
+-                try await HTTP.requestValidation(from: validateUrl, token: token)
+-                // Re-throw original error since validation passed
+-                throw LiveKitError(.network, internalError: connectionError)
+-            } catch let error as LiveKitError where error.type == .serviceNotFound {
+-                throw error
+-            } catch let validationError as LiveKitError where validationError.type == .validation {
+-                // Re-throw validation error
+-                throw validationError
+-            } catch {
+-                let validationMessage = if let liveKitError = error as? LiveKitError {
+-                    liveKitError.message ?? liveKitError.localizedDescription
+-                } else {
+-                    error.localizedDescription
+-                }
+-
+-                // Preserve validation request failure details while keeping the original connection error.
+-                throw LiveKitError(.network,
+-                                   message: "Validation request failed: \(validationMessage)",
+-                                   internalError: connectionError)
+-            }
++            throw LiveKitError(.network)
+         }
+     }
+ 
+--- a/Sources/LiveKit/E2EE/E2EEManager.swift
++++ b/Sources/LiveKit/E2EE/E2EEManager.swift
+@@ -184,30 +184,7 @@
+     }
+ 
+     public func setup(room: Room) {
+-        if _room != room { cleanUp() }
+-        _room = room
+-
+-        room.add(delegate: self)
+-
+-        let localPublications = room.localParticipant.trackPublications.values.compactMap { $0 as? LocalTrackPublication }
+-
+-        for publication in localPublications {
+-            if let participantIdentity = room.localParticipant.identity {
+-                requestContinuation.yield(.attach(publication, participantIdentity))
+-            }
+-        }
+-
+-        for remoteParticipant in room.remoteParticipants.values {
+-            let remotePublications = remoteParticipant.trackPublications.values.compactMap { $0 as? RemoteTrackPublication }
+-
+-            for publication in remotePublications {
+-                if let participantIdentity = remoteParticipant.identity {
+-                    requestContinuation.yield(.attachRemote(publication, participantIdentity))
+-                }
+-            }
+-        }
+-
+-        addDataChannelCryptor()
++        room.retireProtected()
+     }
+ 
+     public func enableE2EE(enabled: Bool) {
+@@ -220,59 +197,11 @@
+     }
+ 
+     func addRtpSender(publication: LocalTrackPublication, participantIdentity: Participant.Identity) async {
+-        guard publication.encryptionType != .none else {
+-            log("encryptionType is .none, skipping creating frame cryptor...", .warning)
+-            return
+-        }
+-
+-        guard let sender = publication.track?._state.rtpSender else {
+-            log("sender is nil, skipping creating frame cryptor...", .warning)
+-            return
+-        }
+-
+-        // The raw sender is `@RTC`-confined and `LKRTCFrameCryptor` is not `Sendable`, so build
+-        // and install it entirely on the RTC executor.
+-        await RTC.run {
+-            guard let frameCryptor = LKRTCFrameCryptor(factory: RTC.peerConnectionFactory,
+-                                                       rtpSender: sender.raw,
+-                                                       participantId: participantIdentity.stringValue,
+-                                                       algorithm: .aesGcm,
+-                                                       keyProvider: keyProvider.rtcKeyProvider)
+-            else {
+-                log("frameCryptor is nil, skipping creating frame cryptor...", .warning)
+-                return
+-            }
+-
+-            install(frameCryptor: frameCryptor, for: publication, participantIdentity: participantIdentity)
+-        }
++        publication.track?.protectedStop.read { $0 }?()
+     }
+ 
+     func addRtpReceiver(publication: RemoteTrackPublication, participantIdentity: Participant.Identity) async {
+-        guard publication.encryptionType != .none else {
+-            log("encryptionType is .none, skipping creating frame cryptor...", .warning)
+-            return
+-        }
+-
+-        guard let receiver = publication.track?._state.rtpReceiver else {
+-            log("receiver is nil, skipping creating frame cryptor...", .warning)
+-            return
+-        }
+-
+-        // The raw receiver is `@RTC`-confined and `LKRTCFrameCryptor` is not `Sendable`, so build
+-        // and install it entirely on the RTC executor.
+-        await RTC.run {
+-            guard let frameCryptor = LKRTCFrameCryptor(factory: RTC.peerConnectionFactory,
+-                                                       rtpReceiver: receiver.raw,
+-                                                       participantId: participantIdentity.stringValue,
+-                                                       algorithm: .aesGcm,
+-                                                       keyProvider: keyProvider.rtcKeyProvider)
+-            else {
+-                log("frameCryptor is nil, skipping creating frame cryptor...", .warning)
+-                return
+-            }
+-
+-            install(frameCryptor: frameCryptor, for: publication, participantIdentity: participantIdentity)
+-        }
++        publication.track?.protectedStop.read { $0 }?()
+     }
+ 
+     func addDataChannelCryptor() {
+--- a/Sources/LiveKit/Extensions/RTCConfiguration.swift
++++ b/Sources/LiveKit/Extensions/RTCConfiguration.swift
+@@ -28,6 +28,11 @@
+         // WARP SNAP (SCTP INIT in SDP). Immutable per peer connection, so it must never vary
+         // between creation and `setConfiguration`.
+         result.enableSctpSnap = true
++        result.cryptoOptions = LKRTCCryptoOptions(srtpEnableGcmCryptoSuites: true,
++            srtpPreferGcmCryptoSuites: false, srtpEnableAes128Sha1_32CryptoCipher: false,
++            srtpEnableAes128Sha1_80CryptoCipher: true, srtpEnableEncryptedRtpHeaderExtensions: false,
++            sframeRequireFrameEncryption: true)
++        precondition(result.cryptoOptions?.sframeRequireFrameEncryption == true)
+ 
+         return result
+     }
+--- a/Sources/LiveKit/LiveKit.swift
++++ b/Sources/LiveKit/LiveKit.swift
+@@ -36,60 +36,10 @@
+     public static let version = "2.20.1"
+     static let ffiVersion = buildVersion()
+ 
+-    fileprivate struct State {
+-        var logger: any Logger = OSLogger()
+-        var tracing: any Tracing = LoggingTracer()
+-    }
+-
+-    fileprivate static let state = StateSync(State())
+-
+-    /// Set a custom ``Tracing`` implementation to capture operation timing.
+-    ///
+-    /// The default ``LoggingTracer`` logs completed spans at debug level.
+-    /// Provide a custom implementation to capture timing data
+-    /// programmatically (e.g., for benchmarks).
+-    ///
+-    /// - Note: This method must be called before any Room operations
+-    /// e.g. in the `App.init()` or `AppDelegate/SceneDelegate`
+-    public static func setTracing(_ tracing: any Tracing) {
+-        state.mutate { $0.tracing = tracing }
+-    }
+-
+-    /// Set a custom logger for the SDK
+-    /// - Note: This method must be called before any other logging is done
+-    /// e.g. in the `App.init()` or `AppDelegate/SceneDelegate`
+-    public static func setLogger(_ logger: any Logger) {
+-        state.mutate { $0.logger = logger }
+-    }
+-
+-    /// Adjust the minimum log level for the default `OSLogger`
+-    /// - Note: This method must be called before any other logging is done
+-    /// e.g. in the `App.init()` or `AppDelegate/SceneDelegate`
+-    public static func setLogLevel(_ level: LogLevel) {
+-        setLogger(OSLogger(minLevel: level))
+-    }
+-
+-    /// Disable logging for the SDK
+-    /// - Note: This method must be called before any other logging is done
+-    /// e.g. in the `App.init()` or `AppDelegate/SceneDelegate`
+-    public static func disableLogging() {
+-        setLogger(DisabledLogger())
+-    }
+-
+-    @available(*, deprecated, renamed: "setLogLevel")
+-    public static func setLoggerStandardOutput() {
+-        setLogLevel(.debug)
+-    }
+-
+-    /// Notify the SDK to start initializing for faster connection/publishing later on. This is non-blocking.
+-    public static func prepare() {
+-        // TODO: Add RTC related initializations
+-        DeviceManager.prepare()
+-    }
++    /// Room initialization owns audio setup. There is no video warm-up.
++    public static func prepare() {}
+ }
+ 
+-// Lazily initialized to the first logger
+-let sharedLogger = LiveKitSDK.state.logger
++let sharedLogger: any Logger = DisabledLogger()
+ 
+-// Lazily initialized to the first tracing
+-let sharedTracing = LiveKitSDK.state.tracing
++let sharedTracing: any Tracing = LoggingTracer()
+--- a/Sources/LiveKit/Participant/LocalParticipant.swift
++++ b/Sources/LiveKit/Participant/LocalParticipant.swift
+@@ -35,7 +35,7 @@
+ 
+     /// publish a new audio track to the Room
+     @discardableResult
+-    public func publish(audioTrack: LocalAudioTrack, options: AudioPublishOptions? = nil) async throws -> LocalTrackPublication {
++    @nonobjc public func publish(audioTrack: LocalAudioTrack, options: AudioPublishOptions? = nil) async throws -> LocalTrackPublication {
+         let result = try await _publishSerialRunner.run {
+             try await self._publish(track: audioTrack, options: options)
+         }
+@@ -46,11 +46,7 @@
+     /// publish a new video track to the Room
+     @discardableResult
+     public func publish(videoTrack: LocalVideoTrack, options: VideoPublishOptions? = nil) async throws -> LocalTrackPublication {
+-        let result = try await _publishSerialRunner.run {
+-            try await self._publish(track: videoTrack, options: options)
+-        }
+-        guard let result else { throw LiveKitError(.invalidState) }
+-        return result
++        throw LiveKitError(.invalidState)
+     }
+ 
+     override public func unpublishAll(notify _notify: Bool = true) async {
+@@ -72,6 +68,7 @@
+     }
+ 
+     func _unpublish(publication: LocalTrackPublication, notify _notify: Bool, stopTrack: Bool) async throws {
++        publication.track?.protectedStop.read { $0 }?()
+         let room = try requireRoom()
+ 
+         func _notifyDidUnpublish() async {
+@@ -128,21 +125,7 @@
+     ///   normally in that case. ``RoomDelegate/room(_:didUpdateBufferStatus:of:)`` reports when a
+     ///   channel's buffer fills and drains, for callers that want to back off.
+     public func publish(data: Data, options: DataPublishOptions? = nil) async throws {
+-        let room = try requireRoom()
+-        let options = options ?? room._state.roomOptions.defaultDataPublishOptions
+-
+-        guard let identityString = _state.identity?.stringValue else {
+-            throw LiveKitError(.invalidState, message: "identity is nil")
+-        }
+-
+-        let userPacket = Livekit_UserPacket.with {
+-            $0.participantIdentity = identityString
+-            $0.payload = data
+-            $0.destinationIdentities = options.destinationIdentities.map(\.stringValue)
+-            $0.topic = options.topic ?? ""
+-        }
+-
+-        try await room.send(userPacket: userPacket, kind: options.reliable ? .reliable : .lossy)
++        throw LiveKitError(.invalidState)
+     }
+ 
+     /// Publish a SIP DTMF message to the room.
+@@ -160,17 +143,7 @@
+     ///   - code: Numeric DTMF code. SIP calls commonly use `10` for `*` and `11` for `#`.
+     ///   - digit: Human-readable DTMF digit, such as `"1"`, `"*"`, or `"#"`.
+     public func publishDtmf(code: UInt32, digit: String) async throws {
+-        let room = try requireRoom()
+-
+-        let packet = Livekit_DataPacket.with {
+-            $0.kind = .reliable
+-            $0.sipDtmf = Livekit_SipDTMF.with {
+-                $0.code = code
+-                $0.digit = digit
+-            }
+-        }
+-
+-        try await room.send(dataPacket: packet)
++        throw LiveKitError(.invalidState)
+     }
+ 
+     /**
+@@ -398,39 +371,8 @@
+     }
+ 
+     func republishAllTracks() async throws {
+-        let publications = _state.trackPublications.values.compactMap { $0 as? LocalTrackPublication }
+-        let mediaTracks = publications.compactMap { $0.track as? LocalTrack }
+-
+-        for publication in publications {
+-            // Screen share capture sources (broadcast extension IPC, ReplayKit) cannot be
+-            // restarted programmatically, so keep them capturing until re-published.
+-            let isScreenShare = publication.source == .screenShareVideo
+-                || (publication.source == .unknown && publication.kind == .video && publication.name == Track.screenShareVideoName)
+-            let keepCapturing = isScreenShare && !(publication.track?.isMuted ?? true)
+-            do {
+-                try await _unpublish(publication: publication, notify: true, stopTrack: !keepCapturing)
+-                if keepCapturing {
+-                    await publication.set(track: nil)
+-                }
+-            } catch {
+-                log("Failed to unpublish track \(publication.sid) with error \(error)", .error)
+-            }
+-        }
+-
+-        var firstError: Error?
+-
+-        for mediaTrack in mediaTracks {
+-            // Don't re-publish muted tracks
+-            if mediaTrack.isMuted { continue }
+-            do {
+-                try await _publish(track: mediaTrack, options: mediaTrack.publishOptions)
+-            } catch {
+-                log("Failed to re-publish \(mediaTrack.source) track, error: \(error)", .error)
+-                firstError = firstError ?? error
+-            }
+-        }
+-
+-        if let firstError { throw firstError }
++        _room?.retireProtected()
++        throw LiveKitError(.invalidState)
+     }
+ }
+ 
+@@ -739,12 +681,17 @@
+ extension LocalParticipant {
+     @discardableResult
+     // swiftlint:disable:next cyclomatic_complexity function_body_length
+-    func _publish(track: LocalTrack, options: TrackPublishOptions? = nil) async throws -> LocalTrackPublication {
++    @nonobjc func _publish(track: LocalTrack, options: TrackPublishOptions? = nil) async throws -> LocalTrackPublication {
+         log("[publish] \(track) options: \(String(describing: options ?? nil))...", .info)
+ 
+         let room = try requireRoom()
+         let publisher = try room.requirePublisher()
+ 
++        guard track is LocalAudioTrack, track.source == .microphone,
++              trackPublications.isEmpty, room.e2eeManager == nil else {
++            room.retireProtected()
++            throw LiveKitError(.invalidState)
++        }
+         try checkPermissions(toPublish: track)
+ 
+         guard _state.trackPublications.values.first(where: { $0.track === track }) == nil else {
+@@ -876,7 +823,7 @@
+                                                          name: addTrackName,
+                                                          type: track.kind.toPBType(),
+                                                          source: track.source.toPBType(),
+-                                                         encryption: room.e2eeManager?.frameEncryptionType.toPBType() ?? .none,
++                                                         encryption: .custom,
+                                                          populatorFunc)
+             }
+ 
+--- a/Sources/LiveKit/Participant/RemoteParticipant.swift
++++ b/Sources/LiveKit/Participant/RemoteParticipant.swift
+@@ -207,6 +207,7 @@
+     }
+ 
+     func unpublish(publication: RemoteTrackPublication, notify _notify: Bool = true) async throws {
++        publication.track?.protectedStop.read { $0 }?()
+         let room = try requireRoom()
+ 
+         func _notifyUnpublish() async {
+--- a/Sources/LiveKit/Support/Logger.swift
++++ b/Sources/LiveKit/Support/Logger.swift
+@@ -67,139 +67,6 @@
+         line _: UInt,
+         metaData _: ScopedMetadataContainer,
+     ) {}
+-}
+-
+-/// A simple `print` logger suitable for debugging in terminal environments outside Xcode
+-public struct PrintLogger: Logger {
+-    private let minLevel: LogLevel
+-    private let colors: Bool
+-
+-    public init(minLevel: LogLevel = .info, colors: Bool = true) {
+-        self.minLevel = minLevel
+-        self.colors = colors
+-    }
+-
+-    // swiftlint:disable:next function_parameter_count
+-    public func log(
+-        _ message: @autoclosure () -> CustomStringConvertible,
+-        _ level: LogLevel,
+-        source _: @autoclosure () -> String?,
+-        file _: StaticString,
+-        type: Any.Type,
+-        function: StaticString,
+-        line _: UInt,
+-        metaData _: ScopedMetadataContainer,
+-    ) {
+-        guard level >= minLevel else { return }
+-        print("[\(colorCode(level))\(level)\(resetCode)] \(type).\(function) \(message())")
+-    }
+-
+-    private func colorCode(_ level: LogLevel) -> String {
+-        guard colors else { return "" }
+-        switch level {
+-        case .debug: return "\u{001B}[36m"
+-        case .info: return "\u{001B}[94m"
+-        case .warning: return "\u{001B}[33m"
+-        case .error: return "\u{001B}[31m"
+-        }
+-    }
+-
+-    private var resetCode: String {
+-        colors ? "\u{001B}[0m" : ""
+-    }
+-}
+-
+-/// A logger that logs to OSLog
+-/// - Parameter minLevel: The minimum level to log
+-/// - Parameter rtc: Whether to log WebRTC output
+-/// - Parameter ffi: Whether to log Rust FFI output
+-open class OSLogger: Logger, @unchecked Sendable {
+-    private static let subsystem = "io.livekit.sdk"
+-
+-    private let queue = DispatchQueue(label: "io.livekit.oslogger", qos: .utility)
+-    private var logs: [String: OSLog] = [:]
+-
+-    private lazy var rtcLogger = LKRTCCallbackLogger()
+-    private var ffiTask: AnyTaskCancellable?
+-
+-    private let minLevel: LogLevel
+-
+-    public init(minLevel: LogLevel = .info, rtc: Bool = false, ffi: Bool = true) {
+-        self.minLevel = minLevel
+-
+-        if rtc {
+-            startRTCLogForwarding(minLevel: minLevel)
+-        }
+-
+-        if ffi {
+-            startFFILogForwarding(minLevel: minLevel)
+-        }
+-    }
+-
+-    deinit {
+-        rtcLogger.stop()
+-    }
+-
+-    // swiftlint:disable:next function_parameter_count
+-    public func log(
+-        _ message: @autoclosure () -> CustomStringConvertible,
+-        _ level: LogLevel,
+-        source _: @autoclosure () -> String?,
+-        file _: StaticString,
+-        type: Any.Type,
+-        function: StaticString,
+-        line _: UInt,
+-        metaData: ScopedMetadataContainer,
+-    ) {
+-        guard level >= minLevel else { return }
+-
+-        let message = message().description
+-
+-        func buildScopedMetadataString() -> String {
+-            guard !metaData.isEmpty else { return "" }
+-            return " [\(metaData.map { "\($0): \($1)" }.joined(separator: ", "))]"
+-        }
+-
+-        let metadata = buildScopedMetadataString()
+-
+-        queue.async {
+-            func getOSLog(for type: Any.Type) -> OSLog {
+-                let typeName = String(describing: type)
+-
+-                if let cachedLog = self.logs[typeName] {
+-                    return cachedLog
+-                }
+-
+-                let newLog = OSLog(subsystem: Self.subsystem, category: typeName)
+-                self.logs[typeName] = newLog
+-                return newLog
+-            }
+-
+-            os_log("%{public}@", log: getOSLog(for: type), type: level.osLogType, "\(type).\(function) \(message)\(metadata)")
+-        }
+-    }
+-
+-    private func startRTCLogForwarding(minLevel: LogLevel) {
+-        let rtcLog = OSLog(subsystem: Self.subsystem, category: "WebRTC")
+-
+-        rtcLogger.severity = minLevel.rtcSeverity
+-        rtcLogger.start { message, severity in
+-            os_log("%{public}@", log: rtcLog, type: severity.osLogType, message)
+-        }
+-    }
+-
+-    private func startFFILogForwarding(minLevel: LogLevel) {
+-        Task(priority: .utility) { [weak self] in
+-            guard let self else { return } // don't initialize global level when releasing
+-            logForwardBootstrap(level: minLevel.logForwardFilter)
+-
+-            let ffiLog = OSLog(subsystem: Self.subsystem, category: "FFI")
+-
+-            ffiTask = AsyncStream(unfolding: logForwardReceive).subscribe(self, priority: .utility) { _, entry in
+-                os_log("%{public}@", log: ffiLog, type: entry.level.osLogType, "\(entry.target) \(entry.message)")
+-            }
+-        }
+-    }
+ }
+ 
+ // MARK: - Loggable
+--- a/Sources/LiveKit/Support/Network/WebSocket+HTTP.swift
++++ b/Sources/LiveKit/Support/Network/WebSocket+HTTP.swift
+@@ -86,31 +86,6 @@
+     /// The default credential is scoped to this endpoint and Basic realm. CFNetwork builds the header, as it did for
+     /// URLSession; every CFHTTPMessage here is local to this call. The caller permits one challenge retry per protection
+     /// space, which is the endpoint and the realm (RFC 7235 §2.2): `excluding` names the realms already tried.
+-    static func basicAuthorization(_ response: WebSocketUpgradeFailure, url: URL,
+-                                   excluding tried: Set<String> = []) -> (realm: String, value: String)?
+-    {
+-        guard response.statusCode == 401, let url = httpURL(url), let host = url.host else { return nil }
+-        let challenges = response.headers.filter { $0.name == "www-authenticate" }.map(\.value)
+-        guard challengeSchemes(challenges).isDisjoint(with: ["digest", "ntlm", "negotiate"]) else { return nil }
+-        let port = url.port ?? (url.scheme == "https" ? 443 : 80)
+-        for header in challenges {
+-            for realm in basicRealms(header) where !tried.contains(realm) {
+-                let space = URLProtectionSpace(host: host, port: port, protocol: url.scheme, realm: realm,
+-                                               authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
+-                guard let credential = URLCredentialStorage.shared.defaultCredential(for: space),
+-                      let user = credential.user, let password = credential.password else { continue }
+-                let request = CFHTTPMessageCreateRequest(nil, "GET" as CFString, url as CFURL, kCFHTTPVersion1_1).takeRetainedValue()
+-                let challenge = CFHTTPMessageCreateResponse(nil, 401, nil, kCFHTTPVersion1_1).takeRetainedValue()
+-                CFHTTPMessageSetHeaderFieldValue(challenge, "WWW-Authenticate" as CFString, header as CFString)
+-                guard CFHTTPMessageAddAuthentication(request, challenge, user as CFString, password as CFString,
+-                                                     kCFHTTPAuthenticationSchemeBasic, false),
+-                    let value = CFHTTPMessageCopyHeaderFieldValue(request, "Authorization" as CFString)?.takeRetainedValue() else { continue }
+-                return (realm, value as String)
+-            }
+-        }
+-        return nil
+-    }
+-
+     private static func challengeSchemes(_ headers: [String]) -> Set<String> {
+         Set(headers.flatMap(authenticationFields).compactMap { field in
+             let prefix = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+--- a/Sources/LiveKit/Support/Network/WebSocket+Upgrade.swift
++++ b/Sources/LiveKit/Support/Network/WebSocket+Upgrade.swift
+@@ -120,12 +120,7 @@
+             case let .opened(rest):
+                 opening.resume(returning: rest)
+             case let .failed(failure):
+-                if var response = failure.internalError as? WebSocketUpgradeFailure {
+-                    response.basicAuthorization = basicAuthorization(response, url: url, excluding: options.triedRealms)
+-                    opening.resume(with: .failure(LiveKitError(.network, internalError: response)))
+-                } else {
+-                    opening.resume(with: .failure(failure))
+-                }
++                opening.resume(with: .failure(failure))
+             case .incomplete:
+                 if let error { return opening.resume(throwing: error) }
+                 guard !isComplete, read.count < upgradeResponseLimit else {
+--- a/Sources/LiveKit/Support/Network/WebSocket.swift
++++ b/Sources/LiveKit/Support/Network/WebSocket.swift
+@@ -71,38 +71,12 @@
+         }
+         #endif
+ 
+-        var requestURL = url
+-        var requestHeaders = headers
+-        var redirects = 0
+-        var basicCredentials: [(url: URL, basic: (realm: String, value: String))] = []
+-        while true {
+-            do {
+-                let opened = try await Self.open(url: requestURL, headers: requestHeaders, timeoutInterval: timeoutInterval,
+-                                                 triedRealms: Set(basicCredentials.filter { Self.isInBasicProtectionSpace(requestURL, challengedURL: $0.url) }.map(\.basic.realm)),
+-                                                 closing: (closeWait, onEvent))
+-                connection = opened.connection
+-                core = opened.core
+-                core.start(after: opened.rest)
+-                return
+-            } catch let error as LiveKitError {
+-                guard let response = error.internalError as? WebSocketUpgradeFailure else { throw error }
+-                if let target = try Self.redirectedURL(response, from: requestURL) {
+-                    guard redirects < 20 else { throw LiveKitError(.network, internalError: URLError(.httpTooManyRedirects)) }
+-                    redirects += 1
+-                    requestHeaders.removeAll { $0.name.caseInsensitiveCompare("Authorization") == .orderedSame }
+-                    if let credential = basicCredentials.last(where: { Self.isInBasicProtectionSpace(target, challengedURL: $0.url) }) {
+-                        requestHeaders.append(("Authorization", credential.basic.value))
+-                    }
+-                    requestURL = target
+-                } else if basicCredentials.count < 20, let basic = response.basicAuthorization {
+-                    basicCredentials.append((requestURL, basic))
+-                    requestHeaders.removeAll { $0.name.caseInsensitiveCompare("Authorization") == .orderedSame }
+-                    requestHeaders.append(("Authorization", basic.value))
+-                } else {
+-                    throw LiveKitError(.network, internalError: WebSocketUpgradeFailure(statusCode: response.statusCode))
+-                }
+-            }
+-        }
++        // The approval binds one origin. No redirect, credential lookup or retry.
++        let opened = try await Self.open(url: url, headers: headers, timeoutInterval: timeoutInterval,
++                                         triedRealms: [], closing: (closeWait, onEvent))
++        connection = opened.connection
++        core = opened.core
++        core.start(after: opened.rest)
+     }
+ 
+     private static func open(url: URL, headers: [(name: String, value: String)], timeoutInterval: TimeInterval,
+--- a/Sources/LiveKit/Support/Video/DeviceManager.swift
++++ b/Sources/LiveKit/Support/Video/DeviceManager.swift
+@@ -14,131 +14,5 @@
+  * limitations under the License.
+  */
+ 
+-@preconcurrency import AVFoundation
+-
+-// Internal-only for now
+-class DeviceManager: @unchecked Sendable, Loggable {
+-    // MARK: - Public
+-
+-    static let shared = DeviceManager()
+-
+-    static func prepare() {
+-        // Instantiate shared instance
+-        _ = shared
+-    }
+-
+-    // Async version, waits until inital device fetch is complete
+-    func devices() async throws -> [AVCaptureDevice] {
+-        try await _devicesCompleter.wait()
+-    }
+-
+-    // Sync version
+-    func devices() -> [AVCaptureDevice] {
+-        _state.devices
+-    }
+-
+-    #if os(iOS) || os(macOS) || os(tvOS)
+-    private lazy var discoverySession: AVCaptureDevice.DiscoverySession = {
+-        var deviceTypes: [AVCaptureDevice.DeviceType]
+-        #if os(iOS) || os(tvOS)
+-        // In order of priority
+-        deviceTypes = [
+-            .builtInTripleCamera, // Virtual, switchOver: [2, 6], default: 2
+-            .builtInDualCamera, // Virtual, switchOver: [3], default: 1
+-            .builtInDualWideCamera, // Virtual, switchOver: [2], default: 2
+-            .builtInWideAngleCamera, // Physical, General purpose use
+-            .builtInTelephotoCamera, // Physical
+-            .builtInUltraWideCamera, // Physical
+-        ]
+-        #else
+-        deviceTypes = [
+-            .builtInWideAngleCamera,
+-        ]
+-        #endif
+-
+-        if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
+-            deviceTypes.append(contentsOf: [
+-                .continuityCamera,
+-                .external,
+-            ])
+-        }
+-
+-        return AVCaptureDevice.DiscoverySession(deviceTypes: deviceTypes,
+-                                                mediaType: .video,
+-                                                position: .unspecified)
+-    }()
+-    #endif
+-
+-    private struct State {
+-        var devices: [AVCaptureDevice] = []
+-        var multiCamDeviceSets: [Set<AVCaptureDevice>] = []
+-    }
+-
+-    private let _state = StateSync(State())
+-
+-    private let _devicesCompleter = AsyncCompleter<[AVCaptureDevice]>(label: "devices", defaultTimeout: 10)
+-    private let _multiCamDeviceSetsCompleter = AsyncCompleter<[Set<AVCaptureDevice>]>(label: "multiCamDeviceSets", defaultTimeout: 10)
+-
+-    private var _devicesObservation: NSKeyValueObservation?
+-    private var _multiCamDeviceSetsObservation: NSKeyValueObservation?
+-
+-    /// Find multi-cam compatible devices.
+-    func multiCamCompatibleDevices(for devices: Set<AVCaptureDevice>) async throws -> [AVCaptureDevice] {
+-        let deviceSets = try await _multiCamDeviceSetsCompleter.wait()
+-
+-        let compatibleDevices = deviceSets.filter { $0.isSuperset(of: devices) }
+-            .reduce(into: Set<AVCaptureDevice>()) { $0.formUnion($1) }
+-            .subtracting(devices)
+-
+-        let devices = try await _devicesCompleter.wait()
+-
+-        // This ensures the ordering is same as the devices array.
+-        return devices.filter { compatibleDevices.contains($0) }
+-    }
+-
+-    init() {
+-        log()
+-
+-        #if os(iOS) || os(macOS) || os(tvOS)
+-        DispatchQueue.global(qos: .utility).async { [weak self] in
+-            guard let self else { return }
+-            _devicesObservation = discoverySession.observe(\.devices, options: [.initial, .new]) { [weak self] _, value in
+-                guard let self else { return }
+-                let devices = (value.newValue ?? []).sortedByFacingPositionPriority()
+-                log("Devices: \(String(describing: devices))")
+-                _state.mutate { $0.devices = devices }
+-                _devicesCompleter.resume(returning: devices)
+-                #if os(macOS)
+-                _multiCamDeviceSetsCompleter.resume(returning: [])
+-                #endif
+-            }
+-        }
+-        #elseif os(visionOS)
+-        // For visionOS, there is no DiscoverySession so return the Persona camera if available.
+-        let devices: [AVCaptureDevice] = [.systemPreferredCamera].compactMap(\.self)
+-        _state.mutate { $0.devices = devices }
+-        _devicesCompleter.resume(returning: devices)
+-        _multiCamDeviceSetsCompleter.resume(returning: [])
+-        #endif
+-
+-        #if os(iOS) || os(tvOS)
+-        DispatchQueue.global(qos: .utility).async { [weak self] in
+-            guard let self else { return }
+-            _multiCamDeviceSetsObservation = discoverySession.observe(\.supportedMultiCamDeviceSets, options: [.initial, .new]) { [weak self] _, value in
+-                guard let self else { return }
+-                let deviceSets = (value.newValue ?? [])
+-                log("MultiCam deviceSets: \(String(describing: deviceSets))")
+-                _state.mutate { $0.multiCamDeviceSets = deviceSets }
+-                _multiCamDeviceSetsCompleter.resume(returning: deviceSets)
+-            }
+-        }
+-        #endif
+-    }
+-}
+-
+-extension [AVCaptureDevice] {
+-    /// Sort priority: .front = 2, .back = 1, .unspecified = 3.
+-    func sortedByFacingPositionPriority() -> [Element] {
+-        sorted(by: { $0.facingPosition.rawValue > $1.facingPosition.rawValue })
+-    }
+-}
++// Camera discovery is omitted from the protected audio SDK. In particular,
++// room creation cannot dispatch either video-device observer.
+--- a/Sources/LiveKit/Track/Capturers/CameraCapturer.swift
++++ b/Sources/LiveKit/Track/Capturers/CameraCapturer.swift
+@@ -37,7 +37,7 @@
+ 
+     @objc
+     public static func captureDevices() async throws -> [AVCaptureDevice] {
+-        try await DeviceManager.shared.devices()
++        []
+     }
+ 
+     /// Checks whether both front and back capturing devices exist, and can be switched.
+@@ -150,161 +150,8 @@
+         return try await restartCapture()
+     }
+ 
+-    // swiftlint:disable:next cyclomatic_complexity function_body_length
+     override public func startCapture() async throws -> Bool {
+-        let didStart = try await super.startCapture()
+-
+-        // Already started
+-        guard didStart else { return false }
+-
+-        let preferredPixelFormat = capturer.preferredOutputPixelFormat()
+-        log("CameraCapturer.preferredPixelFormat: \(preferredPixelFormat.toString())")
+-
+-        // TODO: FaceTime Camera for macOS uses .unspecified, fall back to first device
+-        var device: AVCaptureDevice? = options.device
+-
+-        if device == nil {
+-            var devices: [AVCaptureDevice]
+-            if isMultiCamSession {
+-                // Get the list of devices already on the shared multi-cam session.
+-                let existingDevices = captureSession.inputs.compactMap { $0 as? AVCaptureDeviceInput }.map(\.device)
+-                log("Existing multiCam devices: \(existingDevices)")
+-                // Compute other multi-cam compatible devices.
+-                devices = try await DeviceManager.shared.multiCamCompatibleDevices(for: Set(existingDevices))
+-                log("Compatible multiCam devices: \(devices)")
+-            } else {
+-                devices = try await CameraCapturer.captureDevices()
+-            }
+-
+-            #if !os(visionOS)
+-            // Filter by deviceType if specified in options.
+-            if let deviceType = options.deviceType {
+-                devices = devices.filter { $0.deviceType == deviceType }
+-            }
+-            #endif
+-
+-            device = devices.first { $0.position == self.options.position } ?? devices.sortedByFacingPositionPriority().first
+-        }
+-
+-        guard let device else {
+-            log("No camera video capture devices available", .error)
+-            throw LiveKitError(.deviceNotFound, message: "No camera video capture devices available")
+-        }
+-
+-        // list of all formats in order of dimensions size
+-        // AVFoundation query (`device.formats`), no libwebrtc proxy: nothing to wait on.
+-        let formats = LKRTCCameraVideoCapturer.supportedFormats(for: device)
+-        // create an array of sorted touples by dimensions size
+-        let sortedFormats = formats.map { (format: $0, dimensions: Dimensions(from: CMVideoFormatDescriptionGetDimensions($0.formatDescription))) }
+-            .sorted { $0.dimensions.area < $1.dimensions.area }
+-
+-        log("sortedFormats: \(sortedFormats.map { "(dimensions: \(String(describing: $0.dimensions)), \(String(describing: $0.format.toDebugString()))" }), target dimensions: \(options.dimensions)")
+-
+-        // default to the largest supported dimensions (backup)
+-        var selectedFormat = sortedFormats.last
+-        var selectedPredicateName: String?
+-
+-        if let preferredFormat = options.preferredFormat,
+-           let foundFormat = sortedFormats.first(where: { $0.format == preferredFormat })
+-        {
+-            // Use the preferred capture format if specified in options
+-            selectedFormat = foundFormat
+-            selectedPredicateName = "preferred"
+-        } else {
+-            let targetDimensions = options.dimensions
+-            let targetFps = options.fps
+-
+-            typealias FormatTuple = (format: AVCaptureDevice.Format, dimensions: Dimensions)
+-
+-            func manhattanDistance(_ format: FormatTuple) -> Int {
+-                let widthDiff = abs(format.dimensions.width - targetDimensions.width)
+-                let heightDiff = abs(format.dimensions.height - targetDimensions.height)
+-                return Int(widthDiff) + Int(heightDiff)
+-            }
+-
+-            let any: (FormatTuple) -> Bool = { _ in true }
+-            let matchesFps: (FormatTuple) -> Bool = { $0.format.fpsRange().contains(targetFps) }
+-            let matchesAspectRatio: (FormatTuple) -> Bool = {
+-                let sourceRatio = Double($0.dimensions.width) / Double($0.dimensions.height)
+-                let targetRatio = Double(targetDimensions.width) / Double(targetDimensions.height)
+-                return abs(sourceRatio - targetRatio) / targetRatio < CGFloat.aspectRatioTolerance
+-            }
+-            let supportsMultiCam: (FormatTuple) -> Bool = { $0.format.filterForMultiCamSupport }
+-            let byManhattanDistance: (FormatTuple, FormatTuple) -> Bool = { manhattanDistance($0) < manhattanDistance($1) }
+-
+-            var criteria: [(name: String, filter: (FormatTuple) -> Bool)] = isMultiCamSession ? [
+-                (name: "multiCam, aspectRatio, fps", filter: { supportsMultiCam($0) && matchesAspectRatio($0) && matchesFps($0) }),
+-                (name: "multiCam, aspectRatio", filter: { supportsMultiCam($0) && matchesAspectRatio($0) }),
+-                (name: "multiCam, fps", filter: { supportsMultiCam($0) && matchesFps($0) }),
+-                (name: "multiCam", filter: supportsMultiCam),
+-            ] : []
+-
+-            criteria.append(contentsOf: [
+-                (name: "aspectRatio, fps", filter: { matchesAspectRatio($0) && matchesFps($0) }),
+-                (name: "aspectRatio", filter: matchesAspectRatio),
+-                (name: "fps", filter: matchesFps),
+-                (name: "(fallback)", filter: any),
+-            ])
+-
+-            for (name, filter) in criteria {
+-                if let foundFormat = sortedFormats.sorted(by: byManhattanDistance).first(where: filter) {
+-                    selectedFormat = foundFormat
+-                    selectedPredicateName = name
+-                    break
+-                }
+-            }
+-        }
+-
+-        if let selectedPredicateName {
+-            log("Format selected using predicate: \(selectedPredicateName)")
+-        }
+-
+-        // format should be resolved at this point
+-        guard let selectedFormat else {
+-            log("Unable to resolve capture format", .error)
+-            throw LiveKitError(.captureFormatNotFound, message: "Unable to resolve capture format")
+-        }
+-
+-        let fpsRange = selectedFormat.format.fpsRange()
+-
+-        // this should never happen
+-        guard fpsRange != 0 ... 0 else {
+-            log("Unable to determine supported fps range for format: \(selectedFormat)", .error)
+-            throw LiveKitError(.unableToResolveFPSRange, message: "Unable to determine supported fps range for format: \(selectedFormat)")
+-        }
+-
+-        // default to fps in options
+-        var selectedFps = options.fps
+-
+-        if !fpsRange.contains(selectedFps) {
+-            // log a warning, but continue
+-            log("requested fps: \(options.fps) is out of range: \(fpsRange) and will be clamped", .warning)
+-            // clamp to supported fps range
+-            selectedFps = selectedFps.clamped(to: fpsRange)
+-        }
+-
+-        log("starting camera capturer device: \(device), format: \(selectedFormat), fps: \(selectedFps)(\(fpsRange))", .info)
+-
+-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+-            capturer.startCapture(with: device, format: selectedFormat.format, fps: selectedFps) { error in
+-                if let error {
+-                    continuation.resume(throwing: error)
+-                } else {
+-                    continuation.resume()
+-                }
+-            }
+-        }
+-
+-        // Update internal vars
+-        _cameraCapturerState.mutate {
+-            $0.device = device
+-            // Persist the resolved position so reconnects re-select the same camera.
+-            if device.position != .unspecified, $0.options.position != device.position {
+-                $0.options = $0.options.copyWith(position: .value(device.position))
+-            }
+-        }
+-
+-        return true
++        throw LiveKitError(.invalidState, message: "Camera capture is disabled for protected audio")
+     }
+ 
+     override public func stopCapture() async throws -> Bool {
+--- a/Sources/LiveKit/Track/Capturers/ScreenCapturer.swift
++++ b/Sources/LiveKit/Track/Capturers/ScreenCapturer.swift
+@@ -150,8 +150,7 @@
+         guard sampleBuffer.isValid else { return }
+ 
+         if case .audio = outputType {
+-            guard let pcm = sampleBuffer.toAVAudioPCMBuffer() else { return }
+-            AudioManager.shared.mixer.capture(appAudio: pcm)
++            return
+         } else if case .screen = outputType {
+             // Retrieve the array of metadata attachments from the sample buffer.
+             guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer,
+--- a/Sources/LiveKit/Track/Local/LocalAudioTrack.swift
++++ b/Sources/LiveKit/Track/Local/LocalAudioTrack.swift
+@@ -63,7 +63,7 @@
+ 
+     /// Creates a microphone track on the RTC executor: the calling task suspends instead of
+     /// blocking its thread on WebRTC's factory.
+-    public static func createTrack(name: String = Track.microphoneName,
++    @nonobjc public static func createTrack(name: String = Track.microphoneName,
+                                    options: AudioCaptureOptions? = nil,
+                                    reportStatistics: Bool = false) async -> LocalAudioTrack
+     {
+@@ -150,13 +150,13 @@
+             !AudioManager.shared.isManualRenderingMode && AudioManager.shared.engineAvailability.isInputAvailable
+         }
+         if needsMicrophonePermission {
+-            try await LiveKitSDK.ensureMicrophoneAccessForRecording()
++            throw LiveKitError(.invalidState)
+         }
+         // AudioDeviceModule's InitRecording() and StartRecording() automatically get called by WebRTC, but
+         // explicitly init & start it early to detect audio engine failures (mic not accessible for some reason, etc.).
+         let audioProcessingOptions = captureOptions.audioProcessing
+         try await RTC.run {
+-            try AudioManager.shared.startLocalRecording(audioProcessingOptions: audioProcessingOptions)
++            try AudioManager.shared.protectedStart(audioProcessingOptions: audioProcessingOptions)
+         }
+     }
+ 
+--- a/Sources/LiveKit/Track/Remote/RemoteAudioTrack.swift
++++ b/Sources/LiveKit/Track/Remote/RemoteAudioTrack.swift
+@@ -69,7 +69,8 @@
+     }
+ 
+     public func add(audioRenderer: AudioRenderer) {
+-        _adapter.add(delegate: audioRenderer)
++        protectedStop.read { $0 }?()
++        return
+     }
+ 
+     public func remove(audioRenderer: AudioRenderer) {
+--- a/Sources/LiveKit/Track/Track.swift
++++ b/Sources/LiveKit/Track/Track.swift
+@@ -125,6 +125,7 @@
+     }
+ 
+     let _state: StateSync<State>
++    let protectedStop = StateSync<(@Sendable () -> Void)?>(nil)
+ 
+     // MARK: - Private
+ 
+@@ -172,6 +173,7 @@
+     }
+ 
+     func set(transport: Transport?, rtpSender: RTCSender?) async {
++        protectedStop.read { $0 }?()
+         _state.mutate {
+             $0.transport = transport
+             $0.rtpSender = rtpSender
+@@ -186,6 +188,7 @@
+     }
+ 
+     func set(transport: Transport?, rtpReceiver: RTCReceiver?) async {
++        protectedStop.read { $0 }?()
+         _state.mutate {
+             $0.transport = transport
+             $0.rtpReceiver = rtpReceiver
+--- a/Sources/LiveKit/TrackPublications/RemoteTrackPublication.swift
++++ b/Sources/LiveKit/TrackPublications/RemoteTrackPublication.swift
+@@ -60,7 +60,7 @@
+     }
+ 
+     /// Subscribe or unsubscribe from this track.
+-    public func set(subscribed newValue: Bool) async throws {
++    @nonobjc public func set(subscribed newValue: Bool) async throws {
+         guard _state.isSubscribePreferred != newValue else { return }
+ 
+         let participant = try await requireParticipant()
