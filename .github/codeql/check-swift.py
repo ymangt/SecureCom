@@ -37,6 +37,17 @@ def verify(configuration, database, reports):
     alerts = sum(len(run["results"]) for run in runs)
     print(f"Swift {configuration}: verified {len(required)} required source files. Alerts: {alerts}.")
     if alerts:
+        # Actions is the only report while default setup prevents CodeQL uploads.
+        # Keep rule IDs and locations visible without logging source snippets.
+        for run in runs:
+            for result in run["results"]:
+                first = next(iter(result.get("locations", [])), {})
+                location = first.get("physicalLocation", {})
+                print("Swift finding", json.dumps({
+                    "rule": result.get("ruleId"),
+                    "file": location.get("artifactLocation", {}).get("uri"),
+                    "line": location.get("region", {}).get("startLine"),
+                }))
         raise SystemExit("Review the Swift CodeQL findings before proceeding.")
 
 
