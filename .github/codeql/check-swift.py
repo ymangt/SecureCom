@@ -10,6 +10,7 @@ def verify(configuration, database, reports):
         "SecureCom/SecureComApp.swift", "SecureCom/ContentView.swift",
         "SecureCom/DeviceIdentity.swift", "SecureCom/CallModel.swift", "SecureCom/CallAudio.swift",
     }
+    required.update(str(source) for source in Path("SecureCom").rglob("*.swift"))
     if configuration == "debug":
         required.update({"SecureCom/Diagnostics.swift", "SecureCom/DiagnosticTransfer.swift"})
     elif configuration == "release":
