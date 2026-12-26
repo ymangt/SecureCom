@@ -362,11 +362,15 @@ final class Diagnostics {
         }
         path.start(queue: DispatchQueue(label: "SecureCom.diagnostic.path"))
         let center = NotificationCenter.default
-        let notifications: [(Notification.Name, Cause)] = [
-            (AVAudioSession.didBecomeInactiveNotification, .inactive),
-            (AVAudioSession.resumptionRecommendationNotification, .recommendation),
-            (AVAudioSession.routeChangeNotification, .other)
-        ]
+        var notifications: [(Notification.Name, Cause)] = []
+        // The iOS 26 SDK used for Swift analysis has neither notification.
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *) {
+            notifications.append((AVAudioSession.didBecomeInactiveNotification, .inactive))
+            notifications.append((AVAudioSession.resumptionRecommendationNotification, .recommendation))
+        }
+        #endif
+        notifications.append((AVAudioSession.routeChangeNotification, .other))
         for (name, reason) in notifications {
             observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 Task { @MainActor [weak self] in

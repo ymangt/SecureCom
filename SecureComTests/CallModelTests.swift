@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import LocalAuthentication
 import Security
@@ -596,6 +597,33 @@ final class CallModelTests: XCTestCase {
         await log.deleteRun()
         XCTAssertTrue(log.deleted)
         XCTAssertFalse(FileManager.default.fileExists(atPath: Diagnostics.folder(for: run).path))
+    }
+
+    @MainActor
+    func testDiagnosticsObserveBothIOS27AudioNotifications() async throws {
+        let run = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let log = try XCTUnwrap(Diagnostics(run: run, source: "A"))
+        let center = NotificationCenter.default
+        center.post(name: AVAudioSession.didBecomeInactiveNotification, object: nil)
+        center.post(name: AVAudioSession.resumptionRecommendationNotification, object: nil)
+        // Wait for the two records, independently of concurrent network path events.
+        var reasons: [Cause] = []
+        let deadline = ContinuousClock.now + .seconds(3)
+        while reasons.count < 2, !log.failed, ContinuousClock.now < deadline {
+            await Task.yield()
+            guard let data = try? Data(contentsOf: log.epochFile) else { continue }
+            reasons = data.split(separator: 10).compactMap { line in
+                let event = try? JSONDecoder().decode(RunEvent.self, from: Data(line))
+                return event?.kind == .interruption ? event?.reason : nil
+            }
+        }
+        log.stop()
+        await log.drain()
+        await log.deleteRun()
+        XCTAssertTrue(log.deleted)
+        XCTAssertFalse(log.failed)
+        XCTAssertTrue(reasons.contains(.inactive))
+        XCTAssertTrue(reasons.contains(.recommendation))
     }
 
     @MainActor

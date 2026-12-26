@@ -3,23 +3,28 @@
 import Foundation
 import PackageDescription
 
-// Follow the app lockfile on both sides of the migration to the local SDK.
-let liveKit: Package.Dependency = FileManager.default.fileExists(atPath: "Vendor/client-sdk-swift/Package.swift")
-    ? .package(path: "Vendor/client-sdk-swift")
-    : .package(url: "https://github.com/livekit/client-sdk-swift.git", exact: "2.20.1")
+// build-swift.sh prepares the stock and protected SDK sources in a temporary copy.
+guard let liveKit = ProcessInfo.processInfo.environment["SC_CODEQL_LIVEKIT"] else {
+    fatalError("Use .github/codeql/build-swift.sh to prepare the analysis dependencies")
+}
+let sdk = Target.Dependency.product(name: "LiveKit", package: "client-sdk-swift")
 
 let package = Package(
     name: "SecureComAnalysis",
     platforms: [.iOS(.v26)],
-    products: [.library(name: "SecureComAnalysis", targets: ["SecureCom"])],
-    dependencies: [liveKit],
+    dependencies: [.package(path: liveKit)],
     targets: [
         .target(
             name: "SecureCom",
-            dependencies: [.product(name: "LiveKit", package: "client-sdk-swift")],
+            dependencies: [sdk],
             path: "SecureCom",
             exclude: ["Assets.xcassets"],
             swiftSettings: [
+                .define("SC_CONFIG_Debug", .when(configuration: .debug)),
+                .define("SC_MODE_developer", .when(configuration: .debug)),
+                .define("SC_CONFIG_Release", .when(configuration: .release)),
+                .define("SC_MODE_standard", .when(configuration: .release)),
+                .swiftLanguageMode(.v5),
                 .defaultIsolation(MainActor.self),
                 .enableUpcomingFeature("DisableOutwardActorInference"),
                 .enableUpcomingFeature("GlobalActorIsolatedTypesUsability"),
@@ -28,7 +33,17 @@ let package = Package(
                 .enableUpcomingFeature("MemberImportVisibility"),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
             ]
-        )
-    ],
-    swiftLanguageModes: [.v5]
+        ),
+        // Only import the native header. This scan builds Swift modules and
+        // never links or distributes an analysis-specific media implementation.
+        .systemLibrary(name: "CProtectedMedia", path: "SecureMedia/Native"),
+        .target(
+            name: "SecureMedia",
+            dependencies: [sdk, "CProtectedMedia"],
+            path: "SecureMedia",
+            exclude: ["Native", "RTC", "TLS"],
+            sources: ["Approval", "Session"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+    ]
 )
