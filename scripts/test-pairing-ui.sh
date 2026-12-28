@@ -8,15 +8,16 @@ dest=$(mktemp -d "$1/peer-ui.XXXXXXXX")
 echo "$dest"
 mkdir -p "$dest"/{SecureComTests,SecureComSmokeTests,PeerTLSInteropTests,FrameInteropTests,SecureMedia/Approval,Vendor}
 cp -R SecureCom.xcodeproj SecureCom SecureCom-Info.plist SecureCom-Simulator-Info.plist "$dest/"
-cp -cR Vendor/client-sdk-swift "$dest/Vendor/"
+/usr/bin/python3 -B scripts/protected-app.py check
+cp -cR Vendor/ProtectedApp "$dest/Vendor/"
 cp scripts/peer-verification-host.swift "$dest/SecureCom/SecureComApp.swift"
 cp scripts/peer-verification-ui.swift "$dest/SecureComSmokeTests/PeerVerificationUITests.swift"
 sed -i '' 's/com\.ymangt\.SecureCom/com.ymangt.PairingFixture/g' "$dest/SecureCom.xcodeproj/project.xcproj"
 for config in Debug Release; do
     log="$dest/$config.log"
     xcodebuild -project "$dest/SecureCom.xcodeproj" -scheme SecureComChecks -configuration "$config" \
-        -destination "id=$2" -derivedDataPath "$dest/dd" -clonedSourcePackagesDirPath "$1/SourcePackages" \
-        -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates -parallel-testing-enabled NO \
+        -destination "id=$2" -derivedDataPath "$dest/dd" \
+        -disableAutomaticPackageResolution -skipPackageUpdates -parallel-testing-enabled NO \
         -only-testing:SecureComSmokeTests/PeerVerificationUITests test >"$log" 2>&1 || {
         grep -m8 -E 'error:|failed' "$log" |cut -c1-240
         exit 1

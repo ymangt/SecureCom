@@ -43,3 +43,7 @@ approval-v2/
 *.trace/
 __pycache__/
 *.py[cod]
+
+# Private SecureMedia distribution, verified and installed locally.
+/Vendor/ProtectedApp/Distribution/
+/Vendor/ProtectedApp/.stage-*/

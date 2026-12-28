@@ -13,7 +13,7 @@ case ${1:-iphonesimulator} in
     iphonesimulator) destination='generic/platform=iOS Simulator' ;;
     *) exit 2 ;;
 esac
-xcodebuild -project "$w/work/SecureCom.xcodeproj" -scheme LiveKit -configuration Release \
+xcodebuild -project "$w/work/Vendor/ProtectedSDK/ProtectedSDK.xcodeproj" -scheme ProtectedSDK -configuration Release \
     -destination "$destination" -clonedSourcePackagesDirPath "$packages" -derivedDataPath "$w/DD" \
     -disableAutomaticPackageResolution -skipPackageUpdates ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build \
     >"$w/sdk-${1:-iphonesimulator}.log" 2>&1

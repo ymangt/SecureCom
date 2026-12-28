@@ -1,0 +1,66 @@
+--- a/SecureComTests/CallModelTests.swift
++++ b/SecureComTests/CallModelTests.swift
+@@ -1118,0 +1119 @@
++        #if DEBUG || SC_DEVELOPER_UI
+@@ -1121,0 +1123 @@
++        #endif
+@@ -1186,0 +1189 @@
++        #if DEBUG || SC_DEVELOPER_UI
+@@ -1187,0 +1191 @@
++        #endif
+@@ -1192,0 +1197 @@
++            #if DEBUG || SC_DEVELOPER_UI
+@@ -1193,0 +1199 @@
++            #endif
+@@ -1199,0 +1206 @@
++        #if DEBUG || SC_DEVELOPER_UI
+@@ -1200,0 +1208 @@
++        #endif
+@@ -2081,0 +2090 @@
++        #if DEBUG || SC_DEVELOPER_UI
+@@ -2085,2 +2094,4 @@
+-    }
+-
++        #endif
++    }
++
++    #if DEBUG || SC_DEVELOPER_UI
+@@ -2119,0 +2131 @@
++    #endif
+@@ -2284 +2296 @@
+-        let events = try await captured {
++        func resume() async throws {
+@@ -2286,0 +2299 @@
++            #if DEBUG
+@@ -2288 +2301,4 @@
+-        }
++            #endif
++        }
++        #if DEBUG
++        let events = try await captured(resume)
+@@ -2292,0 +2309,3 @@
++        #else
++        try await resume()
++        #endif
+@@ -2317 +2336 @@
+-        let events = try await captured {
++        func exerciseRestoration() async throws {
+@@ -2335,0 +2355 @@
++            #if DEBUG
+@@ -2336,0 +2357 @@
++            #endif
+@@ -2342,0 +2364 @@
++            #if DEBUG
+@@ -2343,0 +2366 @@
++            #endif
+@@ -2355,0 +2379 @@
++            #if DEBUG
+@@ -2356,0 +2381 @@
++            #endif
+@@ -2369,0 +2395,2 @@
++        #if DEBUG
++        let events = try await captured(exerciseRestoration)
+@@ -2373,0 +2401,3 @@
++        #else
++        try await exerciseRestoration()
++        #endif

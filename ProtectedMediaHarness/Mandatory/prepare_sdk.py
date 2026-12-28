@@ -3,14 +3,14 @@ from pathlib import Path
 import shutil
 
 root = Path("build/Phase1B/mandatory/work")
-project = Path("SecureCom.xcodeproj")
+project = Path("Vendor/ProtectedSDK/ProtectedSDK.xcodeproj")
 for name in ("project.xcproj", "project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
-             "xcshareddata/xcschemes/SecureCom.xcscheme"):
+             "xcshareddata/xcschemes/ProtectedSDK.xcscheme"):
     dest = root / project / name
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(project / name, dest)
-for folder in ("SecureCom", "SecureComTests", "SecureComSmokeTests", "FrameInteropTests", "PeerTLSInteropTests"):
-    (root / folder).mkdir(exist_ok=True)
+(root / project.parent / "Sources").mkdir(exist_ok=True)
+shutil.copyfile(project.parent / "Sources/Host.swift", root / project.parent / "Sources/Host.swift")
 sdk = Path("Vendor/client-sdk-swift")
 source = sdk / "Sources/LiveKit"
 # All replacements must still match the pinned source exactly once.

@@ -12,7 +12,8 @@ fi
 root="$PWD/build/Phase1B"
 dd="$PWD/build/PeerTLS/DD"
 mkdir -p "$root"
-xcodebuild -project SecureCom.xcodeproj -scheme SecureCom -configuration Release \
+xcodebuild -project Vendor/ProtectedSDK/ProtectedSDK.xcodeproj -scheme ProtectedSDK -configuration Release \
+    -clonedSourcePackagesDirPath "$dd/SourcePackages" -onlyUsePackageVersionsFromResolvedFile \
     -derivedDataPath "$dd" -destination "id=$1" -disableAutomaticPackageResolution \
     CODE_SIGNING_ALLOWED=NO build >"$root/room-build.log" 2>&1
 bash scripts/node.sh scripts/release-check.mjs dependencies "$dd/SourcePackages"

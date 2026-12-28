@@ -101,10 +101,29 @@ def tests(source, group):
             change("extra terminal receipt", prefix, lambda line:terminal(line,1,2,99999))
             change("extra terminal seal", prefix, lambda line:terminal(line,0,0,99999))
         if group in {"sdk","observed","direct"}:
-            reject("missing marker",original.replace("markers 1 50","markers 1 49",1))
-            reject("latency",original.replace("markerLatencyUs 1 1 ","markerLatencyUs 1 1 99999",1))
-            reject("generation",original.replace("markerLatencyUs 2 1 ","markerLatencyUs 1 1 ",1))
-            change("callback gap", "callbackGapUs ", lambda s:"callbackGapUs 1 input -1 782")
+            # Reproduce source starvation, extra runs and timing failures with
+            # exactly one bad field. Keep the other measurements and hashes valid.
+            def field(index, value):
+                def replace(line):
+                    parts = line.split()
+                    parts[index] = str(value)
+                    return " ".join(parts)
+                return replace
+
+            for reason, prefix, index, value in [
+                ("short source", "source 1 ", 2, 48),
+                ("missing marker", "markers 1 ", 2, 49),
+                ("extra markers", "markers 2 ", 2, 54),
+                ("out of order", "markers 2 ", 4, 4),
+                ("stretched marker sequence", "markers 1 ", 5, 7450),
+                ("short marker", "markers 1 ", 6, 1),
+            ]:
+                change(reason, prefix, field(index, value), "marker identity")
+            change("latency", "markerLatencyUs 1 1 ", field(3, 250001), "marker delay")
+            change("late final marker", "markerLatencyUs 2 1 ", field(4, 250001), "marker delay")
+            change("negative final delay", "markerLatencyUs 2 2 ", field(4, -1), "marker delay")
+            change("generation", "markerLatencyUs 2 1 ", field(1, 1), "marker generations")
+            change("callback gap", "callbackGapUs ", field(3, -1), "callback samples")
         if group == "sdk":
             change("missing refusal", "refusal quick-reconnect ", lambda s:"")
             change("wrong SDK actor", "sdk-event paused-new-track ", lambda s:s[:-1]+"2")
