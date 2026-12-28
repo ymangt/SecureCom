@@ -34,7 +34,9 @@ build_sdk() {
         # Keep the pinned XCFrameworks for imports. Nothing links or runs here.
         cp Vendor/client-sdk-swift/Package.swift "$package/"
     fi
-    cp SecureCom.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$package/"
+    local project=SecureCom.xcodeproj
+    if [[ "$1" == protected ]]; then project=Vendor/ProtectedSDK/ProtectedSDK.xcodeproj; fi
+    cp "$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" "$package/"
     xcrun swift build --package-path "$package" --scratch-path "$base/build" \
         --build-system swiftbuild --force-resolved-versions --triple "$triple" \
         --sdk "$sdk" -c "$configuration" --target LiveKit

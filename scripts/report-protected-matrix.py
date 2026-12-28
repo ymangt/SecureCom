@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ROLES = ("11", "12", "21", "22")
 # Keep the expected cases independent from the runner's selection logic.
 SHARED = set("""smoke recover defer fragment alert truncated altered denied expired stale
+no-foreground no-intent no-presence
 stale-activate denied-activate expired-activate wrong-activate late-denied-activate
 expired-release late-denied-release expired-renew wrong-order stale-release denied-release
 wrong-session delayed-release expiry renew stale-renew deny-renew long-renew eof revoke
@@ -79,6 +80,10 @@ def receipts(report, group, mode, summary):
         fields = ["encoded", "submitted", "droppedBeforePacer", "sent", "received", "inserted"]
         require(row["encoded"] == row["submitted"]+row["droppedBeforePacer"] and
                 row["sent"] == row["received"] > row["inserted"] > 0, "delivery")
+        # Check every generation, including the one retired before recovery.
+        # This is a lower bound, independent of live authenticated probe counts.
+        require(row["received"] >= row["inserted"] + 2 and
+                (group != "observed" or row["withheld"] >= 2), "probe coverage")
         if group == "observed":
             fields += ["sealAttempts", "heldAtSource", "queueDrops", "gateRefusals", "sealed", "unsent",
                        "serverWrites", "withheld", "irregular", "unreceived"]
@@ -163,7 +168,7 @@ def verdict(mode, entries, lead):
             refuse(lead, "interrupted")
         take("stopped")
     elif mode == "out-of-order":
-        refuse(other, "recovery", "grant")
+        refuse(other, "recovery")
     else:
         cause = {"missing-receipt":"stage", "wrong-order":"stage", "delayed-release":"progress",
                  "eof":"channel", "revoke":"interrupted"}.get(mode, "grant")

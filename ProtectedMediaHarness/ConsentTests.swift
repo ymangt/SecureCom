@@ -23,11 +23,17 @@ import SecureMedia
         var wait: UInt64 = 48_000
         var observed = ContinuousClock.now
 
+        var expectedApproval = "http://127.0.0.1:38554"
+        var expectedMedia = "ws://127.0.0.1:38555"
+
+        func descriptor() throws -> CallDescriptor {
+            try CallDescriptor(expectedApproval:expectedApproval, expectedMedia:expectedMedia,
+                               approvalOrigin:call.approvalOrigin,mediaOrigin:call.mediaOrigin,
+                               id:call.id,initiator:call.initiator,participants:call.participants,
+                               devices:call.devices,ownSlot:slot,ownKey:local,compared:compared)
+        }
         func consent() throws -> CallConsent {
-            try CallConsent(approvalOrigin:call.approvalOrigin,mediaOrigin:call.mediaOrigin,
-                            id:call.id,initiator:call.initiator,participants:call.participants,
-                            devices:call.devices,ownSlot:slot,ownKey:local,compared:compared,
-                            acceptedSlots:accepted,records:records,submitted:submission,
+            try CallConsent(descriptor:descriptor(),acceptedSlots:accepted,records:records,submitted:submission,
                             now:1_800_000_000_000,waitRemaining:wait,leaseRemaining:remaining,
                             observedAt:observed)
         }
@@ -42,7 +48,7 @@ import SecureMedia
     static func run(_ initiator: UInt8, _ first: UInt8) async throws -> Int {
         let owners = try [ProtectedAudioCall(),ProtectedAudioCall()]
         let keys = try [MLDSA65.PrivateKey(),MLDSA65.PrivateKey()]
-        let call = V.Call(approvalOrigin:"https://approval.invalid",mediaOrigin:"ws://127.0.0.1:38555",
+        let call = V.Call(approvalOrigin:"http://127.0.0.1:38554",mediaOrigin:"ws://127.0.0.1:38555",
                           id:id(),initiator:initiator,participants:[id(),id()],
                           devices:keys.map { $0.publicKey.rawRepresentation })
         let domain = try V.field(call.approvalOrigin) + V.field(call.mediaOrigin)
@@ -91,6 +97,12 @@ import SecureMedia
             checks += 2
             #else
             let consent = try good.consent()
+            let challenge = parsed[i].consent
+            let bytes = try V.message(call,challenge)
+            let approval = try await owners[i].approval(
+                for:good.descriptor(), challengeID:challenge.challenge, issuedAt:challenge.issued,
+                expires:challenge.expiry, nonce:challenge.nonce, payload:String(decoding:bytes,as:UTF8.self), now:now)
+            guard approval.utf8.elementsEqual(bytes) else { throw Failure.invalid }
             let changes: [(inout Input) -> Void] = [
                 { $0.accepted=[2,1] }, { $0.accepted=[1] }, { $0.accepted=[1,1] },
                 { $0.records.reverse() }, { $0.records.removeLast() },
@@ -100,6 +112,10 @@ import SecureMedia
                 { $0.call.devices.reverse() }, { $0.call.participants.reverse() },
                 { $0.call.mediaOrigin="ws://127.0.0.1:38556" },
                 { $0.call.approvalOrigin="https://other.invalid" },
+                { $0.expectedApproval="http://127.0.0.1:38553" }, { $0.expectedMedia="ws://127.0.0.1:38556" },
+                { $0.expectedApproval="https://approval.invalid" }, { $0.expectedMedia="wss://127.0.0.1:38555" },
+                { $0.expectedApproval="http://localhost:38554" }, { $0.expectedMedia="ws://localhost:38555" },
+                { $0.expectedApproval="http://127.0.0.1" }, { $0.expectedMedia="ws://127.0.0.1" },
                 { $0.observed = .now.advanced(by:.seconds(10)) },
                 { $0.observed = .now.advanced(by:.seconds(-35)) },
                 { $0.remaining=0 }, { $0.remaining=35001 }, { $0.wait=0 }, { $0.wait=60001 },

@@ -2,8 +2,8 @@
 # Local fixtures only. No paired apps, microphone, enrollment or provider.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SC_TEST_SUITE=0001 bash scripts/node.sh --test Backend/test.mjs scripts/phone-readiness.test.mjs \
-  scripts/release-acceptance.test.mjs scripts/synthetic-audio.test.mjs \
+SC_TEST_SUITE=0001 bash scripts/node.sh --test Backend/test.mjs Backend/service-v3.test.mjs DiagnosticsCollector/runtime.test.mjs scripts/phone-readiness.test.mjs \
+  scripts/release-acceptance.test.mjs scripts/synthetic-audio.test.mjs scripts/diagnostic-score.test.mjs \
   ProtectedMediaHarness/Mandatory/{markers,receipts}.test.mjs ProtectedMediaHarness/Integrated/ledger.test.mjs \
   scripts/peer-tls-relay.test.mjs scripts/peer-tls-service.test.mjs
 # Run the same relay and service checks with the signed SFrame profile.

@@ -43,6 +43,7 @@ public actor ProtectedAudioCall {
     }
     private let fence = Mutex(Admission())
     public nonisolated let publicKey: Data
+    private var prepared: Data?
     private var busy = false
     private var engine: AudioEngineLease?
     private var closingWaiters: [CheckedContinuation<Void,Never>] = []
@@ -62,6 +63,26 @@ public actor ProtectedAudioCall {
         self.session = session
         publicKey = session.spki
     }
+
+    /// Repeatable only for the identical approval on this attempt. The caller
+    /// owns the single signing operation and supplies a fresh clock sample at
+    /// each checkpoint. No signing credential crosses this boundary.
+    public func approval(for descriptor: CallDescriptor, challengeID: String, issuedAt: UInt64,
+                         expires: UInt64, nonce: Data, payload: String, now: UInt64) throws -> String {
+        try check()
+        guard !busy, session.stage == .fresh else { throw Refusal.stage }
+        let call = try descriptor.checked()
+        let challenge = ApprovalV3.Consent(slot:descriptor.ownSlot, challenge:challengeID, issued:issuedAt,
+                                           expiry:expires, nonce:nonce, spki:publicKey)
+        try ApprovalV3.checkChallenge(challenge,now:now)
+        let bytes = try ApprovalV3.message(call,challenge)
+        guard bytes.count == 224, payload.utf8.elementsEqual(bytes),
+              prepared == nil || prepared == bytes else { throw ApprovalV3.Rejection.submission }
+        try check()
+        prepared = bytes
+        return String(decoding:bytes,as:UTF8.self)
+    }
+
     // Called from cancellation and local lifecycle callbacks without waiting
     // on an actor blocked inside the transport or a suspended SDK operation.
     public nonisolated func revoke() { interrupt(cancel:true) }
@@ -101,6 +122,7 @@ public actor ProtectedAudioCall {
     }
     private func terminate() async -> Bool {
         session.close()
+        prepared = nil
         credential = nil
         do { try await tearDown(); return true }
         catch { return false }
@@ -171,7 +193,10 @@ public actor ProtectedAudioCall {
     }
     private func handle(_ event: Event) async throws {
         switch event {
-        case .start(let consent): try session.start(consent.verified)
+        case .start(let consent):
+            guard prepared == consent.localMessage else { throw ApprovalV3.Rejection.submission }
+            try session.start(consent.verified)
+            prepared = nil
         case .wire(let chunk):
             try session.ingest(chunk)
             if session.remoteClose || session.remoteAlert { return }

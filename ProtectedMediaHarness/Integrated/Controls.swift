@@ -11,9 +11,12 @@ import Foundation
                     "wss://u:p@media.invalid","wss://media.invalid?key=none","wss://media.invalid#x",
                     "wss://m..n","wss://x.:3344","wss://x:443","wss://x:0","wss://x:0009",
                     "wss://é.test","wss://-x","wss://x-","wss://x:65536","wss://x%2ecom"] {
-            precondition(!Deployment.accepts(approval:"https://app.invalid",media:bad))
+            precondition(!Deployment.accepts(approval:"https://app.invalid:8443",media:bad))
         }
-        precondition(!Deployment.accepts(approval:"http://app.invalid",media:"wss://m.invalid"))
+        for bad in ["http://app.invalid:8443","https://app.invalid","https://app.invalid:1023",
+                    "https://app.invalid:65536","http://127.0.0.1:8787","https://app.invalid:8443/"] {
+            precondition(!Deployment.accepts(approval:bad,media:"wss://m.invalid"))
+        }
         let start = ContinuousClock.now
         for trial in 0...9 {
             var progress = ReceiverProgress()

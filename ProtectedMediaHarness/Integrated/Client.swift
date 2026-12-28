@@ -65,6 +65,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var token, session, recovery: String?
         var lifetime: Int?
         var deny, stale: Bool?
+        var foreground, intent, presence: Bool?
         var blocks: Int?
         var race: String?
     }
@@ -108,9 +109,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     }
 
     @concurrent static func run() async throws {
-        guard isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0, CommandLine.arguments.count == 4,
+        guard isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0, CommandLine.arguments.count == 5,
               let slot = UInt8(CommandLine.arguments[1]), let initiator = UInt8(CommandLine.arguments[2]),
-              let port = UInt16(CommandLine.arguments[3]) else { throw Stop.input }
+              let port = UInt16(CommandLine.arguments[3]), port >= 1024, String(port) == CommandLine.arguments[3],
+              let approvalPort = UInt16(CommandLine.arguments[4]), approvalPort >= 1024,
+              String(approvalPort) == CommandLine.arguments[4] else { throw Stop.input }
         #if !SC_PACKAGE
         // Test-only second session using the same synthetic identity. Join
         // without subscribing, publishing, starting an engine or deriving keys.
@@ -141,12 +144,20 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         #endif
         var owner: ProtectedAudioCall? = try ProtectedAudioCall()
         guard let spki = owner?.publicKey else { throw Stop.input }
-        let signed = try ApprovalFixture.exchange(slot:slot,initiator:initiator,spki:spki,
-                                                  origin:"ws://127.0.0.1:\(port)")
-        let profile = signed.call
-        let consent = try CallConsent(approvalOrigin:profile.approvalOrigin,mediaOrigin:profile.mediaOrigin,
-            id:profile.id,initiator:profile.initiator,participants:profile.participants,
-            devices:profile.devices,ownSlot:slot,ownKey:signed.ownKey,compared:signed.compared,acceptedSlots:[1,2],
+        let approval = "http://127.0.0.1:\(approvalPort)", media = "ws://127.0.0.1:\(port)"
+        func describe(_ call: ApprovalV3.Call, _ compared: Data) throws -> CallDescriptor {
+            try CallDescriptor(expectedApproval:approval,expectedMedia:media,
+                approvalOrigin:call.approvalOrigin,mediaOrigin:call.mediaOrigin,
+                id:call.id,initiator:call.initiator,participants:call.participants,
+                devices:call.devices,ownSlot:slot,ownKey:call.devices[Int(slot)-1],compared:compared)
+        }
+        let signed = try await ApprovalFixture.exchange(slot:slot,initiator:initiator,spki:spki,
+                                                        approval:approval,origin:media) { [weak owner] call,pair,c,payload,now in
+            guard let owner else { throw Stop.input }
+            return try await owner.approval(for:describe(call,pair),challengeID:c.challenge,issuedAt:c.issued,
+                                            expires:c.expiry,nonce:c.nonce,payload:payload,now:now)
+        }
+        let consent = try CallConsent(descriptor:describe(signed.call,signed.compared),acceptedSlots:[1,2],
             records:signed.records,submitted:signed.submitted,now:1_800_000_000_000,waitRemaining:50000,
             leaseRemaining:34900,observedAt:signed.observedAt)
         #if !SC_PACKAGE
@@ -191,10 +202,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
             guard let call=owner else { throw Stop.input }
             func grant() -> MediaGrant {
                 if request.stale != true { revision += 1 }
-                return MediaGrant(callID:profile.id,slot:slot,sessionID:request.session ?? session,
+                return MediaGrant(callID:signed.call.id,slot:slot,sessionID:request.session ?? session,
                     recoveryID:request.recovery ?? recovery,generation:generation,revision:revision,
                     deadline:ContinuousClock.now.advanced(by:.milliseconds(request.lifetime ?? 34000)),
-                    foreground:true,intent:true,permission:request.deny != true,presence:true)
+                    foreground:request.foreground ?? true,intent:request.intent ?? true,
+                    permission:request.deny != true,presence:request.presence ?? true)
             }
             do {
                 let event: ProtectedAudioCall.Event
@@ -254,7 +266,9 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 case "replace":
                     guard let token = request.token else { throw Stop.input }
                     generation += 1
-                    session = UUID().uuidString.lowercased()
+                    let next = UUID().uuidString.lowercased()
+                    guard next != session, request.session == nil else { throw Stop.input }
+                    session = next
                     #if !SC_PACKAGE
                     capture.reset()
                     render.reset()

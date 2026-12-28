@@ -6,19 +6,19 @@ import Foundation
 @main
 struct Endpoint {
     typealias Stop = ApprovalFixture.Stop
-    static func main() {
-        do { try run() }
+    static func main() async {
+        do { try await run() }
         catch { FileHandle.standardError.write(Data("Fixture endpoint stopped\n".utf8)); exit(1) }
     }
 
-    static func run() throws {
+    static func run() async throws {
         guard CommandLine.arguments.count == 3, let slot = UInt8(CommandLine.arguments[1]),
               let initiator = UInt8(CommandLine.arguments[2]), (1...2).contains(slot),
               (1...2).contains(initiator) else { throw Stop.invalid }
         let owner = try PeerHarness()
         defer { owner.close() }
-        let fixture = try ApprovalFixture.exchange(slot:slot, initiator:initiator, spki:owner.spki,
-                                                   origin:"wss://media.invalid")
+        let fixture = try await ApprovalFixture.exchange(slot:slot, initiator:initiator, spki:owner.spki,
+                                                         approval:"http://127.0.0.1:8787", origin:"ws://127.0.0.1:7880")
         try owner.start(fixture.binding)
         for _ in 0..<512 {
             let cmd = try ApprovalFixture.input()

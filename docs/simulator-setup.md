@@ -1,5 +1,7 @@
 # Set up a two-simulator call
 
+> The live-call walkthrough applies to v0.4.0. On the v0.5 development branch the current app can enroll, but the [v3 service](approval-service.md) blocks older call requests. Keep enrolled devices intact while testing the service separately.
+
 [SecureCom](../README.md) · [Diagnostics controls](diagnostics.md#managed-workflow) · [Automated tests](testing.md)
 
 Run commands from the repository root. If you already have an enrolled pair, keep the installations and use the profile that enrolled them. Update the app in place on both simulators.

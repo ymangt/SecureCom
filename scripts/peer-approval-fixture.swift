@@ -25,7 +25,10 @@ enum ApprovalFixture {
         let observedAt: ContinuousClock.Instant
     }
 
-    static func exchange(slot: UInt8, initiator: UInt8, spki: Data, origin: String) throws -> Result {
+    typealias Prepare = (V.Call, Data, V.Consent, String, UInt64) async throws -> String
+
+    static func exchange(slot: UInt8, initiator: UInt8, spki: Data, approval: String, origin: String,
+                         prepare: Prepare? = nil) async throws -> Result {
         guard (1...2).contains(slot), (1...2).contains(initiator) else { throw Stop.invalid }
         let own = Int(slot) - 1
         let key = try MLDSA65.PrivateKey()
@@ -46,7 +49,7 @@ enum ApprovalFixture {
         let devices = try (0...1).map { _ in try V.decode(input(), count: 1952) }
         let spkis = try (0...1).map { _ in try V.decode(input(), count: 1974) }
         guard devices[own] == key.publicKey.rawRepresentation, spkis[own] == spki else { throw Stop.invalid }
-        let call = V.Call(approvalOrigin: "https://approval.invalid", mediaOrigin: origin,
+        let call = V.Call(approvalOrigin: approval, mediaOrigin: origin,
                           id: id, initiator: initiator,
                           participants: ["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"],
                           devices: devices)
@@ -58,7 +61,16 @@ enum ApprovalFixture {
                       nonce: Data(repeating: UInt8(i+1), count: 32), spki: spkis[i])
         }
         try V.checkChallenge(consents[own], now: now)
-        let message = try V.message(call, consents[own])
+        let expected = try V.message(call, consents[own])
+        let challenge = try V.decode(input(), count: 224)
+        let message: Data
+        if let prepare {
+            let canonical = try await prepare(call, compared, consents[own], String(decoding:challenge,as:UTF8.self), now)
+            message = Data(canonical.utf8)
+        } else {
+            message = expected
+        }
+        guard message == challenge, message == expected else { throw Stop.invalid }
         send(try V.context(call).base64EncodedString())
         send(message.base64EncodedString())
         let signature = try key.signature(for: message)

@@ -1,5 +1,7 @@
 # Reconstructing a SecureCom test
 
+For v0.5 development, see the [service checks](approval-service.md) and [v2 event guide](reviewer.md#reading-v2). Recording and transfer can run with a stock app. Live-call procedures here describe the earlier, matching app and service.
+
 See the [simulator comparison for Tests 0004–0009](diagnostics-performance-followup.md) for measured latency, request counts and limitations.
 
 | Question | Minimum observations | Independent check | Limit |

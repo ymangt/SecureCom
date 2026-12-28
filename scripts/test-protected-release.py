@@ -49,6 +49,17 @@ def test(work, archive, tmp):
             shutil.copy2(file, root/file.name)
     verify(tmp)
     verify(tmp, "distinct package roots", duplicate=True)
+    rtc = out/"LiveKitWebRTC.xcframework"
+    absent = root/"missing"
+    rtc.rename(absent)
+    verify(tmp, "missing LiveKitWebRTC")
+    absent.rename(rtc)
+    stock = (work/"SourcePackages/artifacts/webrtc-xcframework/LiveKitWebRTC/"
+             "LiveKitWebRTC.xcframework/ios-arm64/LiveKitWebRTC.framework")
+    duplicate = out/stock.name
+    shutil.copytree(stock, duplicate)
+    verify(tmp, "top level")
+    shutil.rmtree(duplicate)
     notice = out/"Notices/SFrame.txt"
     notice.chmod(0o600)
     absent = root/"missing"
@@ -75,8 +86,22 @@ def test(work, archive, tmp):
     corrupt(root/"iphoneos.linkmap", b"_sc_fixture_observe", "unexpected linked component")
     binary = out/"SecureMedia.xcframework/ios-arm64/SecureMedia.framework/SecureMedia"
     binary.chmod(0o700)
-    corrupt(binary, b"changed", "complete inventory")
+    corrupt(binary, b"changed", "SecureMedia binary")
+    corrupt(binary, b"fixtureSDKEvent", "fixture isolation")
     corrupt(binary, b"supportedMultiCamDeviceSets", "camera discovery isolation")
+    simulated = out/"SecureMedia.xcframework/ios-arm64-simulator/SecureMedia.framework/SecureMedia"
+    original = binary.read_bytes()
+    binary.write_bytes(simulated.read_bytes())
+    verify(tmp, "SecureMedia binary")
+    binary.write_bytes(original)
+    for name, path in (("SecureMedia",binary), ("LiveKitWebRTC",rtc/"ios-arm64/LiveKitWebRTC.framework/LiveKitWebRTC")):
+        original = path.read_bytes()
+        path.chmod(0o700)
+        for marker in (b"scInstallProtection:perform:prepare:transform:ticket:", b"scBindReceiver:ticket:trailer:"):
+            assert marker in original
+            path.write_bytes(original.replace(marker,b"_"*len(marker)))
+            verify(tmp, name+" mandatory registration")
+        path.write_bytes(original)
     dev = root/"consumer-iphoneos"
     dev.rename(absent)
     shutil.copy2(root/"consumer-iphonesimulator", dev)

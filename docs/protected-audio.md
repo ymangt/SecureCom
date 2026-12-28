@@ -1,6 +1,6 @@
 # Protected audio integration
 
-The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. Two simulator processes can negotiate, authenticate, publish, recover and stop through the same Swift API a future caller will use. **The installed SecureCom app and service still use the earlier call flow.** No shipping build should advertise this profile until the pairing, service, application, lifecycle and physical tests have passed.
+The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. Two simulator processes can negotiate, authenticate, publish, recover and stop through the same Swift API a future caller will use. The [v3 service](approval-service.md) now supports the separate public consumer. **The installed SecureCom app still uses the earlier call flow and cannot start calls against this service.** No shipping build should advertise this profile until the pairing, service, application, lifecycle and physical tests have passed.
 
 ## Where the audio goes
 
@@ -14,12 +14,12 @@ Control     Peer A  <--- encrypted TLS records via the relay --->  Peer B
 Audio      Opus → SFrame  ---->  LiveKit forwards  ---->  verify SFrame → Opus
 ```
 
-The [simulator client](../ProtectedMediaHarness/Integrated/Client.swift) compiled with `SC_PACKAGE` shows the public call interface. Its disposable grant issuer and synthetic identities are test inputs. The [device consumer](../ProtectedMediaHarness/Integrated/Consumer.swift) only checks that the library links.
+The [pairing and approval checks](pairing.md) drive the public package up to bilateral ACCEPT with audio off. The [simulator client](../ProtectedMediaHarness/Integrated/Client.swift) compiled with `SC_PACKAGE` shows the public call interface. Its disposable grant issuer and synthetic identities are test inputs. The [device consumer](../ProtectedMediaHarness/Integrated/Consumer.swift) only checks that the library links.
 
 ## What the two endpoints trust
 
 - The caller supplies provisioned origins, a locally verified device pair, the exact approval submitted for this call and the two immutable accepted records. [CallConsent](../SecureMedia/Session/CallConsent.swift) checks the pair, signatures, order, clocks and signed suite `0002`. Slots are stable. The initiator is the TLS client. The order in which people approve does not determine either slot.
-- Each [ProtectedAudioCall](../SecureMedia/Session/ProtectedAudioCall.swift) generates one ephemeral peer credential. Sign its `publicKey` before submission. Construct a fresh owner for a new attempt. The other key must match the signed peer record. The [TLS adapter](../SecureMedia/TLS/PeerTLS.c) requires TLS 1.3, raw public keys, ML-DSA-65, X25519MLKEM768, TLS_AES_256_GCM_SHA384 and ALPN `securecom-call/3`. No tickets, resumption, early data or negotiation down to another profile.
+- Each [ProtectedAudioCall](../SecureMedia/Session/ProtectedAudioCall.swift) generates one ephemeral peer credential. Send its `publicKey` in the challenge request. Sign the exact 224-byte message that binds the key to the call. Construct a fresh owner for a new attempt. The other key must match the signed peer record. The [TLS adapter](../SecureMedia/TLS/PeerTLS.c) requires TLS 1.3, raw public keys, ML-DSA-65, X25519MLKEM768, TLS_AES_256_GCM_SHA384 and ALPN `securecom-call/3`. No tickets, resumption, early data or negotiation down to another profile.
 - TLS carries control records. Each generation binds the approval transcript, generation number and optional recovery UUID. OpenSSL derives a 32-byte secret per sender using this context and separate `EXPERIMENTAL-SecureCom-v3-SFrame-slot1` and `EXPERIMENTAL-SecureCom-v3-SFrame-slot2` labels. The native installer receives the pair once. There is no public media-key API. See [OpenSSL exporters](https://docs.openssl.org/3.5/man3/SSL_export_keying_material/) and the [installation checks](../ProtectedMediaHarness/Integrated/TLSTests.c).
 - [RFC 9605 SFrame](https://www.rfc-editor.org/rfc/rfc9605.html) protects the compressed Opus frames. The [pinned Cisco transform](../SecureMedia/Native/cisco.patch) uses cipher suite `0x0005`, AES-256-GCM with HKDF-SHA512, full tags, the sender slot as key ID and no external metadata. The counter starts at zero under each new sender key. RTP timestamps do not supply nonces. The server can still observe participants, timing, packet sizes and routing metadata.
 - The [protected SDK](../SecureMedia/RTC/livekit.patch) and [WebRTC build](../SecureMedia/RTC/webrtc.patch) admit a single custom-encrypted microphone publication per participant. Opus has DTX and RED disabled. The [native gate](../SecureMedia/Native/Gate.hpp) checks attachment, direction, source, generation, deadlines and actual send and decoder handoffs. A metadata flag alone never releases audio. See the [earlier comparison](frame-comparison.md) for why the stock LiveKit integration was excluded.
@@ -31,6 +31,8 @@ WebRTC creates and destroys its encoder and decoder adapters inside its own bina
 ## Driving one call
 
 Use only the public module in `SecureMedia.xcframework`. Embed and sign the accompanying `LiveKitWebRTC` and `RustLiveKitFFI` frameworks with the application. Keep the supplied notices. The SDK is linked inside SecureMedia. Do not simultaneously load the stock LiveKit SDK or another RTC audio owner. The library assumes a trusted process, one exclusive engine, arm64 and iOS 27 or later. Device builds accept canonical HTTPS and WSS origins. The simulator uses a loopback WebSocket, manual rendering and no device microphone.
+
+Create a `CallDescriptor` with the **local** expected origins, the directory origins, the frozen call and the verified pair. Use `call.approval(for:challengeID:issuedAt:expires:nonce:payload:now:)` for each validation of the same challenge. Keep signing in `DeviceIdentity`. Supply the two original record bodies in slot order and the local signed envelope to `CallConsent`. [ApprovalConsumer.swift](../ProtectedMediaHarness/ApprovalConsumer.swift) exercises the entire sequence against a separate Node encoder.
 
 Drive one event at a time using `try await call.advance(event)`. A concurrent operation revokes the call. Associate every result with its attempt and generation. Relay all returned `wire` chunks in order on the same bounded peer lane. Feed peer chunks back as `.wire`, including partial TLS records. Pass transport EOF as `.endOfStream`. Never treat relay delivery, a local write or an SDK connection as proof that the peer accepted a control.
 
@@ -61,9 +63,6 @@ umask 077
 bash scripts/build-peer-tls.sh
 bash scripts/build-peer-reference.sh
 bash scripts/build-frame-fixture.sh
-xcodebuild -resolvePackageDependencies -project SecureCom.xcodeproj \
-    -scheme SecureCom -derivedDataPath "$PWD/build/PeerTLS/DD" -onlyUsePackageVersionsFromResolvedFile
-bash scripts/node.sh scripts/release-check.mjs dependencies build/PeerTLS/DD/SourcePackages
 mkdir -p "$PWD/build/Phase1B/production"
 w=$(mktemp -d "$PWD/build/Phase1B/production/run.XXXXXXXX")
 bash scripts/build-peer-tls.sh --protected "$w/tls"
@@ -77,11 +76,13 @@ bash scripts/package-protected-call.sh "$w"
 python3.13 -B scripts/verify-protected-release.py "$w"
 ```
 
+The [dependency checks](../scripts/sdk-dependencies.mjs) are shared by the app and protected SDK recipes. Mac packaging changes can be validated separately. `build-protected-sdk.sh` resolves and checks the [independent host](../Vendor/ProtectedSDK/ProtectedSDK.xcodeproj) against its own lockfile under `$w/SourcePackages`. It applies the overlays to a private copy of the SDK. The installed application's Xcode project and dependency graph are outside this build.
+
 Repeat in a different private root with independent build outputs. Compare both roots with `python3.13 -B scripts/verify-protected-release.py "$w" "$second"`. It checks the complete input digest, distribution inventory, architecture, binary and API hashes, link maps, notices and independently linked consumers. A mismatch blocks use of that package. Review changes before updating the pins. Only `shipment/Distribution` is the integration payload. Consumers, link maps, build trees, raw tool logs and instrumentation stay private. The package is unsigned for distribution. Use `python3.13 -B scripts/archive-protected-call.py "$w" "$second" "$destination"` with a new destination directory. The [archiver](../scripts/archive-protected-call.py) requires both builds to produce identical ZIP bytes, checks every entry and writes separate archive and content checksums. Verify the archive with `shasum -a 256 -c archive.sha256` in that directory and verify the extracted Distribution against `contents.sha256`.
 
 Run `python3.13 -B scripts/test-protected-release.py "$w" "$destination/"*.zip` to check [invalid packages](../scripts/test-protected-release.py) against a disposable copy. The checks cover missing or extra files, executable permissions, embedded test or host references, mismatched consumers and modified archive contents. Only the six framework binaries should have the executable bit set.
 
-Run `bash scripts/test-protected-consent.sh "$w" "$FIXTURE_SIMULATOR_ID" "$destination/"*.zip` to exercise the [public consent API](../ProtectedMediaHarness/ConsentTests.swift) from a checked extraction. This uses the same packaged framework twice, first with a fixture that signs the selected profile and then with a fixture that signs the historical profile. Correctly signed historical approvals must pass their own fixture verifier and fail at the current framework, including when the outer profile is relabeled.
+Run `bash scripts/test-protected-consent.sh "$w" "$FIXTURE_SIMULATOR_ID" "$destination/"*.zip` to exercise the [public consent API](../ProtectedMediaHarness/ConsentTests.swift) from a checked extraction. This uses the same packaged framework twice, first with a fixture that signs the selected profile and then with a fixture that signs the historical profile. Correctly signed historical approvals must pass their own fixture verifier and fail at the current framework, including when the outer profile is relabeled. The same command then compiles a [separate consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) against the extracted public API and runs [independent Node checks](../scripts/test-protected-approval.mjs) for three deployments, two initiators and two approval orders.
 
 ## Exercise the boundaries
 
@@ -147,7 +148,11 @@ The [shutdown fixture](../ProtectedMediaHarness/ProtectedShutdown.cpp) first ins
 
 ## Simulator measurements for the selected build
 
-The 26 December 2026 UTC run used [pinned build `ee1723b94363`](../Vendor/ProtectedMedia.json). The five groups passed all **972 two-party scenarios** with both caller roles and both approval orders. The two endpoints ran on one isolated simulator. The direct, SDK callback and independently observed groups recovered all **3,200 receiver labels**. Relative to their input timestamps, the first labels arrived after 32.8–72.8 ms and the last after 31.1–59.5 ms. The largest recorded callback gap was 20.4 ms. These tests do not measure a physical microphone or speaker.
+The [current manifest](../Vendor/ProtectedMedia.json) identifies distribution `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
+
+### Original Phase 1B baseline
+
+The 26 December 2026 UTC run used distribution `ee1723b94363`. The five groups passed all **972 two-party scenarios** with both caller roles and both approval orders. The two endpoints ran on one isolated simulator. The direct, SDK callback and independently observed groups recovered all **3,200 receiver labels**. Relative to their input timestamps, the first labels arrived after 32.8–72.8 ms and the last after 31.1–59.5 ms. The largest recorded callback gap was 20.4 ms. These tests do not measure a physical microphone or speaker.
 
 ### Controlled endings
 

@@ -70,9 +70,6 @@ for (const [description,change] of [
     ['silent sealed frame',c=>{const b=Buffer.from(c[0][1]);b[5]=3;b[10]=99;c[0].push(b);}],
     ['missing sealed frame',c=>c[0].splice(1,1)],
     ['unexpected submitted digest',c=>c[0][2][11]^=1],
-    ['wrong direction',c=>c.reverse().forEach(a=>a[1][1]=7)],
-    ['missing socket',(_c,_r,s)=>s.pop()],
-    ['extra socket',(_c,_r,s)=>s.push(Buffer.from(s[0]))],
     ['mismatched server sequence',(_c,r)=>r[1][6]++],
     ['duplicate ingress',(_c,r)=>r.push(r[0])],
     ['unaccounted server payload',(_c,r)=>{const b=Buffer.from(r[0]);b[7]^=1;r.push(b);}],
@@ -92,6 +89,24 @@ for (const [description,change] of [
     ['late decode',c=>c[0].find(b=>b[1]===9)[1]=10],
 ]) test('refuse '+description,()=>assert.throws(()=>run(change),e=>!!e.receiptStage));
 
+// Keep all other counts, packet kinds and boundaries intact. Each mutation
+// must reach its own check even if a later aggregate would also reject it.
+for (const [description,stage,change] of [
+    ['wrong receiver direction','receive-without-write',clients=>{
+        const received=clients.map(rows=>rows.filter(b=>[7,8,9].includes(b[1])));
+        for(const i of [0,1]) clients[i]=clients[i].filter(b=>![7,8,9].includes(b[1])).concat(received[1-i]);
+    }],
+    ['wrong receiver kind','unauthorized-insert',c=>c[0].find(b=>b[1]===7)[1]=8],
+    ['missing header','missing-socket',(_c,_r,s)=>s.pop()],
+    ['partial header','socket-framing',(_c,_r,s)=>s.push(s[0].subarray(0,11))],
+    ['duplicate header','socket-reuse',(_c,_r,s)=>s.push(Buffer.from(s[0]))],
+    ['unrelated unique header','socket-extra',(_c,_r,s)=>{
+        const header=Buffer.from(s[0]);
+        header.writeUInt16BE(300,2);
+        s.push(header);
+    }],
+]) test('isolate '+description,()=>assert.throws(()=>run(change),{receiptStage:stage}));
+
 test('the uninstrumented consumer has separate keyless server evidence',()=>{
     const r=run(undefined,true);
     assert.deepEqual(r.totals.map(t=>[t.sent,t.ingress,t.writes,t.unobservedAtClose]),[[3,3,3,0],[3,3,3,0]]);
@@ -107,5 +122,6 @@ for(const [description,change] of [
     ['receiver increase',p=>p[0].received++],
     ['no indicator',(_p,r)=>r.splice(18,1)],
     ['unaccounted write',(_p,r)=>r.push(r[2])],
-    ['truncated ingress',(_p,_r,s)=>s.pop()],
+    ['missing ingress',(_p,_r,s)=>s.pop()],
+    ['truncated ingress',(_p,_r,s)=>s.push(s[0].subarray(0,11))],
 ]) test('public package check refuses '+description,()=>assert.throws(()=>run(change,true),e=>!!e.receiptStage));

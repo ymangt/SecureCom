@@ -1,5 +1,7 @@
 # Verify SecureCom
 
+> **v0.5 service checks.** Follow the [Phase 2.2 procedure](approval-service.md#reproduce-the-checks) for the current HTTP service, Swift consumer, Mac bundle and profile checks. The two-simulator call, recovery and release campaigns below require matching v0.4 clients and backend until app integration. An upgrade warning with a stock app against `sc3` is expected.
+
 [SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Diagnostics runbook](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
 
 Run commands from the repository root after [installing the prerequisites](simulator-setup.md#prerequisites). Choose the check that answers your question.
@@ -76,6 +78,8 @@ for variant in standard instrumented developer optimizedDeveloper; do
 done
 bash scripts/build-diagnostics-mac.sh
 bash scripts/node.sh scripts/release-check.mjs verify
+# For a separate staging tree containing SimulatorBuild and Current, use
+# bash scripts/node.sh scripts/release-check.mjs verify-stage "$staging_root"
 bash scripts/node.sh scripts/release-check.mjs sources
 ```
 
@@ -135,6 +139,8 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id
 
 ### Isolated Swift fixtures
 
+See [pairing and approval checks](pairing.md#run-the-checks) for the read-only enrollment lookup, Keychain save and rollback cases, bounded HTTP, the isolated verification screen and the public package consumer. These checks have separate test targets and fixtures. The standard app still uses its existing calling path.
+
 Use the [protected audio build instructions](protected-audio.md#reproduce-a-candidate) and [simulator checks](protected-audio.md#exercise-the-boundaries) for signed suite `0002`. The [matrix runner](../scripts/test-protected-matrix.sh) separates the public package from the internal SDK, renderer and independent frame-verification tools. Standard app tests and the older standalone peer suite do not run this matrix.
 
 The [Phase 1B comparison and reproduction steps](frame-comparison.md#reproduce) cover the separate [Opus fixture](../scripts/test-frame-fixture.sh), [local forwarding and Swift rooms](../scripts/test-frame-room.sh) and [native WebRTC checks](../scripts/test-native-frame.sh). These use disposable keys and synthetic signals. Running only `FrameInteropTests` covers the PCM and gate model, without exercising the codecs, network or native cryptor.
@@ -174,6 +180,8 @@ For cold measurements, run `xcrun simctl spawn "$FIXTURE_SIMULATOR_ID" "$PWD/bui
 swift test --package-path DiagnosticsMac
 ```
 
+For the optional helper startup test, use a private disposable library and two **stopped** Debug apps on booted, enrolled disposable simulators. Check that test ports 18787, 17880 and 17882 and the collector on 18444 are available to the selected library. The helper may keep the collector open after Stop Test for late transfers. Reuse the same library for repeats, or wait until its listener has closed. An already running app receives a Join invitation and requires explicit confirmation. The automated cold-start test cannot accept it. Finish the test and stop its backend before preparing the next run.
+
 Some cases require a disposable environment or explicit access to saved reports. To include the local report reader on a Mac with a Diagnostics library, run the following privately. Its output can include details of past tests.
 
 ```sh
@@ -185,6 +193,8 @@ SC_VALIDATE_REPORTS="$HOME/Library/Application Support/SecureCom Diagnostics" sw
 Run `npm --prefix Backend run demo:status` in a second Terminal tab while the local simulator services are running. It reports LiveKit’s room, participant and active microphone track counts. During a call the Debug screens show received WebRTC packets. After hangup and cleanup, check for zero rooms, participants and active microphones.
 
 ## Accessibility checks
+
+For first-run setup, use a new disposable simulator and the [designated fresh run](pairing.md#run-the-checks). A normal shared run can skip setup only after it positively identifies an enrolled installation. The designated run must see the secure setup field. The pairing screen has its own synthetic UI tests in Debug and Release.
 
 Set `JOHN_SIMULATOR_ID` to the booted simulator’s ID as in [the Swift test command](#backend-and-swift-tests). Run the following on an enrolled, idle simulator with its local approval service running. The first check audits contrast, clipped text and hit regions at the simulator’s current text size and confirms the app stays in portrait when the simulator rotates. The second opens the Debug trace at maximum Dynamic Type and checks the call and trace buttons in both device orientations. Separately verify VoiceOver reading order, reduced transparency and the controls during a call on hardware.
 

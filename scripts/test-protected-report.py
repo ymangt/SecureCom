@@ -37,7 +37,7 @@ def tests(source, group):
         first, inventory = root/"11.log", root/"results.sha256"
         original, manifest = first.read_text(), inventory.read_text()
 
-        def reject(reason, changed, update=True, path=first):
+        def reject(reason, changed, update=True, path=first, expected=None):
             before = path.read_text()
             if changed == before:
                 raise AssertionError("Missing test case for " + reason)
@@ -48,7 +48,9 @@ def tests(source, group):
                                                        sha256(changed.encode()).hexdigest()))
             try:
                 read(root, group)
-            except SystemExit:
+            except SystemExit as error:
+                if expected and str(error) != "Incomplete protected audio evidence for " + expected:
+                    raise AssertionError(f"{reason} reached an unrelated check: {error}") from error
                 print("Rejected", group, reason)
             else:
                 raise AssertionError("Incorrectly accepted " + reason)
@@ -59,10 +61,10 @@ def tests(source, group):
         def record(prefix):
             return next(line for line in original.splitlines() if line.startswith(prefix))
 
-        def change(reason, prefix, replacement):
+        def change(reason, prefix, replacement, expected=None):
             line = record(prefix)
             changed = replacement(line)
-            reject(reason, original.replace(line+"\n", changed+"\n" if changed else "", 1))
+            reject(reason, original.replace(line+"\n", changed+"\n" if changed else "", 1), expected=expected)
 
         inputs = root/"inputs.sha256"
         previous = inputs.read_text()
@@ -76,7 +78,16 @@ def tests(source, group):
         prefix = "duplex "+first_mode+" "
         change("wrong role", prefix, lambda s:s.replace(" 1 1 ", " 2 1 ", 1))
         change("missing verdict", prefix, lambda s:"")
-        change("repeated verdict", prefix, lambda s:s+"\n"+s)
+        # An extra refusal does not consume marker or observer rows. A second
+        # observer duplex needs its matching ledger and any generation markers.
+        if group in {"direct","package","sdk"}:
+            mode = "quick-reconnect" if group=="sdk" else "denied"
+            change("repeated verdict", "refusal "+mode+" ", lambda s:s+"\n"+s, mode+" extra verdict")
+        else:
+            start = record(("audit" if group=="observed" else "external")+" smoke ")
+            end = record("duplex smoke ")
+            reject("repeated verdict", original.replace(end+"\n",end+"\n"+start+"\n"+end+"\n",1),
+                   expected="smoke extra verdict")
 
         def terminal(line, slot, field, value):
             fixed, data = line.split("[",1)
@@ -101,6 +112,10 @@ def tests(source, group):
             change("missing stop after interruption", "stopped interrupt", lambda s:"")
             change("missing owner verdict", "owner disposal ", lambda s:"")
         if group in {"package","direct"}:
+            change("wrong order cause", "refusal out-of-order ", lambda s:s.replace("-recovery","-grant"),
+                   "out-of-order refusal")
+            change("wrong reuse cause", "refusal repeated-token ", lambda s:s.replace("-grant","-recovery"),
+                   "repeated-token refusal")
             change("missing refusal", "refusal withhold-accepting ", lambda s:"")
             change("missing peer", "refusal replacement 2 ", lambda s:"")
             change("wrong cause", "refusal denied ", lambda s:s.replace("-grant","-progress"))
@@ -108,6 +123,17 @@ def tests(source, group):
             change("slow cancellation", "interrupted overlap ", lambda s:"interrupted overlap 1600 ms")
             change("missing success", "duplex delay-ready ", lambda s:"")
         if group in {"observed","external"}:
+            def one_probe(line):
+                tag, mode, data = line.split(" ",2)
+                result = json.loads(data)
+                row = result["totals"][0]
+                assert row["g"] == 1 and result["totals"][-1]["g"] == 2
+                row["inserted"] = row["received"] - 1
+                if group == "observed":
+                    row["withheld"] = 1
+                return f"{tag} {mode} "+json.dumps(result)
+            change("one probe in first generation", ("audit" if group=="observed" else "external")+" recover ",
+                   one_probe, "probe coverage")
             _, _, raw = original.splitlines()[0].split(" ",2)
             fields = ["encoded", "received", "inserted", "slot", "g"]
             if group == "observed":

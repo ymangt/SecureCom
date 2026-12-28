@@ -20,8 +20,10 @@
     "graphSHA256": "cd007c81c82d8037f71f3527eacc1a86e5e3328edaad287e53887872b0a539da"
   },
   "recipes": [
-    "SecureCom.xcodeproj/project.xcproj",
-    "SecureCom.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcproj",
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/xcshareddata/xcschemes/ProtectedSDK.xcscheme",
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "Vendor/ProtectedSDK/Sources/Host.swift",
     "Vendor/dependencies.json",
     "scripts/build-peer-tls.sh",
     "scripts/build-protected-call.sh",
@@ -30,22 +32,23 @@
     "scripts/build-protected-rtc.sh",
     "scripts/build-protected-sdk.sh",
     "scripts/package-protected-call.sh",
+    "scripts/sdk-dependencies.mjs",
     "scripts/sync-protected-rtc.sh",
     "scripts/verify-protected-abi.py",
     "scripts/verify-protected-source.py"
   ],
-  "inputSHA256": "8b5a9590a89b7de6331bd9a59c30a5cca2ccf0d3c8a6156c671abce8765c2fce",
-  "exports": 130,
-  "exportSHA256": "c48b513a9a6b4f6511e59989144906cff40b940eca207ae2baffbfca7a8b58e4",
+  "inputSHA256": "4970202ab58ac72b1713771f08786d8f3aa5cc8542717f1535a9a1cdd3301dc7",
+  "exports": 136,
+  "exportSHA256": "9e0d29291b0f0228af40b4d43e46e09ed018c9dc449387b3718af50703e6a513",
   "binaries": {
     "LiveKitWebRTC": {
       "iphoneos": "95a9d58a98ea1ba495b723ad0ae7638ee8f5c38740edeb78f461b91e204bcea2",
       "iphonesimulator": "32091b6097ce8e8d98db6d3356ddce89cd8c0089498a7fd8ea3cf103f29aae76"
     },
     "SecureMedia": {
-      "iphoneos": "6dd8434765f5b455f8fef082d97da6fb7c748c6251379b2203c41a05abd7908f",
-      "iphonesimulator": "2feb972f2df9bce01cb240850066d2941edea7fb08fc799644c5aa85bf98dcbb"
+      "iphoneos": "809a09190489c11aa110b36046578ad199f92b79da85d363db76d2022e049951",
+      "iphonesimulator": "89d84db68918dfd282f309e3241a8a44285490518052fcc4c504d496394b7398"
     }
   },
-  "distributionSHA256": "ee1723b943633a29ff483dfe29efb70b26eeefd5be300bbf2fcc778fb7fb43be"
+  "distributionSHA256": "7f92c1cb3d7ccfeeccb457f64c0ad3b1e1ffeb9ed5999e900dd6808f94d2ae90"
 }

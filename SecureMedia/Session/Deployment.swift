@@ -16,12 +16,26 @@ enum Deployment {
     }
 
     static func accepts(approval: String, media: String) -> Bool {
-        guard canonical(approval,scheme:"https") else { return false }
         #if targetEnvironment(simulator)
-        guard let port = URL(string:media)?.port, (1024...65535).contains(port) else { return false }
-        return media == "ws://127.0.0.1:\(port)"
+        func loopback(_ origin: String, _ scheme: String) -> Bool {
+            guard origin.utf8.count <= 24, let port = URLComponents(string:origin)?.port,
+                  (1024...65535).contains(port) else { return false }
+            return origin.utf8.elementsEqual("\(scheme)://127.0.0.1:\(port)".utf8)
+        }
+        return loopback(approval,"http") && loopback(media,"ws")
         #else
+        guard canonical(approval,scheme:"https"), let port = URL(string:approval)?.port, port > 1023
+        else { return false }
         return canonical(media,scheme:"wss")
+        #endif
+    }
+
+    static func matches(_ value: String, expected: String) -> Bool {
+        if value.utf8.elementsEqual(expected.utf8) { return true }
+        #if targetEnvironment(simulator)
+        return value.utf8.elementsEqual(expected.replacingOccurrences(of:"127.0.0.1",with:"localhost").utf8)
+        #else
+        return false
         #endif
     }
 }

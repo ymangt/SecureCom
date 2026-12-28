@@ -1,5 +1,7 @@
 # SecureCom
 
+> **v0.5 development branch · Phase 2.2.** The [approval service](docs/approval-service.md) now requires `sc3`. The installed app still sends the earlier call requests. Enrollment and exact-call End remain available, but this combination cannot start a call. Only the isolated package consumer reaches bilateral ACCEPT here, with audio off. The screenshots, live-call steps and measurements below describe v0.4.0.
+
 **Both phones must approve the same call before either microphone starts.** SecureCom is a SwiftUI prototype for two-person audio calls. A Node.js service verifies a digital signature from each enrolled phone before granting access to a LiveKit room.
 
 **v0.4.0 · Local simulators only.** Approvals use post-quantum signatures. WebRTC encrypts audio between each phone and LiveKit. The server can access the audio. Calls are **not end-to-end encrypted**.
@@ -119,6 +121,8 @@ Each bar starts at final approval. The chart uses internal app events. The Mac s
 [Matched trial data](docs/release-renewal-trials.csv) · [Force-quit recovery](docs/release-renewal-benchmark.md) · [Synchronization and audio changes](docs/diagnostics-performance-followup.md)
 
 ## Run locally
+
+On the development branch, use the [isolated service checks](docs/approval-service.md#reproduce-the-checks). The following live-call walkthrough requires a matching v0.4.0 app and backend.
 
 Use Xcode 27.2 or later and two iPhone simulators on iOS 27 or later. [Verify the local LiveKit server](docs/livekit-server.md) first.
 

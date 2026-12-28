@@ -48,6 +48,8 @@ def verify(work):
     out = package / "Distribution"
     require(out.is_dir() and not out.is_symlink(), "distribution")
     names = ("SecureMedia", "LiveKitWebRTC", "RustLiveKitFFI")
+    for name in names:
+        require((out/(name+".xcframework")).is_dir(), "missing "+name)
     require({p.name for p in out.iterdir()} == {"Notices", *(n+".xcframework" for n in names)}, "top level")
     require({p.name for p in (out / "Notices").iterdir()} == NOTICES, "third-party notices")
     entries = []
@@ -57,9 +59,13 @@ def verify(work):
             continue
         require(path.is_file(), "non-file")
         data = path.read_bytes()
+        require(data and not any(value in data for value in FORBIDDEN), "fixture isolation")
         if path.name == "SecureMedia":
             audio_only(data)
-        require(data and not any(value in data for value in FORBIDDEN), "fixture isolation")
+        if path.name in ("SecureMedia", "LiveKitWebRTC"):
+            require(INSTALL in data and ATTACH in data, path.name+" mandatory registration")
+            sdk = "iphonesimulator" if "ios-arm64-simulator" in path.parts else "iphoneos"
+            require(sha256(data).hexdigest() == PINS["binaries"][path.name][sdk], path.name+" binary")
         require(str(ROOT).encode() not in data and b"/private/var/folders/" not in data, "workspace path")
         # The already pinned upstream Rust binaries contain vendor build paths.
         if path.name != "RustLiveKitFFI":
@@ -93,9 +99,7 @@ def verify(work):
                 locked = VENDOR["frameworks"]["livekit-ffi-xcframework"]["binarySHA256"][variant]
                 require(digest(binary) == locked, name+" binary")
                 continue
-            require(digest(binary) == PINS["binaries"][name][sdk], name+" binary")
             raw = binary.read_bytes()
-            require(INSTALL in raw and ATTACH in raw, name+" mandatory registration")
             if name == "LiveKitWebRTC":
                 require(digest(binary) == digest(work / "rtc" / sdk / fw.name / name), name+" build")
                 continue
@@ -107,6 +111,7 @@ def verify(work):
             api, = (fw / "Modules/SecureMedia.swiftmodule").glob("*.swiftinterface")
             public = api.read_text()
             require("public actor ProtectedAudioCall" in public and "public struct CallConsent" in public
+                    and "public struct CallDescriptor" in public and public.count("public func approval(") == 1
                     and "public struct MediaGrant" in public, "consumer interface")
             require(all(x not in public for x in ("LiveKit", "CProtectedMedia", "SCPeer",
                         "sc_install", "SCProtectedGate", "OpenSSL", "sc_sframe")), "private imports")

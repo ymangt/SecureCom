@@ -77,7 +77,8 @@ function endpoint(slot,initiator) {
     return {proc,finished,write,read,bytes};
 }
 
-export async function records(peers,id,initiator,first,window,setTime,origin='wss://media.invalid') {
+export async function records(peers,id,initiator,first,window,setTime,mediaPort=7880,approvalPort=8787) {
+    check([mediaPort,approvalPort].every(n=>Number.isInteger(n) && n>=1024 && n<=65535),'fixture ports');
     const devices=await Promise.all(peers.map(p=>p.bytes(1952)));
     const spkis=await Promise.all(peers.map(p=>p.bytes(1974)));
     const approvalStarted=performance.now();
@@ -87,7 +88,7 @@ export async function records(peers,id,initiator,first,window,setTime,origin='ws
         check(spki.subarray(0,22).equals(der) &&
             publicKey(spki.subarray(22)).export({type:'spki',format:'der'}).equals(spki),'SPKI');
     }
-    const domain=concat(field('https://approval.invalid'),field(origin));
+    const domain=concat(field('http://127.0.0.1:'+approvalPort),field('ws://127.0.0.1:'+mediaPort));
     const context=hash(field('SecureCom call v3'),[0,Number(suite)],field(domain),uuid(id),[initiator],
         ...devices.map((d,i)=>concat([i+1],hash(d),uuid('00000000-0000-4000-8000-00000000000'+(i+1)))),
         field('securecom-'+id));
@@ -115,6 +116,7 @@ export async function records(peers,id,initiator,first,window,setTime,origin='ws
         const p=peers[i];
         for(const input of [...published,id,compared,...devices,...spkis]) p.write(input);
         const {challengeID,message}=approvals[i];
+        p.write(message);
         check((await p.bytes(32)).equals(context)
             && (await p.bytes(224)).equals(message),'approval bytes');
         const sig=await p.bytes(3309);

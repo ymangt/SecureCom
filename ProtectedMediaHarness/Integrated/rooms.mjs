@@ -34,6 +34,7 @@ const barriers='confirming accepting accepted matching tracking binding arming p
 const disturbances=['withhold','tamper','delay'].flatMap(action=>barriers.map(stage=>action+'-'+stage));
 const standard=[
     'smoke','recover','defer','fragment','alert','truncated','altered','denied','expired','stale',
+    'no-foreground','no-intent','no-presence',
     'stale-activate','denied-activate','expired-activate','wrong-activate','late-denied-activate',
     'expired-release','late-denied-release','expired-renew','wrong-order','stale-release','denied-release','wrong-session','delayed-release','expiry','renew',
     'stale-renew','deny-renew','long-renew','eof','revoke','repeated-token','close','out-of-order',
@@ -53,6 +54,7 @@ const serverPath=resolve('Backend/private/bin/livekit-server');
 check(createHash('sha256').update(readFileSync(serverPath)).digest('hex')===
     'ab94922d3e452d7fec79e44ebfa9d84d77e3fdcf1b4326d57e4b15eccca4f94c','server pin');
 const port=randomInt(30000,39000), url='ws://127.0.0.1:'+port;
+const approvalPort=randomInt(20000,29000);
 const apiKey=randomBytes(12).toString('hex'), apiSecret=randomBytes(32).toString('hex');
 const testServer=external?resolve(work,'receipts/receipt-server'):resolve('build/Phase1B/mandatory/receipt-server');
 const recordsSFU=[],headers=[];
@@ -130,7 +132,8 @@ async function signaling(mode) {
 
 function endpoint(slot,initiator,target) {
     const program=slot===3?resolve(work,'protected-client'):binary;
-    const proc=spawn('xcrun',['simctl','spawn',id,program,String(slot),String(initiator),String(target)],{timeout:48000});
+    check([target,approvalPort].every(n=>Number.isInteger(n) && n>=1024 && n<=65535),'fixture ports');
+    const proc=spawn('xcrun',['simctl','spawn',id,program,String(slot),String(initiator),String(target),String(approvalPort)],{timeout:48000});
     children.add(proc);
     proc.stdin.on('error',()=>{});
     proc.stderr.resume();
@@ -238,7 +241,7 @@ async function trial(mode,initiator,first) {
     let intercepted=false;
     let step='credentials';
     try {
-        await records(peers,call,initiator,first,window,(t,start)=>{now=t;if(start)since=performance.now();},'ws://127.0.0.1:'+signal.port);
+        await records(peers,call,initiator,first,window,(t,start)=>{now=t;if(start)since=performance.now();},signal.port,approvalPort);
         const lanes=[window.lane(1),window.lane(2)];
         async function send(i,cmd,fields) {
             const result=await peers[i].command(cmd,fields);
@@ -373,9 +376,10 @@ async function trial(mode,initiator,first) {
             }
             return await exitPeer(lead);
         }
-        if(['denied','expired','stale','wrong-order'].includes(mode)) {
+        if(['denied','expired','stale','wrong-order','no-foreground','no-intent','no-presence'].includes(mode)) {
             const fields={token:tokens[lead].token};
             if(mode==='denied') fields.deny=true;
+            if(mode.startsWith('no-')) fields[mode.slice(3)]=false;
             if(mode==='expired') fields.lifetime=0;
             if(mode==='stale') fields.stale=true;
             await refuse(lead,mode==='wrong-order'?'activate':'grant',fields,
@@ -389,10 +393,13 @@ async function trial(mode,initiator,first) {
             await sleep(150);
             await send(other,'grant',{token:tokens[other].token});
         } else await both('grant',i=>({token:tokens[i].token}));
+        let activated=0;
         async function activate() {
             step='protected silence';
             await waitFor('refreshing');
-            check(output.every(o=>o.probes>=2 && o.sent>=2 && !o.inserted),'invalid probes');
+            activated++;
+            check(output.length===2 && output.every(o=>o.generation===activated &&
+                Number.isSafeInteger(o.probes) && o.probes>=2 && o.sent>=2 && !o.inserted),'invalid probes');
             step='activation';
             if(mode.endsWith('-activate')) {
                 const fields={stale:mode==='stale-activate',deny:mode.endsWith('denied-activate')};
@@ -646,8 +653,15 @@ async function trial(mode,initiator,first) {
             if(['close','pause'].includes(mode)) return await closeOverTLS();
             if(mode==='repeated-token'||mode==='out-of-order') {
                 const i=mode==='repeated-token'?lead:other;
-                const token=i===lead?tokens[i].token:(await media.issue(call,identities[i])).token;
-                await refuse(i,'replace',{token},[i===lead?'grant':'recovery','grant']);
+                let token=tokens[i].token;
+                if(i===other) {
+                    // JWT timestamps are whole seconds. Issue in a later second
+                    // so credential reuse cannot mask the ordering check.
+                    await sleep(1001);
+                    token=(await media.issue(call,identities[i])).token;
+                    check(token!==tokens[i].token,'reused token');
+                }
+                await refuse(i,'replace',{token},[i===lead?'grant':'recovery']);
                 return await exitPeer(1-i);
             }
             for(const i of [lead,other]) {
@@ -693,6 +707,7 @@ async function trial(mode,initiator,first) {
             }
             console.log('external',mode,JSON.stringify(result));
             check(result.totals.every(row=>row.unobservedAtClose===0),'downstream gap');
+            check(result.totals.every(row=>row.received>=row.inserted+2),'invalid probes');
         }
         if(observed) {
             await sleep(210);
@@ -700,6 +715,7 @@ async function trial(mode,initiator,first) {
                 Buffer.concat(headers.splice(0)),output[0].generation);
             console.log('audit',mode,JSON.stringify(result));
             for(const row of result.totals) {
+                check(row.withheld>=2,'invalid probes');
                 if(process.env.SC_ABRUPT!=='1') check(row.heldAtSource>0,'missing ledger');
                 const final=output[row.slot-1];
                 if(row.g===final.generation) check(row.encoded===final.encoded &&

@@ -35,5 +35,20 @@ for profile in 0002 0001; do
         ProtectedMediaHarness/ConsentTests.swift -o "$dest/check-$profile"
     xcrun simctl spawn "$id" "$dest/check-$profile"
 done
+# Link the real pairing, wire and approval code with the public package only.
+# No private package sources, call controller, room SDK or fixture signer.
+client=(SecureCom/{CallDeployment,CallState,DeploymentPolicy,DeviceIdentity,VerifiedPeerStore,PeerVerification,ApprovalAuthorization,ServiceJSON,ServiceCodec,ServiceView,ServiceRecords,ServiceTransport}.swift)
+xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios27.0-simulator \
+    -swift-version 6 -default-isolation MainActor -warnings-as-errors -parse-as-library -O -whole-module-optimization \
+    -module-cache-path "$dest/cache" -F "$dest/Distribution/SecureMedia.xcframework/ios-arm64-simulator" \
+    -framework SecureMedia "${flags[@]}" "${client[@]}" \
+    ProtectedMediaHarness/ApprovalConsumer.swift -o "$dest/check-approval"
+otool -L "$dest/check-approval" > "$dest/links.txt"
+grep -Fq '@rpath/SecureMedia.framework/SecureMedia' "$dest/links.txt"
+if grep -Eq 'LiveKit|CProtectedMedia' "$dest/links.txt"; then exit 1; fi
+bash scripts/node.sh scripts/test-protected-approval.mjs "$id" "$dest/check-approval"
+bash scripts/node.sh scripts/test-protected-approval.mjs "$id" "$dest/check-approval" --service
 shasum -a 256 "$zip" "$dest"/check-* ProtectedMediaHarness/ConsentTests.swift \
+    "${client[@]}" ProtectedMediaHarness/ApprovalConsumer.swift \
+    scripts/{test-protected-approval,service-approval-fixture}.mjs Backend/{server,approval-v3,call-relay,diagnostics,evidence,phone-policy}.mjs \
     SecureMedia/Approval/*.swift scripts/{archive-protected-call.py,test-protected-consent.sh} >"$dest/inputs.sha256"

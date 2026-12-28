@@ -11,7 +11,7 @@ testdir="$work/sdk-tests"
 mkdir -p "$testdir"
 p="$testdir/DD/Build/Products/Release-$sdk"
 maps="$testdir/DD/Build/Intermediates.noindex/GeneratedModuleMaps-$sdk"
-xcodebuild -project "$work/sdk/SecureCom.xcodeproj" -scheme LiveKit -configuration Release \
+xcodebuild -project "$work/sdk/Vendor/ProtectedSDK/ProtectedSDK.xcodeproj" -scheme ProtectedSDK -configuration Release \
     -destination 'generic/platform=iOS Simulator' -derivedDataPath "$testdir/DD" -disableAutomaticPackageResolution \
     -skipPackageUpdates ARCHS=arm64 ENABLE_TESTABILITY=YES CODE_SIGNING_ALLOWED=NO build >"$testdir/build.log" 2>&1 || {
     grep -m 12 -E 'failed|error:' "$testdir/build.log" | cut -c1-320
