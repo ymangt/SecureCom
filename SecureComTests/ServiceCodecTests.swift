@@ -164,7 +164,7 @@ final class ServiceCodecTests: XCTestCase {
         guard case .view(let base) = try decode(authorized) else { return XCTFail() }
         XCTAssertEqual(base.acceptedSlots, [1,2])
         XCTAssertEqual(base.state.audioLeaseRemainingMs, 35000)
-        let current = #"{"audioSessionCurrent":true,"audioLeaseRenewed":true,"missingAudio":["Mark"],"#
+        let current = #"{"audioSessionCurrent":true,"audioLeaseRenewed":true,"audioPresenceReady":false,"missingAudio":["Mark"],"#
         let fields = #""recoveryID":"\#(recovery)","awaitingAudio":["Mark"],"#
         let renewing = current + fields + authorized.dropFirst()
         let read = V3Request.state(callID: call, session: session)
@@ -181,9 +181,22 @@ final class ServiceCodecTests: XCTestCase {
         XCTAssertEqual(view.state.awaitingAudio, ["Mark"])
         XCTAssertEqual(view.state.missingAudio, ["Mark"])
         XCTAssertEqual(view.state.audioSessionCurrent, true)
+        XCTAssertEqual(view.audioPresenceReady, false)
         XCTAssertEqual(view.state.audioLeaseRenewed, true)
         let unrenewed = renewing.replacingOccurrences(of: "\"audioLeaseRenewed\":true", with: "\"audioLeaseRenewed\":false")
         XCTAssertNoThrow(try decode(unrenewed, for: read))
+        let present = #"{"audioSessionCurrent":true,"audioLeaseRenewed":false,"audioPresenceReady":true,"# + authorized.dropFirst()
+        guard case .view(let held) = try decode(present, for: read) else { return XCTFail() }
+        XCTAssertEqual(held.audioPresenceReady, true)
+        XCTAssertNil(base.audioPresenceReady)
+        XCTAssertThrowsError(try decode(present))
+        for (from, to) in [(#""audioPresenceReady":true,"#, ""),
+                           (#""audioPresenceReady":true"#, #""audioPresenceReady":1"#),
+                           (#""audioSessionCurrent":true"#, #""audioSessionCurrent":false"#)] {
+            XCTAssertThrowsError(try decode(present.replacingOccurrences(of: from, with: to), for: read))
+        }
+        XCTAssertThrowsError(try decode(unrenewed.replacingOccurrences(of: #""audioPresenceReady":false"#,
+                                                                      with: #""audioPresenceReady":true"#), for: read))
         for (from, to) in [(recovery, session), (recovery, john), (recovery, challenge),
                            ("[1,2]", "[2,1]"), ("[1,2]", "[1,1]"), ("35000", "35001"), ("35000", "0"),
                            ("[\"Mark\"]", "[\"Mark\",\"Mark\"]"), ("[\"Mark\"]", "[\"Unknown\"]"),

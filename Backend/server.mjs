@@ -58,6 +58,14 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     // and UI inactivity. Losing one is a reason to park the other mic, never
     // a grant, lease renewal, or proof that the user deliberately hung up.
     const presence = new Map();
+    // A token creates an entry before the phone opens its presence request.
+    // Only a held request counts for initial admission, even during grace.
+    function bothListening(current) {
+        return participants.every(user => {
+            const link = presence.get(user);
+            return link?.call === current && typeof link.finish === 'function';
+        });
+    }
     function retirePresence(user) {
         const entry = presence.get(user);
         if (!entry) return;
@@ -76,7 +84,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             call.ended || !approvedByBoth(call) || link.finish) return res.writeHead(409).end();
 
         clearTimeout(link.grace);
-        if (call.missing.delete(user)) invalidate();
+        const returned = call.missing.delete(user);
         const lost = () => {
             if (presence.get(user) !== link || stopping || link.call !== call || call.ended || link.finish) return;
             call.missing.add(user);
@@ -100,6 +108,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         timer.unref();
         link.finish = finish;
         res.once('close',closed);
+        if (returned || bothListening(call)) invalidate();
     }
     function invalidate() {
         cursor = randomUUID();
@@ -473,7 +482,8 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             event?.('audioRenewed',{slot:slot(user),call:owner(call)});
             if (recovery?.pending.delete(user)) invalidate();
         }
-        return Object.assign(view(call,at), {audioSessionCurrent:currentSession,audioLeaseRenewed:renew});
+        return Object.assign(view(call,at), {audioSessionCurrent:currentSession,audioLeaseRenewed:renew,
+            audioPresenceReady:currentSession && !call.missing.size && bothListening(call)});
     }
 
     function challengeFor(current, user, spki, at, event) {

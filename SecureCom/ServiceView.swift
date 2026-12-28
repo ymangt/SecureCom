@@ -6,6 +6,9 @@ nonisolated struct V3View {
     let state: CallState
     let descriptor: V3Descriptor?
     let acceptedSlots: [UInt8]
+    // Only a session-scoped reply can establish this. Never cache it in
+    // the observable UI state or infer it from an empty missingAudio list.
+    private(set) var audioPresenceReady: Bool?
 
     init(fields: inout WireFields, callID: String?, request: V3Request) throws {
         var state = CallState()
@@ -74,6 +77,10 @@ nonisolated struct V3View {
                 if case .state(_, let session?, let renew, let expected) = request {
                     let current = try fields.take("audioSessionCurrent").flag()
                     let renewed = try fields.take("audioLeaseRenewed").flag()
+                    let listening = try fields.take("audioPresenceReady").flag()
+                    guard !listening || (current && state.missingAudio?.isEmpty != false)
+                    else { throw V3Error.invalid }
+                    audioPresenceReady = listening
                     try V3Codec.distinct(callID, frozen.participants[0], frozen.participants[1], session, state.recoveryID)
                     guard !renewed || (current && renew && state.recoveryID == expected)
                     else { throw V3Error.invalid }

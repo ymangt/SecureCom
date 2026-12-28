@@ -664,6 +664,49 @@ test('aborted HTTP pull frees its lane, retries deliver unchanged, traffic canno
     assert.ok(await s.diagnostics.close());
 });
 
+test('session reads require both live presence requests before initial media admission', async t => {
+    const s=await service(t,{media:fakeMedia()});
+    await s.both();
+    const base=await s.listen();
+    const callID=await s.pair();
+    const tokens=await Promise.all([s.token(0,callID),s.token(1,callID)]);
+    const read=(i,session=tokens[i].presenceID)=>s.submit(i,'state',{callID,audioSession:session});
+    const listen=(i,signal)=>fetch(base+'/presence',{method:'POST',
+        headers:{authorization:s.auth(i),'x-sc-presence':tokens[i].presenceID},signal});
+    const initial=await read(0);
+    assert.equal(initial.audioSessionCurrent,true);
+    assert.equal(initial.audioPresenceReady,false);
+    assert.equal(initial.missingAudio,undefined);
+    assert.equal((await s.submit(0,'state',{callID})).audioPresenceReady,undefined);
+    const first=listen(0,AbortSignal.timeout(5000));
+    await observe(()=>s.activity().presence===1);
+    assert.equal((await read(0)).audioPresenceReady,false);
+    const before=await s.post(0,'state',{callID,audioSession:tokens[0].presenceID});
+    await before.body.cancel();
+    const watch=fetch(base+'/changes',{method:'POST',
+        headers:{authorization:s.auth(0),'x-sc-version':before.headers.get('x-sc-version')},
+        signal:AbortSignal.timeout(4000)});
+    await observe(()=>s.activity().watchers===1);
+    const controller=new AbortController();
+    const second=assert.rejects(listen(1,controller.signal),{name:'AbortError'});
+    await observe(()=>s.activity().presence===2);
+    assert.equal((await watch).status,204);
+    for (const i of [0,1]) {
+        const current=await read(i);
+        assert.equal(current.audioPresenceReady,true);
+        assert.equal(current.audioLeaseRenewed,false);
+        const crossed=await read(i,tokens[1-i].presenceID);
+        assert.equal(crossed.audioSessionCurrent,false);
+        assert.equal(crossed.audioPresenceReady,false);
+    }
+    controller.abort();
+    await second;
+    await observe(()=>s.activity().presence===1);
+    assert.equal((await read(0)).audioPresenceReady,false);
+    await s.submit(0,'hangup',{callID});
+    assert.equal((await first).status,409);
+});
+
 test('service stop closes relay, waiters and presence before a provider can finish',async t=>{
     const entered=Promise.withResolvers(), finish=Promise.withResolvers();
     const s=await service(t,{media:fakeMedia({async end(){entered.resolve();return finish.promise;}})});
