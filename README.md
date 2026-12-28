@@ -1,10 +1,14 @@
 # SecureCom
 
-> **v0.5 development branch · Phase 2.2.** The [approval service](docs/approval-service.md) now requires `sc3`. The installed app still sends the earlier call requests. Enrollment and exact-call End remain available, but this combination cannot start a call. Only the isolated package consumer reaches bilateral ACCEPT here, with audio off. The screenshots, live-call steps and measurements below describe v0.4.0.
+**v0.5 development · Phase 2.3** · SecureCom is a two-person SwiftUI calling prototype. Both phones compare their installation keys, sign the same call context and verify each other’s acceptance over a private peer connection. The app displays **Peer acceptance verified** and **Microphone off · Audio unavailable**. Both people must see the first message for a successful two-sided check.
 
-**Both phones must approve the same call before either microphone starts.** SecureCom is a SwiftUI prototype for two-person audio calls. A Node.js service verifies a digital signature from each enrolled phone before granting access to a LiveKit room.
+[Run the current app](#run-locally) · [Compare phones](docs/pairing.md) · [Approval and relay](docs/approval-service.md) · [Test the integration](docs/testing.md)
 
-**v0.4.0 · Local simulators only.** Approvals use post-quantum signatures. WebRTC encrypts audio between each phone and LiveKit. The server can access the audio. Calls are **not end-to-end encrypted**.
+Audio will be enabled separately in Phase 3. The current app never requests microphone access, joins a LiveKit room or sends audio. The [protected audio tests](docs/protected-audio.md) use generated signals in separate processes.
+
+## Earlier release · v0.4.0
+
+The following screenshots, call flow, security design and performance results describe the last audio-capable release on local simulators. In v0.4.0, post-quantum signatures authorized calls and WebRTC encrypted each connection to LiveKit. The server could access the audio.
 
 [How it works](#how-it-works) · [Security design](#security-design) · [Performance](#performance-engineering) · [Run locally](#run-locally) · [Verification](#verification)
 
@@ -122,31 +126,21 @@ Each bar starts at final approval. The chart uses internal app events. The Mac s
 
 ## Run locally
 
-On the development branch, use the [isolated service checks](docs/approval-service.md#reproduce-the-checks). The following live-call walkthrough requires a matching v0.4.0 app and backend.
+Use the [simulator setup guide](docs/simulator-setup.md) to install the pinned tools and [prepare the reviewed SecureMedia archive](docs/approval-service.md#prepare-the-app). The archive is private. A source checkout alone cannot build the iOS app.
 
-Use Xcode 27.2 or later and two iPhone simulators on iOS 27 or later. [Verify the local LiveKit server](docs/livekit-server.md) first.
+1. Finish any older calls and update both apps, the [service](docs/approval-service.md) and the Mac helper together. Keep both installations and their original enrollment profile.
+2. Enroll new devices, then compare all 16 groups through an independent trusted channel. Confirm only if every group matches on both devices.
+3. Start a call and approve on each phone. Check **Peer acceptance verified** and **Microphone off** on both. Tap **End Call** on either phone, or let the unrenewed approval expire. Both should show **Approvals revoked** and **Locked**.
 
-**Already enrolled?** Keep both installations and [use their original profile](docs/simulator-setup.md#pick-the-enrollment-profile). Update both apps and the backend together.
-
-For a new pair, run these commands from the repository root. Leave Terminal open.
-
-```sh
-bash scripts/install-node.sh
-bash scripts/node.sh npm --prefix Backend ci --ignore-scripts
-bash scripts/node.sh npm --prefix Backend start
-```
-
-1. [Install **Standard Release** on both simulators](docs/simulator-setup.md#install-securecom-and-make-a-call) to see the call screen shown above. Enroll John and Mark with their private setup codes.
-2. Allow microphone access. Start a call and approve on just one phone. The room should stay locked.
-3. Approve on the other phone. Check for **Live** on both, then tap **Hang Up**. Both phones should show the room locked and the microphone off.
+To run the same checks with temporary devices, follow [the paired test instructions](docs/testing.md#two-simulator-smoke-test).
 
 ## Verification
 
-[SecureCom Diagnostics](docs/diagnostics.md) aligns both phones’ events with backend decisions on the Mac without recording audio. Standard Release allows only external observations of the phones. Release with Diagnostics adds signature verification, packet progress and microphone shutdown events.
+[SecureCom Diagnostics](docs/diagnostics.md) aligns call events from both phones with backend decisions without recording audio. The [reader guide](docs/reviewer.md#reading-v2) explains how to tell a service approval from verified peer acceptance. Standard Release supports external observations only.
 
 [Compare two reports](docs/images/diagnostics-compare.png) · [Explore a synthetic report](docs/diagnostic-report-example/Report.md) · [Review evidence](docs/reviewer.md) · [Test procedures](docs/testing.md)
 
-### Project status
+### v0.4.0 verification history
 
 All seven builds and [four targeted simulator calls](docs/release-v0.4.md#four-targeted-calls) passed, including two recoveries after force quit. All 40 calls in a separate simulator reliability run also passed. [Physical iPhone tests](docs/diagnostics-hardware.md) still need to confirm signing, microphone cutoff and audible speech in both directions.
 

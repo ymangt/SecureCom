@@ -1,5 +1,7 @@
 # From enrollment to hangup
 
+> This page describes the v0.4 audio lifecycle. The [v0.5 development app](approval-service.md) verifies peer acceptance and keeps audio off. See [the current simulator procedure](simulator-setup.md#make-a-call).
+
 [SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Verification](testing.md)
 
 ## Call decisions

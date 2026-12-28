@@ -25,7 +25,11 @@ export function parse(raw, warnings) {
     const events = [];
     for (const line of lines) {
         check(line.length < 2048);
-        const e = JSON.parse(line);
+        // A JSON syntax error can quote the offending bytes. All callers,
+        // including the embedded collector, get the same bounded error.
+        let e;
+        try { e = JSON.parse(line); }
+        catch { throw Error('Invalid evidence'); }
         check(valid(e) && !line.includes(String.fromCharCode(92)) && line.split(':').length === Object.keys(e).length+1);
         const prev = events.at(-1);
         if (prev) {
@@ -189,6 +193,97 @@ function recordings(frames, events, warnings, parts, notes) {
     return result;
 }
 
+// A local ACCEPT describes one phone's observation. Require a second
+// independent chain through the authenticated service for the same call.
+// This describes the logs only. The device and provider checks are separate.
+function attemptCoverage(files, links, warnings, applications) {
+    const events = files.flat();
+    const ids = new Set(events.filter(e => e.v===2 && e.call &&
+        ['approvalSubmission','recordVerification','handshake','bilateralAccept','audioOff','approved']
+            .includes(e.kind)).map(e=>e.call));
+    const only = values => values.length===1 ? values[0] : undefined;
+    const coverageGap = warnings.some(w=>/sequence gap|unclean|truncated|empty input|drops |missing provenance|missing source|inconsistent participant|conflicting snapshot|contradictory ordering|contradictory response status/.test(w));
+    const forbidden = new Set(['permission','readiness','audioIntent','roomInit','connect','input','publish','engine',
+        'engineWait','engineSwitch','firstPackets','sample','outgoing','incoming','tokenIssue','presence','open','audioRenewed',
+        'roomReady','roomWait','firstProgress','prepare','reconnect']);
+    return [...ids].map(call=>{
+        const rows = events.filter(e=>e.call===call);
+        const server = rows.filter(e=>e.source==='N');
+        const created = only(server.filter(e=>e.kind==='created'));
+        const decisions = server.filter(e=>e.kind==='approved');
+        const grant = only(decisions.filter(e=>e.granted));
+        const revoked = only(server.filter(e=>e.kind==='revoked'));
+        const serverOK = created && grant && revoked && decisions.length===2 && decisions[0].granted===false &&
+            created.seq<decisions[0].seq && decisions[0].seq<grant.seq && grant.seq<revoked.seq &&
+            server.every(e=>e.epoch===grant.epoch) &&
+            server.filter(e=>e.kind==='issued').length===2 && server.filter(e=>e.kind==='consumed').length===2;
+        const media = events.some(e=>(!e.call || e.call===call) && (e.mic || e.live || e.input ||
+            e.running || e.route==='token' || forbidden.has(e.kind)));
+        const endpoints = ['A','B'].map(source=>{
+            const phone = rows.filter(e=>e.source===source);
+            const find = (kind, reason) => only(phone.filter(e=>e.kind===kind && (!reason || e.reason===reason)));
+            const submission = find('approvalSubmission','submitted');
+            const authority = find('authorityResult','confirmed');
+            // The only permitted intermediate result is an uncertain POST
+            // followed by reconciliation of the very same submission.
+            const outcomes = phone.filter(e=>e.kind==='authorityResult');
+            const records = [1,2].map(slot=>only(phone.filter(e=>e.kind==='recordVerification' &&
+                e.slot===slot && e.reason==='success')));
+            const start = find('handshake','started'), confirm = find('handshake','confirmed');
+            const accepts = phone.filter(e=>e.kind==='bilateralAccept');
+            const accept = only(accepts);
+            const stop = find('attemptCanceled');
+            const off = phone.filter(e=>e.kind==='audioOff');
+            const operation = submission?.op;
+            const belongs = e => e && e.epoch===submission?.epoch && e.op===operation;
+            const requests = links.filter(x=>x.linked && x.send.source===source && x.send.call===call &&
+                belongs(x.send) && x.receipt.epoch===grant?.epoch);
+            const decision = only(requests.filter(x=>x.send.route==='approve' && x.group.some(e=>e.kind==='approved')));
+            const slot = decision?.group.find(e=>e.kind==='auth')?.slot;
+            const challenge = only(requests.filter(x=>x.send.route==='challenge' && x.response?.status===200 &&
+                x.group.some(e=>e.kind==='auth' && e.slot===slot)));
+            const issued = challenge?.group.find(e=>e.kind==='issued');
+            const consumed = decision?.group.find(e=>e.kind==='consumed');
+            const applied = event => phone.some(e=>e.epoch===submission?.epoch && applications.get(event)?.has(e) &&
+                (event===grant ? e.granted && e.seq<start?.seq && e.required==='verified' && e.peerRequired==='verified' :
+                    e.ended && e.seq>stop?.seq));
+            const read = requests.filter(x=>x.send.route==='approvalRecord' && x.reply?.status===200 && x.response?.status===200 &&
+                x.group.some(e=>e.kind==='recordServed' && e.slot===slot));
+            const relay = route=>requests.some(x=>x.send.route===route && x.reply?.status===200 &&
+                x.response?.status===200 && start?.seq<x.send.seq && x.response.seq<(accept ?? stop)?.seq &&
+                x.group.some(e=>e.kind==='relay' && e.slot===slot && e.bytes>0 && e.seq>grant?.seq && e.seq<revoked?.seq));
+            const coverage = !!(submission && stop && Number.isSafeInteger(stop.deadline) &&
+                (stop.reason!=='expired' || stop.wall>=stop.deadline) &&
+                [authority, ...outcomes, ...records, start, confirm, stop, ...off].every(belongs) &&
+                (outcomes.length===1 || (outcomes.length===2 && outcomes[0].reason==='unknown' &&
+                    outcomes[1]===authority && decision?.send.seq<outcomes[0].seq)) &&
+                accepts.length<=1 && (!accept || belongs(accept)) && off[0]?.seq<challenge?.send.seq &&
+                issued?.call===call && issued.challenge && issued.challenge===consumed?.challenge &&
+                issued.seq<consumed.seq && issued.deadline===consumed.deadline &&
+                challenge.response.seq<submission.seq && submission.seq<decision?.send.seq &&
+                decision.send.seq<authority.seq && authority.seq<records[0].seq && records[0].seq<records[1].seq &&
+                records[1].seq<start.seq && start.seq<confirm.seq && confirm.seq<stop.seq &&
+                off.some(e=>start.seq<e.seq && e.seq<confirm.seq) &&
+                // Immediate local revocation and then confirmed owner close.
+                off.filter(e=>e.seq>stop.seq).length===2 && applied(grant) && applied(revoked) &&
+                phone.some(e=>e.kind==='render' && e.fresh===true && e.mic===false && e.live===false && e.epoch===stop.epoch &&
+                    e.seq>start.seq && e.seq<stop.seq) &&
+                !phone.some(e=>e.reason==='failure' || e.reason==='denied' || (e.kind==='attemptCanceled' && e.reason==='timeout')) &&
+                read.length===2 && read.every(x=>x.response.seq<records[0].seq) &&
+                relay('relayPull') && relay('relayPush'));
+            const success = !!(coverage && accept && confirm.seq<accept.seq && accept.seq<stop.seq &&
+                off.some(e=>e.seq>accept.seq && e.seq<stop.seq));
+            return {source,slot,coverage,accepted:success,checkpoint:accept && ref(accept),stop:stop && ref(stop)};
+        });
+        const complete = !coverageGap && !!serverOK && endpoints.every(e=>e.coverage) &&
+            new Set(endpoints.map(e=>e.slot)).size===2;
+        const count = endpoints.filter(e=>e.accepted).length;
+        const verdict = media ? 'contradiction' : !complete ? 'incomplete' :
+            count===2 ? 'bilateral' : count===1 ? 'one-sided' : 'unconfirmed';
+        return {call,verdict,off:complete && !media,endpoints};
+    });
+}
+
 export function merge(inputs, annotations = []) {
     const frames = Array.isArray(annotations) ? annotations : annotations.frames ?? [];
     const notes = Array.isArray(annotations) ? [] : annotations.notes ?? [];
@@ -337,7 +432,7 @@ export function merge(inputs, annotations = []) {
             return { source:e.source, epoch:e.epoch, build:e.build, imageUUID:e.imageUUID, version:e.version, mode:e.mode, os:e.os, count:file.length,
                 clean:file.at(-1).kind === 'end', sha256:createHash('sha256').update(encode(file)).digest('hex') };
         }), warnings:warnings.sort() };
-    const applications = new Map();
+    const applications = new Map(), observedApplications = new Map();
     for (const e of all) if (e.kind === 'applied' && e.appliedRequest)
         applications.set(e.appliedRequest, applications.has(e.appliedRequest) ? null : e);
     for (const e of all) {
@@ -364,6 +459,8 @@ export function merge(inputs, annotations = []) {
                     warnings.push(ref(applied)+' conflicting snapshot or application');
                     return [];
                 }
+                if (!observedApplications.has(e)) observedApplications.set(e,new Set());
+                observedApplications.get(e).add(applied);
                 return [applied];
             });
             const first = applies.filter(x => bounds.get(x)?.server === e.epoch && bounds.get(x)?.axis===parts.get(e)).sort((a,b) => bounds.get(a).low - bounds.get(b).low)[0];
@@ -387,9 +484,12 @@ export function merge(inputs, annotations = []) {
         return [id, '+' + round(ms), b ? 'N/' + b.server.slice(0,10) + ' [' + b.low + ',' + b.high + ']' : 'unaligned',
             ambiguous ? '?' : '', kind, ...Object.entries(fields).sort().map(([k,v]) => k + '=' + v)].join(' ');
     });
+    const attempts = attemptCoverage(files, links, warnings, observedApplications);
     const summary = ['# Review', all.length + ' events across ' + files.length + ' process epochs. ' +
         samples.length + ' four-timestamp exchanges. See reviewer.md for semantics and uncertainty.',
         '## Completeness', ...(warnings.length ? warnings : ['No detected gaps. Verify the expected process inventory.']),
+        ...attempts.map(a=>'Peer acceptance · '+a.call.slice(0,10)+' · '+a.verdict+
+            (a.off?' · Both endpoints reported audio off through stop.':' · Audio off through stop unconfirmed.')),
         '## Authority and observation', ...findings.filter(x => x.includes('matching applied') || x.includes('application time unresolved') || x.includes('approval')),
         '## Other observations to check', ...findings.filter(x => !x.includes('matching applied') && !x.includes('application time unresolved') && !x.includes('approval')), '', '## Local elapsed intervals (ms, overlapping, never add)',
         ...delays.sort((a,b) => (b.elapsedMs ?? 0) - (a.elapsedMs ?? 0)).slice(0,30).map(d =>
@@ -401,7 +501,7 @@ export function merge(inputs, annotations = []) {
         '', '## Limits', 'An attempted request can be missing from server evidence. Finish does not establish delivery.',
         'Render observations do not establish displayed frames. Packet progress cannot prove audible speech.',
         'Provider absence does not establish token invalidation. Check operator notes and original evidence.'];
-    return { manifest, files, analysis:{ samples, rejected, effects, findings, approvals, delays, offsets, observations, order },
+    return { manifest, files, analysis:{ samples, rejected, effects, findings, approvals, attempts, delays, offsets, observations, order },
         timeline:'Local +ms, aligned Node epoch bounds in ms. ? marks a competing possible next event. Display order alone is not evidence.\n' + lines.join('\n') + '\n',
         summary:summary.filter(Boolean).map(line => line.startsWith('#') ? line : '- ' + line.trim()).join('\n') + '\n' };
 }
@@ -424,7 +524,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         console.log(result.files.length + ' epochs, ' + result.manifest.warnings.length + ' warnings. Review summary.md and manifest.json.');
         if (result.manifest.warnings.length) process.exitCode = 2;
     } catch {
-        console.error('Cannot validate or write export. Use a new output directory, one run, unique epochs and reviewed v1 files.');
+        console.error('Cannot validate or write export. Use a new output directory, one run, unique epochs and reviewed v1 or v2 files.');
         process.exitCode = 1;
     }
 }

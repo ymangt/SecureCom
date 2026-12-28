@@ -1,6 +1,6 @@
 # Protected audio integration
 
-The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. Two simulator processes can negotiate, authenticate, publish, recover and stop through the same Swift API a future caller will use. The [v3 service](approval-service.md) now supports the separate public consumer. **The installed SecureCom app still uses the earlier call flow and cannot start calls against this service.** No shipping build should advertise this profile until the pairing, service, application, lifecycle and physical tests have passed.
+The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. The [installed app](approval-service.md) now uses the public package for call approval, the TLS handshake and peer acceptance. **The app stops before media activation.** The media pipeline, publication and recovery tests below run separately with synthetic signals. They do not establish speech quality or end-to-end audio on phones.
 
 ## Where the audio goes
 
@@ -29,6 +29,8 @@ The private SDK starts audio without LiveKit’s camera discovery observers. Cam
 WebRTC creates and destroys its encoder and decoder adapters inside its own binary. The bridge passes borrowed byte buffers, lengths and scalar values synchronously. [The build check](../scripts/verify-protected-abi.py) checks for the expected native methods and rejects WebRTC C++ types on the application side. This keeps the two C++ standard library implementations separate.
 
 ## Driving one call
+
+The [app adapter](../SecureCom/CallHandshake.swift) exposes only handshake operations. It verifies zero media counters and closed input and playout on each step. The [attempt driver](../SecureCom/CallAttemptDriver.swift) owns relay order, cancellation and closure. The full media API below is exercised in the separate harness.
 
 Use only the public module in `SecureMedia.xcframework`. Embed and sign the accompanying `LiveKitWebRTC` and `RustLiveKitFFI` frameworks with the application. Keep the supplied notices. The SDK is linked inside SecureMedia. Do not simultaneously load the stock LiveKit SDK or another RTC audio owner. The library assumes a trusted process, one exclusive engine, arm64 and iOS 27 or later. Device builds accept canonical HTTPS and WSS origins. The simulator uses a loopback WebSocket, manual rendering and no device microphone.
 
@@ -88,6 +90,15 @@ Run `bash scripts/test-protected-consent.sh "$w" "$FIXTURE_SIMULATOR_ID" "$desti
 
 The following commands use the same private root. The optional trailing numbers on the matrix runner select the initiator and first approver, each either 1 or 2. Omit both to run all four combinations. Run one simulator group at a time.
 
+For **steady-state manual audio measurements**, use an isolated simulator with no other builds or simulator launches in progress. Once after each simulator boot, let the system settle before launching the timing harness. This wait belongs to the benchmark setup. The app’s call path has no startup delay.
+
+```bash
+xcrun simctl bootstatus "$FIXTURE_SIMULATOR_ID" || exit 1
+sleep 30
+```
+
+Record immediate-start trials separately. At package adoption the simulator sometimes reported a finished boot while audio callbacks still had long gaps. Some runs already had missing or extended markers at the synthetic input. Check both input and receiver measurements, preserve every failure and apply the same limits to each. A later pass cannot explain a previous failure. For a targeted check after building the SDK probe client and setting the variables below, use the [recovery scenario](#recovery-timing-check).
+
 ```bash
 bash scripts/test-fast.sh
 export SC_TEST_SUITE=0002 SC_TLS_ARCHIVES="$w/tls" SC_PEER_BIN="$w/peer-checks"
@@ -145,6 +156,27 @@ The [conformance fixture](../ProtectedMediaHarness/ProtectedVectors.cpp) links e
 The [shutdown fixture](../ProtectedMediaHarness/ProtectedShutdown.cpp) first inserts valid audio. It then closes the gate with work queued, sealed, sent, opened or already inserted. It checks both directions with a stop, a voluntary pause, a lost binding and an expired grant. A seal can be waiting for the pacer when a call stops. A completed send can be waiting at the receiver. After the stop, the test retries those operations and requires zero new send or decoder callbacks. This is a controlled native test of those states. It cannot identify the fate of an individual packet from another run.
 
 [Native tests](../ProtectedMediaHarness/Integrated/GateTests.cpp) exercise key absence, deliberate clear Opus, replay, reordering, source binding, lifetime, counter exhaustion, stale workers, in-flight handoffs and the real-time fence. Sanitizers cover the host gate, harness and Cisco sources. The OpenSSL archive and full RTC application are outside that sanitizer claim. These checks complement the [acceptance plan](e2ee-acceptance.md) and [earlier synthetic measurements](sframe-prototype.md). They do not establish real microphone, speaker, route-change or physical interruption behavior.
+
+### Recovery timing check
+
+Use the private build and the disposable simulator selected above. This checks two generations of synthetic audio with slot 2 starting and approving first. Keep the steady-state run and any separate startup experiment in different logs. Run once for each condition. Use the original exit status and do not retry a failed trial into a passing result.
+
+```bash
+(
+  set -eu
+  umask 077
+  unset SC_PACKAGE SC_AUDIT SC_EXTERNAL SC_ABRUPT SC_TRACE
+  export SC_TEST_SUITE=0002 SC_TLS_ARCHIVES="$w/tls" SC_PEER_BIN="$w/peer-checks"
+  export SC_SDK_PROBES=1 SC_INITIATOR=2 SC_FIRST=2
+  python3.13 -B scripts/verify-protected-release.py "$w"
+  python3.13 -B scripts/verify-protected-release.py --audio-only "$w/sdk-probe-client" "$w/protected-client"
+  log=$(mktemp "$w/recovery.XXXXXXXX")
+  echo "Synthetic timing log in $log"
+  bash scripts/node.sh ProtectedMediaHarness/Integrated/rooms.mjs "$w" "$FIXTURE_SIMULATOR_ID" recover >"$log" 2>&1
+)
+```
+
+A pass requires the command to succeed and end with `trials 1 2 2`. Look for the two `source` and two `markers` rows per generation, the `callbackGapUs` measurements and both directions of `markerLatencyUs`. A malformed source sequence cannot establish a transport delay. A valid source with a bad receiver sequence still fails. No measured result from this setup establishes ordinary microphone availability or speech quality.
 
 ## Simulator measurements for the selected build
 

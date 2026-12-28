@@ -2,7 +2,9 @@
 
 [Verification guide](testing.md) · [Release driver](diagnostics.md#repeatable-release-measurements) · [v0.4 results](release-v0.4.md#40-call-simulator-run) · [Hardware checklist](diagnostics-hardware.md)
 
-**Keep the 40-call run for reliability.** During development, run the command-line checks first. When a change crosses both apps, run the [eight-call regression](expanded-campaign.md). It covers all four release combinations once and adds four instrumented edge cases. Keep the full run to catch intermittent failures.
+**Phase 2.3.** Run [the fast checks and disposable pair](testing.md#two-simulator-smoke-test) for changes to approval, peer acceptance and End. Exercise both roles with microphone permission denied and granted. Audio stays off in every case.
+
+**Media campaigns.** The eight and forty calls below exercised v0.4. They expect Live. Adapt them to protected media before using them for v0.5. Keep the [eight-call regression](expanded-campaign.md) for changes that cross both phones and the 40-call run for reliability. The shorter run covers all four release combinations once and adds four instrumented edge cases.
 
 The [release driver](../scripts/release-regression.py) already operates both simulators from Terminal. By default it runs two Standard calls. The [v0.4 campaign](release-v0.4.md#40-call-simulator-run) used ten shuffled blocks of four calls. Each block ran the following two scenarios on Standard Release and Release with Diagnostics.
 
@@ -159,7 +161,7 @@ Use `simctl terminate` or [`XCUIApplication.terminate()`](https://developer.appl
 
 Run the two [isolated fixture schemes](testing.md#isolated-swift-fixtures) before extending the UI matrix. The [v0.4 acceptance reader](../scripts/release-results.mjs) can check packet progress and recovery ordering. It cannot tell whether the receiver decrypted the intended audio.
 
-1. **Approval and key confirmation without a microphone.** Use disposable identities and public fixtures. Drive [CallModel](../SecureCom/CallModel.swift) and [CallAudio](../SecureCom/CallAudio.swift) through their injected dependencies. Change the peer, call, version or confirmation timing one at a time. Check that audio stays off, a late result cannot restart a canceled call, and the UI never claims a protected call prematurely.
+1. **Approval and key confirmation without a microphone.** Use disposable identities and public fixtures. Drive [CallModel](../SecureCom/CallModel.swift) and [CallAttemptDriver](../SecureCom/CallAttemptDriver.swift) through their injected dependencies. Change the peer, call, version or confirmation timing one at a time. Check that audio stays off, a late result cannot restart a canceled call, and the UI never claims a protected call prematurely.
 2. **Protected media without repeated human interaction.** Build a separate test using the pinned SDK, a synthetic signal and controlled receivers. Exercise both directions at startup, republish and full reconnect. Check the first and last frames at each transition, including time before protection is ready. Verify the correct receiver recovers the signal, a receiver without the key cannot, and no unprotected frames were sent. A decode failure alone is inconclusive. See the SDK’s [frame-discard option](../Vendor/client-sdk-swift/Sources/LiveKit/E2EE/KeyProvider.swift), [handler installation](../Vendor/client-sdk-swift/Sources/LiveKit/E2EE/E2EEManager.swift) and [reconnect handling](../Vendor/client-sdk-swift/Sources/LiveKit/Core/Room.swift).
 
 The [v0.5 acceptance plan](e2ee-acceptance.md) separates fixture checks from future protected-media tests. The expanded campaign already covers reverse roles, a decline and a hangup while the caller is absent. Add delayed approval, cancellation, offline hangup and a subsequent call as focused cases. If relaunch requires fresh approval, explicitly test the new safe outcome and report it separately from v0.4 rejoin.

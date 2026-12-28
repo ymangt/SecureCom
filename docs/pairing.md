@@ -1,6 +1,6 @@
 # Device comparison and call approval
 
-Phase 2.1 added a peer comparison screen, read-only identity lookup, local trust storage and a typed client. In Phase 2.2 the [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) uses that client and the public SecureMedia package with the [v3 approval service](approval-service.md) through bilateral ACCEPT. The installed app still uses the older call flow and stock LiveKit. Calls stay off until app integration.
+Both app layouts use the same [verification screen](../SecureCom/PeerVerificationView.swift), read-only identity lookup and [call controller](../SecureCom/CallModel.swift). All four builds use the [v3 approval service](approval-service.md) and public SecureMedia package. The [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) checks the same contract independently. In Phase 2.3 both paths stop after authenticating the peer, with audio off.
 
 ## Before approval
 
@@ -20,7 +20,7 @@ The [typed requests](../SecureCom/ServiceCodec.swift) use `sc3` and suite `0002`
 
 ## Run the checks
 
-Use an isolated booted iOS 27 simulator and a private build directory. Set `FIXTURE_SIMULATOR_ID` to its UUID. Run this first command **before enrollment**. It must reach the secure setup field and fails on an already enrolled simulator.
+[Prepare SecureMedia](approval-service.md#prepare-the-app) first. For an automatic check on a new pair, use [the paired runner](testing.md#two-simulator-smoke-test). To run the focused checks below, use an isolated booted iOS 27 simulator and a private build directory. Set `FIXTURE_SIMULATOR_ID` to its UUID. Run the first command **before enrollment**. It must reach the secure setup field and fails on an already enrolled simulator.
 
 ```bash
 TEST_RUNNER_SC_EXPECT_FRESH_SETUP=1 xcodebuild -project SecureCom.xcodeproj \

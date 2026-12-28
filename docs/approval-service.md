@@ -1,8 +1,10 @@
 # Approval service on the v0.5 branch
 
-**Calls stay off in the installed app during Phase 2.2.** The [service](../Backend/server.mjs) speaks `sc3` with suite `0002`. The stock app still uses the earlier call flow. A version mismatch shows “Audio unavailable. Update both apps and the approval server.” Preserve the installation, its setup state and its keys. Re-enrollment cannot solve a version mismatch.
+**Phase 2.3 ends with both peers’ acceptance.** All four iOS variants use the [same call model](../SecureCom/CallModel.swift), the public SecureMedia package and the [service](../Backend/server.mjs) with `sc3`, suite `0002`. **Both approved** means that the service accepted two signatures. **Peer acceptance verified** means the local phone has also checked the peer’s ACCEPT. Verify this on both phones for the same call. The microphone and speaker remain closed.
 
-The [public package consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) can already run a call through the real service to bilateral ACCEPT with microphone and playback closed. Phase 2.3 will connect the shared call model to that path. A service grant alone is insufficient to start audio.
+The [attempt driver](../SecureCom/CallAttemptDriver.swift) keeps one owner from approval through shutdown. A lost approval reply triggers a lookup of that exact signed submission. The driver never signs or posts it again. Local End revokes immediately, even during an approval prompt or relay wait. **Retry Call Shutdown** retries local cleanup. **Retry Ending Call** asks the service to finish the original call. A relaunched app can reconcile a pending End. It cannot recover the previous call’s keys or start audio.
+
+An incompatible service blocks calling and shows “Calls unavailable. Update both apps and the approval server.” Keep existing keys and enrollments. Upgrade the whole set together. The [standalone SDK consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) remains available for independent checks.
 
 ## Identity and addresses
 
@@ -12,7 +14,7 @@ Start both simulators from the same selected profile. The [Terminal and Diagnost
 | --- | --- | --- | --- |
 | `default` | `http://127.0.0.1:8787` | `ws://127.0.0.1:7880` | `Backend/private/approval-v2` |
 | `iphone17` | Same | Same | `Backend/private/profiles/iphone17/approval-v2` |
-| Disposable test | Explicit loopback HTTP port | Separate loopback WS port | Temporary private store |
+| Disposable app test | `http://127.0.0.1:18787` | `ws://127.0.0.1:17880` | Temporary private store |
 | Phone configuration | Exact provisioned HTTPS origin and port | Exact WSS origin | Separate private phone store |
 
 The store name refers to the enrollment format. Keep it unchanged. Only the simulator accepts `localhost` as an alias for `127.0.0.1`. Both addresses are frozen locally. The directory must agree with them. A matching directory cannot replace [device comparison](pairing.md).
@@ -36,6 +38,17 @@ Use POST, UTF-8 JSON, an Authorization bearer header and no redirects. The [requ
 A challenge lasts 60 seconds. The first acceptance starts a separate 60-second window for the second approval. Check both deadlines again after signature verification. A result at either boundary is late. The second acceptance starts two 35-second leases. Either expiry closes the call. Room tokens are valid for 60 seconds, identify one participant and one two-person room, and permit microphone publication and subscription with data publication disabled. Issuance does not extend either lease.
 
 Each [relay direction](../Backend/call-relay.mjs) holds up to eight unacknowledged chunks of at most 8,192 bytes. Only the last identical push is retryable. A pull repeats the next chunk until acknowledged and can wait up to six seconds when empty. Relay traffic has its own per-slot quota and Swift connection pool. The [transport](../SecureCom/ServiceTransport.swift) exposes valid retry delays in seconds for 429 and 503. The app driver must keep any retry within the original lease.
+
+## Prepare the app
+
+Use the archive from the [reproducible SDK build](protected-audio.md#reproduce-a-candidate) that matches [the archive pin](../Vendor/ProtectedApp/archive.sha256). The archive, extracted distribution and test credentials stay out of Git. From the repository root, set `archive` to the file’s actual path.
+
+```bash
+/usr/bin/python3 -B scripts/protected-app.py prepare "$archive"
+/usr/bin/python3 -B scripts/protected-app.py check
+```
+
+The [installer](../scripts/protected-app.py) checks the archive hash and full distribution before publishing the local package. On subsequent runs it rechecks the installed files. A missing or changed distribution blocks the build. For an intentional SDK update, verify and move the previous private distribution aside first. The app links SecureMedia and embeds its two companion frameworks. The [separate SDK build host](../Vendor/ProtectedSDK/ProtectedSDK.xcodeproj) still owns Swift package resolution.
 
 ## Reproduce the checks
 

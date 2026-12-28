@@ -1,14 +1,14 @@
 # v0.5 audio acceptance plan
 
-**Phase 1A is complete.** The [isolated peer tests](testing.md#isolated-swift-fixtures) verified mutual authentication, encrypted control messages and directional key exports with disposable identities. OpenSSL and BoringSSL interoperated in both caller roles. Production calls are unchanged.
+**Phase 1A is complete.** The [isolated peer tests](testing.md#isolated-swift-fixtures) verified mutual authentication, encrypted control messages and directional key exports with disposable identities. OpenSSL and BoringSSL interoperated in both caller roles. Those early tests ran outside the app.
 
-**Phase 1B uses signed suite `0002`.** The [integrated library](protected-audio.md) binds SFrame keys to the Phase 1A channel and checks activation, protected audio and retirement on a local simulator pair. See the [format comparison](frame-comparison.md) and [earlier prototype](sframe-prototype.md) for the selection evidence. Keep the app, backend and real audio acceptance work below separate from this synthetic qualification. The installed app still uses its original media path.
+**Phase 1B uses signed suite `0002`.** The [integrated library](protected-audio.md) binds SFrame keys to the Phase 1A channel and checks activation, protected audio and retirement on a local simulator pair. See the [format comparison](frame-comparison.md) and [earlier prototype](sframe-prototype.md) for the selection evidence. Keep the app, backend and real audio acceptance work below separate from this synthetic qualification. The [installed app in Phase 2.3](approval-service.md) now completes peer authentication with the same package. The app stops before opening media.
 
 Independent human review is optional. The Phase 1A evidence includes AI review, primary sources, interoperability tests and failure cases. No professional security audit has been performed. The integration and release checks below still apply.
 
 ## Security follow-up
 
-Before Phase 2, verify the [Swift and mobile checks](testing.md#swift-security-checks) on the development branch. Test enrollment on a fresh simulator, including secure entry and rejection of keyboard extensions. Confirm that observation IDs still correlate requests without affecting authorization.
+Repeat the hosted [Swift and mobile checks](testing.md#swift-security-checks) on the development branch after the app changes are pushed. Test enrollment on a fresh simulator, including secure entry and rejection of keyboard extensions. Confirm that observation IDs still correlate requests without affecting authorization.
 
 Before deployment, record decisions on the following items and the tests that support them.
 

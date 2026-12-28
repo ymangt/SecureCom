@@ -15,6 +15,15 @@ The event schema is separate from the call protocol. Expect one schema version p
 * `recordServed` identifies the requesting slot. A `relay` event reports bytes and queue depth in bytes for an opaque push or pull. A retry does not enqueue another chunk. Neither event is a state snapshot or proof of delivery to the peer.
 * Check `approvalSubmission`, `authorityResult`, `recordVerification`, `handshake`, `bilateralAccept`, `attemptCanceled` and `audioOff` separately on each endpoint. Missing events are unknown. A single ACCEPT or a service record cannot establish bilateral success. An off sample reports local mic, Live and running flags at that moment. Continuous silence needs independent coverage.
 
+### Reading the v0.5 call result
+
+In `analysis.json`, match each `attempts` entry to its call alias, two endpoint slots and cited checkpoints. The service can establish that an approval was accepted even when its HTTP reply was lost. The phone may report `unknown` before it reads back the exact submission. A missing response alone establishes neither acceptance nor denial.
+
+- **Bilateral** requires both phones to report peer ACCEPT on that same call. Look for each phone’s linked challenge, approval, both record reads, verified grant applied locally, relay traffic in both directions, confirmation and ACCEPT. Require an unbroken sequence, matching operations and a confirmed stop.
+- **One-sided** means only one endpoint reported peer ACCEPT in two covered intervals. **Unconfirmed** means neither did. **Incomplete** includes early End, missing or conflicting evidence and incomplete shutdown. **Contradiction** flags observed media activity or a microphone or Live signal during the approval-only check.
+- `off` requires the recorded microphone, running and Live flags to be false at the attempt checkpoints, including local revocation and confirmed close, and an applied ended state. For earlier interruptions a full pair of intervals may be missing. Check the independent UI, permission and service observations. On expiry the phone’s `deadline` is a diagnostic projection of its local monotonic limit onto wall time. Clock uncertainty still applies.
+- A canceled long pull can leave an unknown response finish. Directory and change watches are outside request correlation. Check the exact route and operation before interpreting warnings. No log sequence proves acoustic silence, displayed pixels, or physical microphone behavior. Standard Release provides only external observations.
+
 ## Reading v1 and shared events
 
 * References use source / first ten epoch digits / sequence. Source time is Unix wall milliseconds and monotonic ms since the recording epoch began. Within one epoch use sequence and monotonic differences. The timeline is one possible order. A question mark means another available event could be next. Across sources require a causal link or disjoint bounds on the same N axis. Never infer order solely from adjacent lines, wall time, or disjoint process epochs.

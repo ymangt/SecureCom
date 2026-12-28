@@ -1,6 +1,6 @@
 # Verify SecureCom
 
-> **v0.5 service checks.** Follow the [Phase 2.2 procedure](approval-service.md#reproduce-the-checks) for the current HTTP service, Swift consumer, Mac bundle and profile checks. The two-simulator call, recovery and release campaigns below require matching v0.4 clients and backend until app integration. An upgrade warning with a stock app against `sc3` is expected.
+> **v0.5 · Phase 2.3.** The [app check](#two-simulator-smoke-test) exercises both phones through peer acceptance with audio off. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the standalone SDK consumer, Mac packaging and both enrollment profiles. Live audio, recovery and release campaign instructions describe v0.4 until those workflows have been requalified.
 
 [SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Diagnostics runbook](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
 
@@ -9,7 +9,7 @@ Run commands from the repository root after [installing the prerequisites](simul
 | Question | Check |
 | --- | --- |
 | Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
-| Do both apps still work across normal, interrupted and declined calls? | Run the [eight-call regression](expanded-campaign.md) during development. Keep the [40-call campaign](call-test-strategy.md#two-simulators-automated-ui) for release. |
+| Do both apps handle approval, cancellation and failure? | Run the [disposable pair](#two-simulator-smoke-test). Keep the [v0.4 campaign](expanded-campaign.md) for comparison. |
 | Can both participants complete a call and shut down cleanly? | [Two-simulator smoke test](#two-simulator-smoke-test) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
@@ -17,11 +17,11 @@ Run commands from the repository root after [installing the prerequisites](simul
 
 ## Swift security checks
 
-The [Swift workflow](../.github/workflows/codeql.yml) runs two CodeQL analyses. Debug covers diagnostics. Standard Release covers the app and all Swift sources under `SecureMedia`. The [verification step](../.github/codeql/check-swift.py) checks for required app and media files in the database and fails on missing results or findings. The [mobile workflow](../.github/workflows/security.yml) also checks both directories and the device plist with MobSFscan. It reports all results and fails if the diagnostic ID or keyboard alerts return.
+The [Swift workflow](../.github/workflows/codeql.yml) runs Debug and Standard Release. Both require every first-party Swift source in `SecureCom` and `SecureMedia`. The [verification step](../.github/codeql/check-swift.py) fails if a required file is absent from the analysis.
 
 GitHub [requires an older toolchain for traced Swift builds](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/). Only the analysis jobs use macOS 26 and Xcode 26.5. The project still builds with Xcode 27 and targets iOS 27. To check compilation locally, run `bash .github/codeql/build-swift.sh debug` and then `bash .github/codeql/build-swift.sh release`. Both commands use temporary build directories. GitHub runs the queries.
 
-Each workflow runs one Mac job at a time. SwiftPM builds pinned LiveKit dependencies before CodeQL starts tracing. Release prepares separate stock and protected SDK copies, with the protected Swift patch applied in a temporary directory. The traced step invokes `swiftc` directly so SwiftPM cannot rebuild the SDK during analysis. It compiles the app against the stock API and the media module against the protected API. The check requires every app Swift file in both databases and every SecureMedia Swift file in Release. Keep the [native and integration checks](protected-audio.md) and the iOS 27 audio notification test, since the older SDK lacks those two notifications.
+Each workflow runs one Mac job at a time. The [analysis build](../.github/codeql/build-swift.sh) resolves the independent SDK host’s pinned dependencies and prepares the overlay in a temporary copy. During tracing, it compiles the first-party SecureMedia module, then the app that imports it. This checks source coverage. The iOS 27 build and [embedded product checks](#release-build-checks) separately verify the actual private binaries.
 
 While GitHub default setup handles JavaScript, TypeScript and Python, read the Swift results in Actions. GitHub [rejects custom CodeQL uploads under default setup](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/troubleshoot-sarif-uploads/default-setup-enabled). A branch check cannot clear an earlier failed configuration on `main`. For a future repository-wide migration, first land the workflow on the default branch, then switch off default setup and set the repository variable `SECURECOM_ADVANCED_CODEQL=true` together. Run the workflow on `main`, verify both Swift categories, JavaScript/TypeScript, Python and Actions, and only then review stale configurations. If migration fails, unset the variable and restore default setup.
 
@@ -48,11 +48,36 @@ The cutoff check verifies the request sent to a simulated provider. The restart 
 
 ## Two-simulator smoke test
 
-The test opens SecureCom on both simulators and drives the call as John and Mark. It checks that one approval leaves the room locked. After both approvals, both simulators must show **Live** and increasing packet counts before John hangs up. Both screens must show revocation, and the local LiveKit service must report zero rooms, participants and active microphones afterward.
+After [preparing the package](approval-service.md#prepare-the-app), use a full Git checkout containing `4f35fa2c` for the old-service test. The runner uses Xcode, the iOS 27.2 Simulator runtime and temporary iPhone 17 and iPhone SE (3rd generation) devices. Leave loopback TCP ports 18787, 17880 and 18446 and UDP port 17882 free. Close any competing lab run and quit its simulator apps first. A phone can keep polling even after its approval server stops. The runner rejects requests during fresh setup and unexpected replies, including a different installation's unauthorized requests.
 
-The script uses XCTest to drive both phones automatically. The normal invocation uses a Debug build. It expects a running backend and does not choose or switch the enrollment profile.
+```sh
+bash scripts/test-call-attempt.sh
+```
 
-Follow [simulator setup](simulator-setup.md) to start the services for the correct pair, enroll both simulators and grant microphone access. Leave the services running. End any active call and stop any Diagnostics recording. In a second Terminal tab, list the booted simulators and substitute their IDs below. Use **John first, Mark second**, regardless of the A and B labels in Diagnostics.
+By default John uses the iPhone 17 and Mark uses the SE. For a second pass with the screen sizes reversed, wait for the first run to finish and run `bash scripts/test-call-attempt.sh --swap-screens`. Each run creates a fresh pair.
+
+The [runner](../scripts/test-call-attempt.sh) builds and verifies four products, enrolls the new pair, checks every comparison group and exercises both layouts. It saves, cancels deletion and deletes a test log with an empty library and again with prior logs. Existing copies must stay byte-identical. It tests the previous service, a lost approval reply, held requests, missing peer acceptance, expiry and an offline End across relaunch. It also checks maximum text size, controls, microphone permission and the real diagnostic transfer on Release with Diagnostics. The credentials and temporary pair are removed on exit. XCTest retains the non-setup test results and attachments without collecting full system diagnostics on failure. Keep the remaining results under `build` private.
+
+[Verification](../scripts/verify-call-attempt.mjs) checks UI checkpoints against service requests, queues, provider calls, local media sockets, permission state and available recordings. For captured successes require the same call on both phones, two verified records per endpoint, both peer ACCEPT events, audio off and local shutdown. A Standard run supplies external observations only. The reader checks the route and diagnostic link counts against individual requests. It requires explicit values for the final grant, service activity and media counters. A missed checkpoint fails the run. When a phone restores a previous End on launch, the runner requires a linked read of an empty service before a new intent. Any action on the old ID or later reference to that ID fails the check. The disposable service also checks saved phone and server epochs for parts of the actual test keys, approvals and relay messages. It keeps the search values in memory only. See [how to interpret the evidence](reviewer.md#reading-v2).
+
+### Check enrollment and comparison in one build
+
+For a focused run on new iPhone 17 Pro Max and SE simulators, use one of these commands at a time. Each enrolls both phones, checks all 16 groups and the Confirm button inside the comparison sheet, relaunches the app and completes one call through peer acceptance and End with microphone permission denied. The Standard layout can expose a second scroll view behind the sheet. The test requires the whole button to be visible and tappable in the sheet itself. Both commands use the same private ports and cleanup as the full run. They skip the old-service test and the other call scenarios.
+
+```sh
+bash scripts/test-call-attempt.sh --pair-smoke developer
+bash scripts/test-call-attempt.sh --pair-smoke standard
+```
+
+### Managed checks in Device Hub
+
+The opt-in [Device Hub test](../DiagnosticsMac/Tests/DeviceHubTests.swift) and [paired UI tests](../SecureComSmokeTests/TwoSimulatorCallTests.swift) can share a disposable, enrolled pair. Run the Mac test with its own private library. Wait for its `started` file before driving the two installed apps. Pass `TEST_RUNNER_SC_MANAGED=1` for Developer or Optimized Developer and `TEST_RUNNER_SC_MANAGED=release` for either Release layout. These are UI test runner settings only. Use the same private marker folder and different roles for the two tests. Signal `ended` to the Mac after both `John-ended` and `Mark-ended` exist.
+
+Check **Peer acceptance verified**, **Microphone off** and the locked room after End on both screens. Developer also checks Add marker and the transfer result on each phone. Both Release layouts must omit those controls. Verify the Mac revision separately. Expect three clean receipts for a recorded run and one service receipt for Standard. Only the recorded runs can establish a complete two-phone verdict. Keep the profile, logs and test results private.
+
+### Already compared simulators
+
+For a shorter XCTest run, [start the services](simulator-setup.md), enroll and compare both phones first. Leave the backend running, end any active call and stop recording. The script uses Debug by default and `SC_RELEASE=1` selects Standard. It leaves the enrollment profile unchanged. Both phones must show peer acceptance with the microphone off, then revocation and a locked room. In a second Terminal tab, list the booted simulators.
 
 ```sh
 xcrun simctl list devices booted
@@ -72,6 +97,7 @@ From the Git root, run these checks without launching an app, starting a call or
 ```sh
 bash scripts/install-node.sh
 bash scripts/node.sh npm ci --prefix Backend
+/usr/bin/python3 -B scripts/protected-app.py prepare "$archive"
 bash scripts/check-build-policy.sh
 for variant in standard instrumented developer optimizedDeveloper; do
   bash scripts/build-simulator-variant.sh "$variant" || break
@@ -83,7 +109,7 @@ bash scripts/node.sh scripts/release-check.mjs verify
 bash scripts/node.sh scripts/release-check.mjs sources
 ```
 
-The four iOS products have separate directories in `build/SimulatorBuild`. Only the resolved package directory is shared. All keep `com.ymangt.SecureCom`. The build numbers distinguish v0.4.0 variants. The executable fingerprints distinguish successive builds of each variant.
+Each iOS product has its own directory in `build/SimulatorBuild`. All use the same [verified distribution](../Vendor/ProtectedApp/archive.sha256) and `com.ymangt.SecureCom` application identifier. Build numbers distinguish variants. They retain the previous version metadata during development.
 
 | Variant | Build | Capture | Developer interface |
 | --- | --- | --- | --- |
@@ -94,11 +120,11 @@ The four iOS products have separate directories in `build/SimulatorBuild`. Only 
 
 The app target defaults to Standard for Release and Developer for Debug. The two experimental Release modes require a simulator. Signed iPhone Debug remains available for diagnostics. Use the variant script for simulator experiments. The old `SC_TEST_FLAGS` setting no longer injects compiler options.
 
-**Artifact verification.** The variant script checks the signature, identity, version, platform, image layout and known diagnostic and developer markers before returning the app path. The Mac build stages the locked production dependencies and checks the packaged backend and controller before swapping the app. The previous bundle stays in the hidden staging directory. Quit and reopen the Mac app after rebuilding. If an older helper is reported, finish the running test, stop the backend and restart the Diagnostics helper before starting another test. Signing checks on these development builds do not establish Apple distribution signing.
+**Artifact verification.** The [bundle verifier](../scripts/protected-app.py) checks the application’s direct dependency, the exact embedded frameworks, signed image contents, required symbols, privacy files and notices. The [mutation tests](../scripts/test-protected-app.py) change private copies only. Run `python3 -B scripts/test-protected-app.py "$app" iphonesimulator` with a built simulator app, or use `iphoneos` with a generic phone build. The release checker also verifies identity, signing, platform, capture policy and developer markers. The Mac stage checks its production dependencies, controller and backend. These local checks do not establish distribution signing.
 
 **Build record.** The verify command writes `build/release-manifest.json` after checking all four images, the packaged Mac app and the shared source fingerprints. It records the revision, local changes flag, toolchain, dependency versions, backend, controller and media server identity. Set `SECURECOM_LIVEKIT_BIN` to the server path when using an external installation. The manifest records no enrollment credentials.
 
-**Dependency review.** After building the simulator products, run `bash scripts/node.sh scripts/release-check.mjs dependencies`. This checks the vendored source snapshot, local edits, license files, resolved revisions, archive metadata and the four extracted iOS binaries against [reviewed pins](../Vendor/dependencies.json). The full build verification includes this check. SwiftPM verifies downloaded archive checksums during resolution. The local baseline detects later changes. Repeat from an empty package cache in Group H.
+**Dependency review.** Use `bash scripts/node.sh scripts/release-check.mjs dependencies "$w/SourcePackages"` with the [independent SDK build](protected-audio.md#reproduce-a-candidate). It checks the source snapshot, local edits, license files, resolved revisions, archive metadata and four upstream iOS binaries against [reviewed pins](../Vendor/dependencies.json). The app uses a local package and has no separate SwiftPM checkout of the stock SDK. Repeat the SDK checks from an empty cache for release.
 
 Before tagging, run `bash scripts/node.sh npm audit --prefix Backend --omit=dev --ignore-scripts` and review upstream advisories for [Swift](https://github.com/livekit/client-sdk-swift/security/advisories), [FFI](https://github.com/livekit/livekit-ffi-xcframework/security/advisories), [WebRTC](https://github.com/livekit/webrtc-xcframework/security/advisories), [Rust](https://github.com/livekit/rust-sdks/security/advisories) and the [media server](https://github.com/livekit/livekit/security/advisories). Record the date, versions, unresolved advisories and decisions. Check underlying component advisories and deployment versions separately. Do not silently upgrade the call stack or regenerate pins to make a mismatch pass.
 
@@ -139,7 +165,7 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id
 
 ### Isolated Swift fixtures
 
-See [pairing and approval checks](pairing.md#run-the-checks) for the read-only enrollment lookup, Keychain save and rollback cases, bounded HTTP, the isolated verification screen and the public package consumer. These checks have separate test targets and fixtures. The standard app still uses its existing calling path.
+See [pairing and approval checks](pairing.md#run-the-checks) for read-only enrollment, Keychain rollback, bounded HTTP, the isolated verification screen and the public consumer. For the previous stock call tests, use `bash scripts/test-stock-history.sh "$w" "$FIXTURE_SIMULATOR_ID"` with a private absolute directory and disposable simulator. It extracts the pinned v0.4 sources to an isolated test host. The current app contains no legacy audio path.
 
 Use the [protected audio build instructions](protected-audio.md#reproduce-a-candidate) and [simulator checks](protected-audio.md#exercise-the-boundaries) for signed suite `0002`. The [matrix runner](../scripts/test-protected-matrix.sh) separates the public package from the internal SDK, renderer and independent frame-verification tools. Standard app tests and the older standalone peer suite do not run this matrix.
 
@@ -190,7 +216,7 @@ SC_VALIDATE_REPORTS="$HOME/Library/Application Support/SecureCom Diagnostics" sw
 
 ### Media status
 
-Run `npm --prefix Backend run demo:status` in a second Terminal tab while the local simulator services are running. It reports LiveKit’s room, participant and active microphone track counts. During a call the Debug screens show received WebRTC packets. After hangup and cleanup, check for zero rooms, participants and active microphones.
+Run `npm --prefix Backend run demo:status` in a second Terminal tab while the local simulator services are running. It reports LiveKit’s room, participant and active microphone track counts. For the current app, check for zero rooms, participants and active microphones before approval, while both phones show peer acceptance and after End. These point samples complement the provider calls and socket observations in the disposable test.
 
 ## Accessibility checks
 
@@ -206,6 +232,8 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id
 ```
 
 ## Verification record
+
+The current pass conditions are in the [two-simulator check](#two-simulator-smoke-test). The results below describe earlier versions with media enabled.
 
 ### After the nine performance changes
 

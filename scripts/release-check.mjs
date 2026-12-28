@@ -1,6 +1,6 @@
 // Build-time checks only. Nothing in this file is linked into the iOS app.
 import assert from 'node:assert/strict';
-import { run, json, sha, lock, protectedLock, files, fingerprint, verifyDependencies } from './sdk-dependencies.mjs';
+import { run, json, sha, protectedLock, files, fingerprint, verifyDependencies } from './sdk-dependencies.mjs';
 import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { validOrigin } from '../Backend/phone-policy.mjs';
@@ -43,17 +43,9 @@ function verifyApp(variant, app, platform='iphonesimulator') {
     assert.equal(existsSync(dylib),debug,'Unexpected debug image layout');
     const binary=debug?dylib:join(app,'SecureCom');
     const data=readFileSync(binary);
-    assert(existsSync(join(app,'Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC')));
-    // Include the debug launcher, auxiliary frameworks and packaged resources.
-    // The standalone harness link requires these markers as a positive control.
-    const fixture=['SCNativeGate','scSetAudioFixture:invoke:generation:','fixtureRejectObsoleteTrack',
-        'takeReceipts','SC_LOOPBACK_RECEIPTS','sc_fixture_observe','ObservedGate',
-        'scInstallProtection:perform:ticket:','scInstallProtection:perform:prepare:transform:ticket:',
-        'scBindReceiver:ticket:trailer:','SCProtectedGate','EXPERIMENTAL-SecureCom-v3-SFrame-'];
-    for (const file of files(app,true)) {
-        const bytes=file===binary ? data : readFileSync(file);
-        assert(!fixture.some(marker=>bytes.includes(marker)),'Unexpected media fixture in app package');
-    }
+    // Verify the signed product first. Compare only temporary copies when
+    // normalizing Xcode's signatures against the reviewed framework slices.
+    run('/usr/bin/python3','-B','scripts/protected-app.py','embedded',app,platform);
     const developer=debug || variant==='optimizedDeveloper';
     const capture=variant!=='standard';
     // Positive controls use long strings retained even by optimized Swift.
@@ -85,15 +77,15 @@ function inputs() {
     assert.equal(process.versions.node,pin);
     assert.equal(json('Backend/package.json').engines.node,pin);
     assert.equal(json('Backend/package-lock.json').packages[''].engines.node,pin);
-    const inventory=verifyDependencies();
-    verifyDependencies(false,undefined,protectedLock);
+    const inventory=verifyDependencies(false,undefined,protectedLock);
     const npm=Object.entries(json('Backend/package-lock.json').packages).filter(([path])=>path)
         .map(([path,{version,resolved,integrity}])=>({path,version,resolved,integrity}));
     return {inventory,protectedMedia:verifyProtectedInputs(),npm,node:pin,backend:backendBuild(),npmLock:sha('Backend/package-lock.json'),
-        swiftLock:sha(lock),packages:json(lock).pins.map(({identity,state})=>({identity,...state})),
+        swiftLock:sha(protectedLock),packages:json(protectedLock).pins.map(({identity,state})=>({identity,...state})),
         liveKitServerSDK:json('Backend/package-lock.json').packages['node_modules/livekit-server-sdk'].version,
         liveKitSwift:{base:'2.20.1',source:fingerprint([join(sdk,'Package.swift'),...files(join(sdk,'Sources'))])},
-        appSources:fingerprint([...files('SecureCom'),'SecureCom-Info.plist','SecureCom-Simulator-Info.plist','SecureCom.xcodeproj/project.xcproj'])};
+        appSources:fingerprint([...files('SecureCom'),'SecureCom-Info.plist','SecureCom-Simulator-Info.plist','SecureCom.xcodeproj/project.xcproj',
+            'Vendor/ProtectedApp/Package.swift','Vendor/ProtectedApp/archive.sha256'])};
 }
 function provenance() {
     return {revision:run('git','rev-parse','HEAD'),dirty:!!run('git','status','--porcelain'),
@@ -128,7 +120,13 @@ function mac(app) {
 // Check the exact commit candidate, without staging files or enumerating enrollment data.
 function checkSources() {
     const tracked=new Set(run('git','ls-files','-z').split('\0'));
-    const required=new Set(['.node-version','SecureCom-Info.plist','SecureCom-Simulator-Info.plist','SecureCom.xcodeproj/project.xcproj',lock,
+    const required=new Set(['.node-version','SecureCom-Info.plist','SecureCom-Simulator-Info.plist','SecureCom.xcodeproj/project.xcproj',protectedLock,
+        'Vendor/ProtectedApp/Package.swift','Vendor/ProtectedApp/archive.sha256','scripts/protected-app.py',
+        'scripts/test-protected-app.py','SecureCom/CallAttemptDriver.swift','SecureComTests/CallAttemptDriverTests.swift',
+        'SecureCom/CallHandshake.swift','SecureCom/OrderedRelay.swift','SecureComTests/AttemptFixture.swift',
+        'SecureComTests/CallLifecycleTests.swift','scripts/test-call-attempt.sh','scripts/test-call-attempt.mjs',
+        'scripts/verify-call-attempt.mjs','scripts/diagnostic-attempt.test.mjs',
+        'scripts/stock-0.4-tests.patch','scripts/test-stock-history.sh',
         'Backend/package.json','Backend/package-lock.json','DiagnosticsMac/Package.swift','docs/reviewer.md',
         'Vendor/README.md','Vendor/dependencies.json','docs/diagnostics.md','docs/diagnostics-hardware.md',
         ...json('Vendor/ProtectedMedia.json').recipes,
@@ -228,7 +226,8 @@ function checkSources() {
         'docs/diagnostic-example/'+role+'.ndjson',
         'docs/diagnostic-report-example/'+role+'-'+'abc'[i].repeat(32)+'.ndjson'
     ]));
-    const unsafe=[...tracked].filter(path=>!examples.has(path) && /(^|\/)(private|node_modules|build|\.build|[^/]+\.xcresult)(\/|$)|\.(pem|p12|key|ndjson|ipa|mobileprovision)$|(^|\/)\.env(?!\.example$)/i.test(path));
+    const unsafe=[...tracked].filter(path=>path.startsWith('Vendor/ProtectedApp/Distribution/') ||
+        !examples.has(path) && /(^|\/)(private|node_modules|build|\.build|[^/]+\.xcresult)(\/|$)|\.(pem|p12|key|ndjson|ipa|mobileprovision)$|(^|\/)\.env(?!\.example$)/i.test(path));
     const dirty=run('git','status','--porcelain','--untracked-files=no')!=='';
     const report={missing,untracked,unsafeTrackedCount:unsafe.length,dirty};
     console.log(JSON.stringify(report,null,2));
@@ -253,7 +252,8 @@ case 'mac':
     break;
 case 'dependencies':
 case 'protected-dependencies':
-    verifyDependencies(true,variant,command==='protected-dependencies' ? protectedLock : lock);
+    assert(variant,'Pass the SourcePackages directory of the independent SDK build');
+    verifyDependencies(true,variant,protectedLock);
     console.log('Verified LiveKit source, local patches, binary manifests and four iOS slices.');
     break;
 case 'verify':
@@ -261,7 +261,7 @@ case 'verify-stage': {
     // Keep all checks identical when staging without replacing Current.
     const build = command==='verify-stage' ? variant : 'build';
     assert(build,'Expected a staging directory');
-    verifyDependencies(true,join(build,'SimulatorBuild/SourcePackages'));
+    run('/usr/bin/python3','-B','scripts/protected-app.py','check');
     const expected=inputs();
     const builds=[];
     for (const name of Object.keys(variants)) {
