@@ -165,7 +165,7 @@ test('unknown fields, wrong sources and sensitive inputs never pass through the 
     }
 });
 
-test('a restored End belongs only to a cold read of an empty service before the new call',()=>{
+function restoredLaunch() {
     const call='a'.repeat(24), prior='b'.repeat(24), req='1'.repeat(24), state={req,route:'state'};
     const startup=[
         {kind:'begin'}, {kind:'restoredEnd',call:prior,termination:'canceled'},
@@ -178,6 +178,11 @@ test('a restored End belongs only to a cold read of an empty service before the 
     const service=['receipt','auth','reply','finish'].map(kind=>
         ({...state,kind,label:'A',link:'linked',...(kind==='reply'?{status:200}:{})}));
     service.push({kind:'created',call});
+    return {call,prior,startup,service};
+}
+
+test('a restored End belongs only to a cold read of an empty service before the new call',()=>{
+    const {call,prior,startup,service}=restoredLaunch();
     assert.equal(verifyStartup(startup,service,call),true);
     assert.equal(verifyStartup(startup.slice(4),service,call),false);
     const edits=[
@@ -193,6 +198,28 @@ test('a restored End belongs only to a cold read of an empty service before the 
         const p=structuredClone(startup), s=structuredClone(service);
         edit(p,s);
         assert.throws(()=>verifyStartup(p,s,call),assert.AssertionError,String(edit));
+    }
+});
+
+test('managed cold launch records collection start before restoring a previous End',()=>{
+    const {call,prior,startup,service}=restoredLaunch();
+    const onset={kind:'onset',source:'A',reason:'started'};
+    const managed=[startup[0],onset,...startup.slice(1)];
+    assert.equal(verifyStartup(managed,service,call,true),true);
+    assert.equal(verifyStartup([startup[0],onset,...startup.slice(4)],service,call,true),false);
+    assert.throws(()=>verifyStartup(managed,service,call),assert.AssertionError);
+    assert.throws(()=>verifyStartup(startup,service,call,true),assert.AssertionError);
+    for (const change of [
+        p=>p[1].reason='attached', p=>p[1].source='B', p=>p[1].kind='tap',
+        p=>p[1].call=prior, p=>p[1].call=call, p=>p[1].op=1, p=>p[1].route='state', p=>p[1].mic=true,
+        p=>p.splice(1,0,onset), p=>p.splice(3,0,onset), p=>p.splice(2,0,p[2]),
+        p=>p.splice(2,0,{kind:'tap',reason:'start'}), p=>p.splice(2,0,p[3]),
+        p=>p.splice(2,0,p.splice(1,1)[0]), p=>p[4].mic=true, p=>p[8].granted=true,
+        (_,s)=>s.splice(1,1), (_,s)=>s.unshift(s.pop())
+    ]) {
+        const p=structuredClone(managed), s=structuredClone(service);
+        change(p,s);
+        assert.throws(()=>verifyStartup(p,s,call,true),assert.AssertionError,String(change));
     }
 });
 

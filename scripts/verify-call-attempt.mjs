@@ -58,7 +58,17 @@ export function verifyResponses(action, requests, statuses) {
 // A cold launch may restore a previous end marker. No action on that ID
 // is permitted. Require an independently linked, empty first state read
 // before any new intent, and keep every later event scoped to this call.
-export function verifyStartup(phone, service, call) {
+export function verifyStartup(phone, service, call, managed=false) {
+    // Only a launch with a collection ticket records onset, synchronously
+    // between begin and restoration. An attachment cannot prove cold startup.
+    assert.equal(phone.filter(e=>e.kind==='onset').length,managed?1:0);
+    if (managed) {
+        const [begin,onset]=phone;
+        assert(begin.kind==='begin' && !begin.call && onset?.kind==='onset');
+        assert(onset.source===begin.source && onset.reason==='started');
+        const fields=['v','run','epoch','source','seq','wall','ms','kind','reason'];
+        assert(Object.keys(onset).every(k=>fields.includes(k)));
+    }
     const prior=phone.filter(e=>e.kind==='restoredEnd');
     const current=e=>!e.call || e.call===call;
     if (!prior.length) {
@@ -66,19 +76,20 @@ export function verifyStartup(phone, service, call) {
         return false;
     }
     const [old]=prior;
-    assert(prior.length===1 && old===phone[1] && phone[0].kind==='begin' && !phone[0].call);
+    const index=managed?2:1;
+    assert(prior.length===1 && old===phone[index] && phone[0].kind==='begin' && !phone[0].call);
     assert(old.call && old.call!==call && ['canceled','declined','withdrew','hungUp'].includes(old.termination));
     const read=phone.findIndex(e=>e.kind==='applied');
-    assert(read>1 && phone.slice(read).every(current));
+    assert(read>index && phone.slice(read).every(current));
     const applied=phone[read], req=applied.appliedRequest;
     const empty=e=>!e.call && e.ended===false && e.granted===false;
     assert(req && empty(applied));
-    const startup=phone.slice(2,read);
+    const startup=phone.slice(index+1,read);
     for (const e of startup) {
         if (e.call) {
             assert(e.call===old.call && (e.kind==='scene' ||
                 (e.kind==='render' && e.mic===false && e.live===false && e.fresh===false)));
-        } else assert(['installation','scene','cancel','path','send','response','decoded','onset'].includes(e.kind));
+        } else assert(['installation','scene','cancel','path','send','response','decoded'].includes(e.kind));
     }
     const io=startup.filter(e=>['send','response','decoded'].includes(e.kind));
     assert.deepEqual(io.map(e=>e.kind),['send','response','decoded']);
@@ -222,7 +233,7 @@ export function verifyCallAttempt(root) {
     for (const row of result.endpoints) {
         const phone=events.filter(e=>e.source===row.source);
         assert(phone.some(e=>e.kind==='render' && e.mic===false && e.live===false));
-        if (verifyStartup(phone,service,result.call)) restored++;
+        if (verifyStartup(phone,service,result.call,action==='collected')) restored++;
         const count=!negotiating && row.source!==label(approval)?0:1;
         assert.equal(phone.filter(e=>e.kind==='approvalSubmission').length,challenge?0:count);
         assert.equal(phone.filter(e=>e.kind==='authorityResult' && e.reason==='confirmed').length,early?0:count);

@@ -18,7 +18,9 @@ import { capture, randomID } from '../Backend/diagnostics.mjs';
 
 process.umask(0o077);
 const [work, variant, action, permission='revoke', first='John', approval=first] = process.argv.slice(2);
-assert(realpathSync(work) === work && /^Phase23\.[A-Za-z0-9]{8}$/.test(basename(work)) &&
+const audioSetup = /^AudioSetup\.[A-Za-z0-9]{8}$/.test(basename(work)) &&
+    variant==='developer' && ['enroll','compare'].includes(action);
+assert(realpathSync(work) === work && (audioSetup || /^Phase23\.[A-Za-z0-9]{8}$/.test(basename(work))) &&
     (statSync(work).mode & 0o077) === 0, 'Expected a private simulator test root');
 assert(['developer','standard','instrumented'].includes(variant) ||
     (variant==='legacy' && action==='enroll'));
