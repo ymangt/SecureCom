@@ -49,6 +49,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     private(set) var ends = [String]()
     private(set) var actions = [V3Request.End]()
     var owners = [TestHandshake]()
+    let audio = InitialAudioFixture()
     var hold = Set<Point>()
     var waiting = [Point: CheckedContinuation<Void, Never>]()
     var veto: String?
@@ -67,7 +68,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
 
     func model(clock: AudioLeaseClock? = nil) -> CallModel {
         CallModel(enrollment: account, defaults: defaults, leaseClock: clock, identity: self, service: self,
-                  storage: self, factory: { [weak self] _, _ in
+                  storage: self, microphone: audio, factory: { [weak self] _, _ in
             guard let self else { throw CancellationError() }
             return await self.make()
         })
@@ -97,6 +98,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     }
 
     func clean() {
+        audio.clean()
         hold.removeAll()
         for point in Array(waiting.keys) { release(point) }
         defaults.removePersistentDomain(forName: suite)
@@ -142,9 +144,13 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     }
 
     @MainActor func wait(_ watch: V3Transport.Watch) async throws {
-        guard case .changes = watch else { return XCTFail("Unexpected presence") }
-        await suspend(.watch)
-        try Task.checkCancellation()
+        switch watch {
+        case .changes:
+            await suspend(.watch)
+            try Task.checkCancellation()
+        case .presence(let id):
+            try await audio.watch(id)
+        }
     }
 
     private func view() -> [String: Any] {
@@ -172,7 +178,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     @MainActor func send(_ route: V3Request) async throws -> V3Transport.Observation {
         let started = clockStart ?? ContinuousClock.now
         func response(_ reply: V3Reply) -> V3Transport.Observation {
-            .init(reply: reply, started: started, version: descriptor1)
+            .init(reply: reply, started: started, version: audio.version ?? descriptor1)
         }
         func reply(_ body: [String: Any]) throws -> V3Transport.Observation {
             let all = body.merging(["protocol": "sc3", "suite": "0002"]) { _, value in value }
@@ -188,9 +194,14 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             if let rejected { throw rejected }
             return response(.directory(snapshot))
         case .state(_, let session, let renew, let recovery):
-            XCTAssertNil(session)
             XCTAssertNil(recovery)
             XCTAssertFalse(renew)
+            if let session {
+                let body = audio.view(view(), session: session)
+                let result = try reply(body)
+                try await audio.read()
+                return result
+            }
             let rejected = rejectRequest
             let snapshot = try reply(view())
             lastStart = started
@@ -235,6 +246,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             ])
         case .relayPush(_, let sequence, let bytes):
             pushes.append(.init(sequence: sequence, bytes: bytes))
+            if bytes == Data([5]) { await audio.wait(.receiptAck) }
             await suspend(.push)
             if lostPush { lostPush = false; throw URLError(.timedOut) }
             return response(.acceptedThrough(sequence))
@@ -261,9 +273,9 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             if failEnd { throw URLError(.notConnectedToInternet) }
             if id == callID { ended = true }
             return terminal
-        case .token:
-            XCTFail("No media capability in Phase 2")
-            throw V3Error.invalid
+        case .token(let call, let request, let participant):
+            XCTAssertEqual(participant, descriptor1)
+            return try reply(await audio.token(call: call, request: request, participant: participant))
         }
     }
 }
@@ -306,7 +318,10 @@ final class TestHandshake: HandshakeOwner {
             XCTAssertEqual(data, Data([3]))
             await fixture.suspend(.wire)
             return .init(stage: .accepted, outbound: [Data([4])])
+        case .begin, .activate, .release:
+            return try await fixture.audio.advance(event)
         case .poll:
+            if fixture.audio.began { return try await fixture.audio.advance(event) }
             await fixture.suspend(.poll)
             return .init(stage: .confirming, outbound: [])
         case .endOfStream:

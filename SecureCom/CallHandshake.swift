@@ -8,8 +8,8 @@ nonisolated struct CallBinding: Sendable {
     var slot: UInt8 { peer.identity.person == .john ? 1 : 2 }
 }
 
-/// A narrower interface than the SDK. Nothing reachable via an approval
-/// operation can request a media grant, start a room, or open the microphone.
+/// One owner, including the transition out of ACCEPT. The service driver
+/// has no API for recovery, republishing or swapping the established channel.
 nonisolated protocol HandshakeOwner: Sendable {
     var publicKey: Data { get }
     func prepare(_ challenge: V3Challenge, now: UInt64) async throws -> ApprovalAuthorization.Prepared
@@ -21,10 +21,13 @@ nonisolated protocol HandshakeOwner: Sendable {
 
 nonisolated enum HandshakeEvent: Sendable {
     case start, wire(Data), poll, endOfStream
+    case begin(InitialAudioGrant, token: String)
+    case activate(InitialAudioGrant)
+    case release(InitialAudioGrant)
 }
 
 nonisolated struct HandshakeStep: Sendable {
-    enum Stage: Sendable { case negotiating, confirming, accepted, ended }
+    enum Stage: Sendable, Equatable { case negotiating, confirming, accepted, audio(InitialAudioSample), ended }
     let stage: Stage
     let outbound: [Data]
 }
@@ -44,7 +47,7 @@ actor CallHandshake: HandshakeOwner {
             participants: binding.descriptor.participants, devices: peer.devices,
             ownSlot: binding.slot, ownKey: peer.identity.publicKey, compared: peer.compared
         )
-        call = try ProtectedAudioCall()
+        call = try ProtectedAudioCall.microphoneCall()
     }
 
     func prepare(_ challenge: V3Challenge, now: UInt64) async throws -> ApprovalAuthorization.Prepared {
@@ -82,22 +85,33 @@ actor CallHandshake: HandshakeOwner {
         case .wire(let bytes): next = .wire(bytes)
         case .poll: next = .poll
         case .endOfStream: next = .endOfStream
+        case .begin(let grant, let token): next = .begin(grant.grant, token: token)
+        case .activate(let grant): next = .activate(grant.grant)
+        case .release(let grant): next = .release(grant.grant)
         }
         let result = try await call.advance(next)
-        guard !result.inputAdmitted, !result.playoutAdmitted,
+        if result.end != nil {
+            guard !result.inputAdmitted, !result.systemInputRunning, !result.playoutAdmitted
+            else { call.revoke(); throw V3Error.invalid }
+            return HandshakeStep(stage: .ended, outbound: result.wire)
+        }
+        if let phase = InitialAudioSample.Stage(result.phase) {
+            let sample = InitialAudioSample(stage: phase, generation: result.generation, sealed: result.sealed,
+                                            sent: result.sent, probes: result.probes, received: result.received,
+                                            inserted: result.inserted, capture: result.inputAdmitted,
+                                            systemInput: result.systemInputRunning, playout: result.playoutAdmitted)
+            return HandshakeStep(stage: .audio(sample), outbound: result.wire)
+        }
+        guard result.generation == 0, !result.inputAdmitted, !result.systemInputRunning, !result.playoutAdmitted,
               [result.encoded, result.submitted, result.droppedBeforePacer, result.sealed, result.sent,
                result.received, result.probes, result.inserted, result.discarded].allSatisfy({ $0 == 0 })
         else { call.revoke(); throw V3Error.invalid }
         let stage: HandshakeStep.Stage
-        if result.end != nil {
-            stage = .ended
-        } else {
-            switch result.phase {
-            case .handshake: stage = .negotiating
-            case .confirming, .accepting: stage = .confirming
-            case .accepted: stage = .accepted
-            default: call.revoke(); throw V3Error.invalid
-            }
+        switch result.phase {
+        case .handshake: stage = .negotiating
+        case .confirming, .accepting: stage = .confirming
+        case .accepted: stage = .accepted
+        default: call.revoke(); throw V3Error.invalid
         }
         return HandshakeStep(stage: stage, outbound: result.wire)
     }
@@ -107,5 +121,24 @@ actor CallHandshake: HandshakeOwner {
     func close() async -> Bool {
         consent = nil
         return await call.close()
+    }
+}
+
+private extension InitialAudioSample.Stage {
+    nonisolated init?(_ phase: ProtectedStage) {
+        switch phase {
+        case .matching: self = .matching
+        case .tracking: self = .tracking
+        case .binding: self = .binding
+        case .arming: self = .arming
+        case .probes: self = .probes
+        case .ready: self = .ready
+        case .refreshing: self = .refreshing
+        case .activating: self = .activating
+        case .receipt: self = .receipt
+        case .confirmed: self = .confirmed
+        case .released: self = .released
+        default: return nil
+        }
     }
 }

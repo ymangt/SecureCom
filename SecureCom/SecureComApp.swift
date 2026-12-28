@@ -18,7 +18,8 @@ struct SecureComApp: App {
 
     // All windows share one installation, state observer and call attempt.
     @Environment(\.scenePhase) private var scenePhase
-    @State private var model = CallModel()
+    static let sharedModel = CallModel()
+    @State private var model = SecureComApp.sharedModel
     @State private var polling: Task<Void, Never>?
 
     var body: some Scene {

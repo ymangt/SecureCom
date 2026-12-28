@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 import os
 import plistlib
+import re
 from pathlib import Path
 import runpy
 import stat
@@ -20,6 +21,8 @@ NAMES = ("SecureMedia", "LiveKitWebRTC", "RustLiveKitFFI")
 FORBIDDEN = CHECK["FORBIDDEN"] + (b"SC_PEER_FIXTURE", b"SSLKEYLOGFILE", b"sc_compare_exporters",
                                   b"scInstallProtection:perform:ticket:", b"PeerVerificationUITests",
                                   b"SC_FIXTURE", b"SC_TEST_SUITE", b"SC_ROLE", b"SC_SDK_PROBES",
+                                  b"SC_INITIAL_AUDIO", b"SC_AUDIO_CASE", b"SC_AUDIO_SIDE",
+                                  b"SC_ALLOW_LOCAL_MICROPHONE", b"SimulatorMicrophoneTests",
                                   b"-----BEGIN PRIVATE KEY-----", b"-----BEGIN EC PRIVATE KEY-----")
 MACH = {bytes.fromhex(s) for s in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "bebafeca",
                                   "cafebabf", "bfbafeca")}
@@ -28,6 +31,24 @@ MACH = {bytes.fromhex(s) for s in ("feedface", "feedfacf", "cefaedfe", "cffaedfe
 def require(ok, reason):
     if not ok:
         raise SystemExit("Protected app check failed for " + reason)
+
+
+def application_boundary(folder):
+    # Phase 3.1 has an explicit preflight and an internal Join. Only the
+    # hosted XCTest can invoke either. Reject additional references, including
+    # SwiftUI actions, even in a build where the optimizer removes the symbol.
+    allowed = {
+        "requestRecordPermission": ["InitialAudio.swift"],
+        "requestMicrophoneAccess": ["CallModel.swift"],
+        "joinAudio": ["CallAttemptDriver.swift", "CallModel.swift", "CallModel.swift"],
+        "microphoneCall": ["CallHandshake.swift"],
+    }
+    uses = {name: [] for name in allowed}
+    names = re.compile(r"\b(?:" + "|".join(allowed) + r")\b")
+    for path in sorted(folder.rglob("*.swift")):
+        for name in names.findall(path.read_text()):
+            uses[name].append(str(path.relative_to(folder)))
+    require(uses == allowed, "initial audio entry points")
 
 
 def distribution(folder):
@@ -136,9 +157,18 @@ def embedded(app, sdk):
                 (not preview.exists() or dependencies(preview) == dependencies(main)), "app launcher linkage")
     app_data = image.read_bytes()
     require(all(s in app_data for s in (b"Peer acceptance verified", b"Microphone off", b"Audio unavailable")) and
-            not any(s in app_data for s in (b"requestRecordPermission", b"Join Audio", b"prepare-microphone",
-                                              b"setMicrophoneEnabled", b"AVAudioEngine", b"LiveKitSwift")),
-            "approval-only application")
+            not any(s in app_data for s in (b"Join Audio", b"prepare-microphone", b"setMicrophoneEnabled",
+                                              b"AVAudioEngine", b"LiveKitSwift")),
+            "approval-only controls")
+    symbols = subprocess.check_output(["/usr/bin/nm", "-arch", "arm64", "-gu", image])
+    owners = [s for s in symbols.splitlines() if b"ProtectedAudioCall" in s]
+    require(0 < len(owners) < 256, "protected microphone owner")
+    imports = subprocess.check_output(["/usr/bin/xcrun", "swift-demangle", "--compact", *owners],
+                                      stdin=subprocess.DEVNULL, timeout=20)
+    require(b"SecureMedia.ProtectedAudioCall.microphoneCall()" in imports and
+            b"SecureMedia.ProtectedAudioCall.Output.systemInputRunning.getter" in imports and
+            b"SecureMedia.ProtectedAudioCall.__allocating_init(" not in imports,
+            "protected microphone owner")
     require(dependencies(image) == ({api, "@rpath/SecureCom.debug.dylib"} if debug.exists() else {api}),
             "direct app linkage")
     with TemporaryDirectory(prefix="sc-embed-") as work:
@@ -170,6 +200,7 @@ if __name__ == "__main__":
     verify.add_argument("sdk", choices=("iphoneos", "iphonesimulator"))
     args = parser.parse_args()
     CHECK["inputs"]()
+    application_boundary(ROOT / "SecureCom")
     if args.command == "prepare":
         prepare(args.zip)
     distribution(DIST)

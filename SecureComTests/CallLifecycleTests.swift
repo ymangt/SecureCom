@@ -210,7 +210,7 @@ final class CallLifecycleTests: XCTestCase {
     }
 }
 @MainActor
-private final class ManualLeaseClock {
+final class ManualLeaseClock {
     private var instant = ContinuousClock.now
     private var waits: [UUID: (ContinuousClock.Instant, AsyncStream<Void>.Continuation)] = [:]
 

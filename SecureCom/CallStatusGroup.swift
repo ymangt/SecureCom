@@ -62,7 +62,13 @@ struct CallStatusGroup: View {
     }
     private var audioRow: some View {
         HStack(alignment: .top, spacing: size.isAccessibilitySize ? 8 : 18) {
-            CallIcon(kind: .micOff)
+            if let on = call.model.audioPhase.microphoneOn {
+                CallIcon(kind: on ? .micOn : .micOff)
+            } else {
+                Image(systemName: "ellipsis.circle")
+                    .frame(width: 28, height: 26)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Service · \(call.room)")
                     .accessibilityIdentifier("room-access")
@@ -77,7 +83,7 @@ struct CallStatusGroup: View {
     }
 
     private var endedMicrophone: some View {
-        Label(call.audioDescription, systemImage: "mic.slash")
+        Label(call.audioDescription, systemImage: call.model.audioPhase == .off ? "mic.slash" : "ellipsis.circle")
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, size.isAccessibilitySize ? 14 : 26)
             .padding(.vertical, 12)

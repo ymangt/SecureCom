@@ -72,6 +72,7 @@ struct CallPresentation {
     var subtitle: String {
         if model.orphaned { return "End this call and start a new one. Both phones must approve again." }
         if model.active && !model.peerVerified { return "End the call and compare installation numbers first." }
+        if model.audioPhase != .off { return "\(peer)’s phone verified" }
         if current && model.peerVerified { return "\(peer)’s phone verified · Microphone off" }
         return "You · \(person.rawValue) · \(DeviceIdentity.label)"
     }
@@ -81,15 +82,29 @@ struct CallPresentation {
         return model.state.roomAccess ? "Both approved" : "Locked"
     }
     var revocation: String? { model.state.ended ? "Approvals revoked" : nil }
-    var audioDescription: String { "Microphone off · Audio unavailable" }
+    var audioDescription: String {
+        if model.audioPhase != .off {
+            if model.stop == .retry { return "Microphone stop unconfirmed" }
+            if model.stop == .stopping { return "Stopping microphone…" }
+        }
+        switch model.audioPhase {
+        case .off: return "Microphone off · Audio unavailable"
+        case .joining: return "Microphone off · Checking protected audio"
+        case .starting: return "Starting microphone…"
+        case .running: return "Microphone on · Checking audio"
+        case .retiring: return "Stopping microphone…"
+        }
+    }
 
     var endTitle: String {
         if model.awaitingEndConfirmation { return model.submittingEnd ? "Ending…" : "Retry Ending Call" }
+        if model.endAction == .hungUp { return model.endAction.actionTitle }
         if model.state.roomAccess || model.orphaned { return "End Call" }
         return model.endAction.actionTitle
     }
 
     var notices: [String] {
+        if model.audioPhase != .off { return ["The service can see call activity."] }
         if model.active {
             return ["This call checks both phones. Audio stays off.", "The service can see call activity."]
         }

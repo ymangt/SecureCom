@@ -20,6 +20,19 @@ private struct LocalCallEnd: Codable, Equatable {
 final class CallModel {
     enum Stage { case idle, authorizing, submitting, waiting, securing, accepted }
     enum Stop { case stopping, retry }
+    enum AudioPhase {
+        case off, joining, starting, running, retiring
+
+        // Neither an outstanding start nor an unconfirmed stop can prove
+        // that the system microphone is off.
+        var microphoneOn: Bool? {
+            switch self {
+            case .off, .joining: false
+            case .starting, .retiring: nil
+            case .running: true
+            }
+        }
+    }
     #if targetEnvironment(simulator)
     var serverAddress = "http://127.0.0.1:8787"
     #else
@@ -36,6 +49,11 @@ final class CallModel {
     private(set) var hasReceivedState = false
     private(set) var stage = Stage.idle
     private(set) var stop: Stop?
+    private(set) var audioPhase = AudioPhase.off
+    private var audioEstablished = false
+    @ObservationIgnored private(set) var audioProgress = InitialAudioProgress()
+    @ObservationIgnored private var requestingMicrophone = false
+    private let microphone: any MicrophoneAccess
     private(set) var submittingEnd = false
     private(set) var peerVerified = false
     private(set) var verification: PeerVerification?
@@ -81,12 +99,14 @@ final class CallModel {
          leaseClock: AudioLeaseClock? = nil, identity: (any CallIdentity)? = nil,
          requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil,
          service: (any CallService)? = nil, storage: (any PeerStorage)? = nil,
+         microphone: (any MicrophoneAccess)? = nil,
          factory: @escaping CallAttemptDriver.Factory = { try CallHandshake($0, directory: $1) }) {
         self.leaseClock = leaseClock ?? AudioLeaseClock()
         self.identity = identity ?? DeviceIdentity()
         self.service = service
         self.storage = storage
         self.factory = factory
+        self.microphone = microphone ?? SystemMicrophoneAccess()
         self.defaults = defaults
         if let requestData {
             self.requestData = requestData
@@ -230,6 +250,9 @@ final class CallModel {
 
     var endAction: CallEndReason {
         if let localEnd { return localEnd.action }
+        // Probe traffic or starting the microphone alone does not establish
+        // a conversation. Freeze the action before retiring the attempt.
+        if audioEstablished { return .hungUp }
         guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
             return .canceled
         }
@@ -371,6 +394,9 @@ extension CallModel {
             activation += 1
             checkInstallation()
         }
+        // During initial audio even a short interruption invalidates the
+        // authorization. A permission prompt before Join has no audio intent.
+        if phase != .active, audioPhase != .off, let driver { stopLocally(driver.binding.id) }
         if phase == .background {
             verification?.cancel()
             verification = nil
@@ -450,7 +476,7 @@ extension CallModel {
                 connectionIssue = "The call or installation couldn’t be verified."
                 terminal = true
             }
-            if terminal, let driver { stopLocally(driver.binding.id, failure: true) }
+            if terminal || audioPhase != .off, let driver { stopLocally(driver.binding.id, failure: true) }
         }
     }
 
@@ -728,7 +754,7 @@ extension CallModel {
             retire()
             return
         }
-        message = "Couldn’t verify this call. Audio stayed off."
+        message = audioPhase == .off ? "Couldn’t verify this call. Audio stayed off." : "Couldn’t continue protected audio."
         stopLocally(attempt.binding.id, failure: true)
     }
 
@@ -755,7 +781,9 @@ extension CallModel {
         localEnd = pending
         retire(failure: failure, expired: expired)
         setDeadline(nil)
-        if expired { message = "Call approval expired. Audio stayed off." }
+        if expired {
+            message = audioPhase == .off ? "Call approval expired. Audio stayed off." : "Call approval expired."
+        }
         defaults.set(try? JSONEncoder().encode(pending), forKey: Self.localEndKey)
         if checkFirst {
             // A conflict on its own is ambiguous. Reconcile the original
@@ -773,6 +801,11 @@ extension CallModel {
         driver = nil
         stage = .idle
         owner.revoke()
+        if audioPhase != .off {
+            audioPhase = .retiring
+            audioEstablished = false
+            audioProgress = InitialAudioProgress()
+        }
         attemptTask?.cancel()
         attemptTask = nil
         retiring = owner
@@ -790,7 +823,9 @@ extension CallModel {
                 event.deadline = max(0, event.wall + Int(ms))
             }
         }
-        off(owner.binding.id)
+        // Closing admission is immediate. Only close() can confirm that
+        // the running engine has stopped and all handoffs have drained.
+        if audioPhase == .off { off(owner.binding.id) }
         #endif
         retryStop()
     }
@@ -808,6 +843,8 @@ extension CallModel {
                 self.recording = nil
                 #endif
                 self.retiring = nil
+                self.audioPhase = .off
+                self.audioProgress = InitialAudioProgress()
                 self.stop = nil
             } else { self.stop = .retry }
         }
@@ -862,10 +899,109 @@ extension CallModel {
 
     func recordAudioRender() {
         Diagnostics.current?.record(.render, call: state.callID) {
-            $0.mic = false
+            $0.mic = audioPhase.microphoneOn
             $0.live = false
             $0.fresh = hasCurrentState
         }
     }
     #endif
+}
+
+// MARK: Initial audio authority
+
+extension CallModel {
+    struct AudioEntry {
+        var accepted, available, ending: Bool
+        var permitsIntent: Bool { accepted && available && !ending }
+    }
+
+    var audioEntry: AudioEntry {
+        AudioEntry(accepted: stage == .accepted && hasCurrentState && peerVerified &&
+                       state.roomAccess && slots == [1, 2],
+                   available: audioPhase == .off && !requestingMicrophone && stop == nil && !closureUnconfirmed,
+                   ending: awaitingEndConfirmation)
+    }
+
+    private func acceptedAttempt(_ renderedID: String) -> CallAttemptDriver? {
+        guard audioEntry.permitsIntent, let driver, driver.binding.id == renderedID,
+              (try? owns(driver)) != nil else { return nil }
+        return driver
+    }
+
+    /// No permission request runs as a side effect of approval or TLS. Even
+    /// a successful system prompt leaves the call waiting for a separate Join.
+    func requestMicrophoneAccess(_ renderedID: String) async {
+        guard let attempt = acceptedAttempt(renderedID), !microphone.granted else { return }
+        requestingMicrophone = true
+        let allowed = await microphone.request()
+        requestingMicrophone = false
+        guard driver === attempt, (try? owns(attempt)) != nil else { return }
+        message = allowed && microphone.granted ? nil : "Allow microphone access in Settings to join audio."
+    }
+
+    /// Exercised by the hosted simulator checks. User controls stay unavailable
+    /// until monitoring and generation retirement are integrated.
+    func joinAudio(_ renderedID: String) {
+        guard let attempt = acceptedAttempt(renderedID) else { return }
+        guard microphone.granted else {
+            message = "Allow microphone access in Settings to join audio."
+            return
+        }
+        message = nil
+        audioPhase = .joining
+        attempt.joinAudio()
+    }
+
+    func checkAudio(_ attempt: CallAttemptDriver) throws {
+        try owns(attempt)
+        guard stage == .accepted, audioPhase != .off, hasCurrentState, peerVerified, stop == nil,
+              !closureUnconfirmed, slots == [1, 2], state.roomAccess, deadline != nil,
+              microphone.granted else { throw V3Error.invalid }
+    }
+
+    func awaitingPresence(_ version: String, for attempt: CallAttemptDriver) throws -> Bool {
+        try checkAudio(attempt)
+        return self.version == version
+    }
+
+    func authorizeAudio(_ decision: AudioDecision, session: String, response: V3Transport.Observation,
+                        for attempt: CallAttemptDriver) throws -> InitialAudioGrant? {
+        try checkAudio(attempt)
+        guard case .view(let view) = response.reply, view.descriptor == attempt.binding.descriptor,
+              view.acceptedSlots == [1, 2], view.state.audioSessionCurrent == true,
+              view.state.audioLeaseRenewed == false, view.state.recoveryID == nil,
+              view.state.missingAudio?.isEmpty != false, view.state.participantRemovalPending != true,
+              let listening = view.audioPresenceReady, let remaining = view.state.audioLeaseRemainingMs,
+              let directory else { throw V3Error.invalid }
+        // A concurrent poll may have supplied a stricter bound. Even a
+        // reply too old to replace the view can shorten the session.
+        try apply(response)
+        try checkAudio(attempt)
+        guard let deadline else { throw V3Error.invalid }
+        let bound = min(deadline, response.started + .milliseconds(remaining))
+        setDeadline(bound)
+        try checkAudio(attempt)
+        guard decision == .begin && audioPhase == .joining ||
+              decision == .activate && audioProgress.latest?.stage == .refreshing ||
+              decision == .release && audioProgress.latest?.stage == .confirmed else { throw V3Error.invalid }
+        if !listening && decision == .begin { return nil }
+        guard listening, self.version == response.version, response.version != nil else { throw V3Error.invalid }
+        try review(directory, expected: attempt.binding.peer)
+        try checkAudio(attempt)
+        let now = leaseClock.now()
+        guard now >= response.started, now < response.started + .seconds(1), now < bound else { throw V3Error.invalid }
+        if decision == .release { audioPhase = .starting }
+        return InitialAudioGrant(decision: decision, callID: attempt.binding.id, slot: attempt.binding.slot,
+                                 session: session, deadline: bound, foreground: phase == .active,
+                                 intent: audioPhase != .off, permission: microphone.granted, presence: listening)
+    }
+
+    func observeAudio(_ sample: InitialAudioSample, decision: AudioDecision,
+                      for attempt: CallAttemptDriver) throws {
+        try checkAudio(attempt)
+        try audioProgress.record(sample, decision: decision)
+        if sample.systemInput, audioPhase != .running { audioPhase = .running }
+        // The End label observes this one change, never the frame counters.
+        if !audioEstablished && audioProgress.hasDuplexProgress { audioEstablished = true }
+    }
 }

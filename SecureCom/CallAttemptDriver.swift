@@ -33,6 +33,7 @@ actor CallAttemptDriver {
     }
     private let admission = Mutex(Admission())
     private let updates = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private let join = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
     private var claimed = false
     private var creating = false
     private var creationDone = [CheckedContinuation<Void, Never>]()
@@ -50,6 +51,11 @@ actor CallAttemptDriver {
 
     nonisolated func stateChanged() { updates.continuation.yield() }
 
+    nonisolated func joinAudio() {
+        join.continuation.yield()
+        join.continuation.finish()
+    }
+
     nonisolated func revoke() {
         let owner = admission.withLock { state -> (any HandshakeOwner)? in
             if state.revoked { return nil }
@@ -57,6 +63,7 @@ actor CallAttemptDriver {
             return state.owner
         }
         owner?.revoke()
+        join.continuation.finish()
         updates.continuation.finish()
     }
 
@@ -291,14 +298,110 @@ extension CallAttemptDriver {
         }
     }
 
+    private enum RelayEvent: Sendable {
+        case reply(V3Reply)
+        case join, tick
+    }
+
+    private func issueToken() async throws -> V3Credentials {
+        try check()
+        guard let model else { throw CancellationError() }
+        try await model.checkAudio(self)
+        _ = try await model.revalidate(self)
+        try await model.checkAudio(self)
+        let peer = binding.peer
+        let participant = binding.descriptor.participants[Int(binding.slot) - 1]
+        let request = UUID().uuidString.lowercased()
+        try check()
+        // An ambiguous token response is terminal. Never issue a replacement.
+        let response = try await service.send(.token(callID: binding.id, requestID: request, participant: participant))
+        try check()
+        try await model.checkAudio(self)
+        guard case .credentials(let token) = response.reply,
+              token.url == peer.profile.media, token.participant == participant,
+              token.room == "securecom-" + binding.id, token.requestID == request,
+              token.recoveryID == nil, (1...16384).contains(token.token.utf8.count) else { throw V3Error.invalid }
+        try V3Codec.distinct(binding.id, binding.descriptor.participants[0],
+                             binding.descriptor.participants[1], token.presenceID, request)
+        return token
+    }
+
+    /// A held presence request only lasts through initial setup. No resumption
+    /// or lease extension is allowed here. Interrupt even a suspended SDK call.
+    private func holdPresence(_ session: String) async throws -> RelayEvent {
+        do {
+            try check()
+            try await service.wait(.presence(session))
+            throw V3Error.invalid
+        } catch {
+            if !Task.isCancelled {
+                // A remote End or session replacement wakes presence and
+                // the relay independently. Revoke even if advance is still
+                // suspended, then reconcile the original call exactly once.
+                await transportFailed(error)
+            }
+            throw error
+        }
+    }
+
+    private func transportFailed(_ error: Error, duringHandshake: Bool = false) async {
+        if case V3Error.response(409, _) = error {
+            // End may wake the pull before the change notification.
+            revoke()
+            await model?.relayClosed(self)
+        } else {
+            if duringHandshake { try? await progress(.handshakeFailed) }
+            revoke()
+            await model?.attemptFailed(self, error: error)
+        }
+    }
+
+    private func grant(_ decision: AudioDecision, session: String) async throws -> InitialAudioGrant {
+        guard let model else { throw CancellationError() }
+        var signals = updates.stream.makeAsyncIterator()
+        while true {
+            try await model.checkAudio(self)
+            try check()
+            let response = try await service.send(.state(callID: binding.id, session: session))
+            try check()
+            if let grant = try await model.authorizeAudio(decision, session: session, response: response, for: self) {
+                try check()
+                return grant
+            }
+            // The first side can arrive before the other presence request.
+            // The existing state observer wakes us. No second /changes waiter
+            // or polling loop competes with it, and each wake requires a read.
+            guard decision == .begin, let version = response.version else { throw V3Error.invalid }
+            while try await model.awaitingPresence(version, for: self) {
+                try check()
+                guard await signals.next() != nil else { throw CancellationError() }
+            }
+        }
+    }
+
+    private func accept(_ step: HandshakeStep, decision: AudioDecision?, queue: inout OrderedRelay) async throws {
+        try check()
+        switch (decision, step.stage) {
+        case (.some(let decision), .audio(let sample)):
+            guard let model else { throw CancellationError() }
+            try await model.observeAudio(sample, decision: decision, for: self)
+            try check()
+        case (_, .ended), (nil, .negotiating), (nil, .confirming), (nil, .accepted): break
+        default: throw V3Error.invalid
+        }
+        try queue.enqueue(step.outbound)
+    }
+
     private func relay(_ owner: any HandshakeOwner, opening: HandshakeStep) async throws {
         let id = binding.id
-        try await withThrowingTaskGroup(of: V3Reply.self) { group in
+        try await withThrowingTaskGroup(of: RelayEvent.self) { group in
             var queue = OrderedRelay()
-            var reading = false, writing = false, confirmed = false, accepted = false
+            var reading = false, writing = false, confirmed = false, accepted = false, ticking = false
+            var session: String?
+            var decision: AudioDecision?
             var stage = opening.stage
             do {
-                try queue.enqueue(opening.outbound)
+                try await accept(opening, decision: nil, queue: &queue)
                 while true {
                     try await ready(requireBoth: true)
                     if stage == .ended && queue.head == nil {
@@ -312,56 +415,96 @@ extension CallAttemptDriver {
                     if stage == .accepted && queue.head == nil && !accepted {
                         try await progress(.accepted)
                         accepted = true
+                        let intent = join.stream
+                        group.addTask {
+                            var joins = intent.makeAsyncIterator()
+                            guard await joins.next() != nil else { throw CancellationError() }
+                            return .join
+                        }
                     }
                     if !reading && stage != .ended {
                         guard queue.consumed < .max else { throw V3Error.invalid }
                         let after = queue.consumed
-                        group.addTask { try await self.exchange(.relayPull(callID: id, after: after)) }
+                        group.addTask { .reply(try await self.exchange(.relayPull(callID: id, after: after))) }
                         reading = true
                     }
                     if !writing, let chunk = queue.head {
                         group.addTask {
-                            try await self.exchange(.relayPush(callID: id, seq: chunk.sequence, data: chunk.bytes))
+                            .reply(try await self.exchange(.relayPush(callID: id, seq: chunk.sequence, data: chunk.bytes)))
                         }
                         writing = true
                     }
-                    guard let reply = try await group.next() else { throw V3Error.invalid }
-                    try await ready(requireBoth: true)
-                    let step: HandshakeStep
-                    switch reply {
-                    case .acceptedThrough(let sequence):
-                        try queue.acknowledge(sequence)
-                        writing = false
-                        continue
-                    case .chunk(let sequence, let bytes):
-                        guard (1...8192).contains(bytes.count) else { throw V3Error.size }
-                        try queue.consume(sequence)
-                        step = try await owner.advance(.wire(bytes))
-                    case .idle:
-                        step = try await owner.advance(.poll)
-                    default: throw V3Error.invalid
+                    // Never release while our RECEIPT is still queued. The
+                    // authenticated peer reply and a new local read are both
+                    // necessary, even after a successful relay write.
+                    let event: HandshakeEvent
+                    if case .audio(let sample) = stage, let session, queue.head == nil,
+                       sample.stage == .refreshing || sample.stage == .confirmed {
+                        let next: AudioDecision = sample.stage == .refreshing ? .activate : .release
+                        guard (next == .activate && decision == .begin) ||
+                              (next == .release && decision == .activate) else { throw V3Error.invalid }
+                        let current = try await grant(next, session: session)
+                        decision = next
+                        event = next == .activate ? .activate(current) : .release(current)
+                    } else {
+                        // This is a local SDK observation, independent of the
+                        // outstanding long pull. At most one tick is queued.
+                        if !ticking, case .audio(let sample) = stage, sample.needsPoll {
+                            let interval = sample.stage == .released ? 50 : 20
+                            group.addTask {
+                                try await Task.sleep(for: .milliseconds(interval))
+                                return .tick
+                            }
+                            ticking = true
+                        }
+                        guard let reply = try await group.next() else { throw V3Error.invalid }
+                        try await ready(requireBoth: true)
+                        switch reply {
+                        case .reply(.acceptedThrough(let sequence)):
+                            try queue.acknowledge(sequence)
+                            writing = false
+                            continue
+                        case .reply(.chunk(let sequence, let bytes)):
+                            guard (1...8192).contains(bytes.count) else { throw V3Error.size }
+                            try queue.consume(sequence)
+                            reading = false
+                            event = .wire(bytes)
+                        case .reply(.idle):
+                            reading = false
+                            event = .poll
+                        case .tick:
+                            ticking = false
+                            guard case .audio(let sample) = stage, sample.needsPoll else { continue }
+                            event = .poll
+                        case .join:
+                            guard accepted, stage == .accepted, session == nil else { throw V3Error.invalid }
+                            let credentials = try await issueToken()
+                            let presence = credentials.presenceID
+                            session = presence
+                            group.addTask { try await self.holdPresence(presence) }
+                            let current = try await grant(.begin, session: presence)
+                            decision = .begin
+                            event = .begin(current, token: credentials.token)
+                        default: throw V3Error.invalid
+                        }
+                    }
+                    if decision != nil {
+                        guard let model else { throw CancellationError() }
+                        try await model.checkAudio(self)
                     }
                     try check()
-                    reading = false
+                    let step = try await owner.advance(event)
+                    try await accept(step, decision: decision, queue: &queue)
                     stage = step.stage
-                    try queue.enqueue(step.outbound)
                 }
             } catch {
+                if session != nil { owner.revoke() }
                 group.cancelAll()
                 // A terminal transport failure has no further input. Never
                 // equate EOF with a verified peer close or a new authority.
                 if !admission.withLock({ $0.revoked }) {
-                    _ = try? await owner.advance(.endOfStream)
-                    if case V3Error.response(409, _) = error {
-                        // End wakes the opposite HTTP pull before a change
-                        // notification necessarily reaches that phone.
-                        revoke()
-                        await model?.relayClosed(self)
-                    } else {
-                        try? await progress(.handshakeFailed)
-                        revoke()
-                        await model?.attemptFailed(self, error: error)
-                    }
+                    if session == nil { _ = try? await owner.advance(.endOfStream) }
+                    await transportFailed(error, duringHandshake: session == nil)
                 }
                 throw error
             }

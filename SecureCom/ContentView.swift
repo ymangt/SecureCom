@@ -124,6 +124,9 @@ struct ContentView: View {
             .onChange(of: model.stage, initial: true) {
                 model.recordAudioRender()
             }
+            .onChange(of: model.audioPhase) {
+                model.recordAudioRender()
+            }
             .sheet(isPresented: $showsFullTrace) {
                 FullCallTrace(trace: model.trace)
             }
