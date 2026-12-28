@@ -122,10 +122,18 @@ function decline() {
             {kind:'send',route:'approve',req,call,op:7}];
         files[i+1]=[{kind:'begin'},...(source==='A'?signed:[]),
             {kind:'applied',call,ended:true,termination:'declined',fresh:true,granted:false},
-            {kind:'end',drops:0}].map((e,j)=>({...e,source,epoch,seq:j+1}));
+            {kind:'end',drops:0}].map((e,j)=>({...e,v:1,run,source,epoch,seq:j+1}));
     }
     return trial;
 }
+
+test('decline evidence cannot link a send from another capture or schema',()=>{
+    for (const change of [{run:'0'.repeat(32)},{v:2},{run:undefined}]) {
+        const trial=decline();
+        Object.assign(trial.files[1].find(e=>e.kind==='send'),change);
+        assert.equal(acceptance(trial).status,'inconclusive');
+    }
+});
 
 test('decline permits successful signing but blocks grants, tokens, input and missing end evidence',()=>{
     assert.equal(acceptance(decline()).status,'pass');

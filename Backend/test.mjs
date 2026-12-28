@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes, randomInt, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomInt, randomUUID, sign } from 'node:crypto';
 import { request as httpsRequest } from 'node:https';
 import { chmodSync, mkdirSync, writeFileSync, symlinkSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,10 +80,23 @@ test('phone budgets bound source churn and isolate state, hangup and long waits'
     assert(allow('/state','another','John'));
 });
 
+const v3 = {protocol:'sc3',suite:'0002'};
+const mediaReply = () => ({url:'ws://127.0.0.1:7880',token:'test-only'});
+const tokenRequest = () => ({...v3,presence:'v1',recovery:'v1',audioLease:'v2',requestID:randomUUID()});
+
+async function admitted(predicate) {
+    const limit = performance.now() + 3000;
+    while (!predicate()) {
+        assert.ok(performance.now() < limit, 'Timed out observing admission or cleanup');
+        await new Promise(resolve=>setImmediate(resolve));
+    }
+}
+
 test('phone HTTPS limits registration while enrolled state remains available', async t => {
     const root = secureDirectory(mkdtempSync(join(tmpdir(),'sc-phone-tls-')));
     const tls = testTLS(root,'127.0.0.1');
-    const {server} = createService({directory:root,tls});
+    const {server} = createService({directory:root,tls,
+        profile:{approval:'https://calls.example.test:8788',media:'wss://audio.example.test'}});
     t.after(async () => {
         await new Promise(resolve => server.close(resolve));
         rmSync(root,{recursive:true,force:true});
@@ -95,7 +108,8 @@ test('phone HTTPS limits registration while enrolled state remains available', a
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
     const post = (path,body,session) => new Promise((resolve,reject) => {
-        const headers = session ? {Authorization:'Bearer '+session} : {};
+        const headers = {'Content-Type':'application/json'};
+        if (session) headers.Authorization = 'Bearer '+session;
         const req = httpsRequest({host:'127.0.0.1',port:server.address().port,path,method:'POST',
             headers, ca:tls.cert,agent:false}, res => {
             res.resume();
@@ -110,15 +124,16 @@ test('phone HTTPS limits registration while enrolled state remains available', a
     assert.equal(await post('/register',{user:'John',code,session,mlDsaPublicKey:key.subarray(-1952).toString('base64')}),200);
     for (let i=0;i<7;i++) assert.equal(await post('/register',{}),403);
     assert.equal(await post('/register',{},session),429);
-    assert.equal(await post('/state',{},session),200);
+    assert.equal(await post('/state',v3,session),200);
     assert.equal(await post('/state',{padding:'x'.repeat(16384)},session),413);
 });
 
 async function fixture(t, overrides = {}, withoutECDSA) {
     const directory = mkdtempSync(join(tmpdir(), 'securecom-'));
-    const { server, shutdown, handle, diagnosticState } = createService({ directory, ...overrides });
+    const { server, shutdown, handle, diagnosticState, activity } = createService({ directory, ...overrides });
     t.after(async () => {
-        await new Promise(resolve => server.close(resolve));
+        await shutdown(1000);
+        server.closeAllConnections();
         rmSync(directory, { recursive: true, force: true });
     });
     server.listen(0, '127.0.0.1');
@@ -160,10 +175,13 @@ async function fixture(t, overrides = {}, withoutECDSA) {
         registrations[user] = session;
     }
     return {
-        directory, shutdown, handle, url, registrations, diagnosticState,
-        invoke: (user, route, body = {}, inspect) => request(route,
-            route === '/token' ? {presence:'v1', recovery:'v1', audioLease:'v2', ...body} : body,
-            registrations[user], inspect),
+        directory, shutdown, handle, url, registrations, diagnosticState, activity,
+        invoke: (user, route, body = {}, inspect) => {
+            const fields = route === '/token' ? tokenRequest() : route === '/challenge'
+                ? {spki:generateKeyPairSync('ml-dsa-65').publicKey.export({format:'der',type:'spki'}).toString('base64')}
+                : {};
+            return request(route,{...v3,...fields,...body},registrations[user],inspect);
+        },
         approval: (user, challenge) => {
             const payload = Buffer.from(challenge.payload);
             return {
@@ -178,15 +196,17 @@ async function fixture(t, overrides = {}, withoutECDSA) {
 test('signed approvals gate microphone access and reject wrong key, expiry, and replay', async t => {
     const apiKey = 'test-api-key';
     const apiSecret = randomBytes(32).toString('hex');
-    const tokens = createMedia({ url: 'ws://127.0.0.1:7880', apiKey, apiSecret });
+    const rooms = [];
+    const tokens = createMedia({ url: 'ws://127.0.0.1:7880', apiKey, apiSecret,
+        roomService: { createRoom: async options => { rooms.push(options); } } });
     const verifier = new TokenVerifier(apiKey, apiSecret);
     let clock = 1000;
     let opened = 0;
     let ended = 0;
     const { invoke, approval } = await fixture(t, {
-        now: () => clock, ttl: 100,
+        now: () => clock,
         media: {
-            open: async () => { opened++; },
+            open: async id => { opened++; await tokens.open(id); },
             issue: tokens.issue,
             end: async () => { ended++; return { room: 'confirmed', removals: [] }; },
         },
@@ -194,7 +214,7 @@ test('signed approvals gate microphone access and reject wrong key, expiry, and 
     let previous;
     const missingApproval = { status: 403, message: 'Both approvals required' };
     for (const caller of ['John', 'Mark']) {
-        const { callID } = await invoke(caller, '/call');
+        const { callID, descriptor } = await invoke(caller, '/call');
         const body = { callID };
         const roomsOpenedBeforeCall = opened;
         if (previous) await assert.rejects(invoke('John', '/approve', previous), /no longer active/);
@@ -213,7 +233,7 @@ test('signed approvals gate microphone access and reject wrong key, expiry, and 
         assert.deepEqual((await invoke('Mark', '/state')).results.John, { mlDsa: 'missing', ecdsa: 'verified' });
 
         const expired = await invoke('John', '/challenge', body);
-        clock += 101;
+        clock += 60_001;
         assert.deepEqual((await invoke('Mark', '/state')).results.John, { mlDsa: 'expired', ecdsa: 'notChecked' });
         await assert.rejects(invoke('John', '/approve', { ...body, ...approval('John', expired) }), /expired/);
         for (const user of ['John', 'Mark']) {
@@ -236,10 +256,23 @@ test('signed approvals gate microphone access and reject wrong key, expiry, and 
         }
         assert.equal((await invoke('John', '/state')).roomAccess, true);
 
-        const access = await Promise.all(['John', 'Mark'].map(user => invoke(user, '/token', body)));
+        const ids = [randomUUID(), randomUUID()];
+        const access = await Promise.all(['John', 'Mark'].map((user, i) =>
+            invoke(user, '/token', { ...body, requestID: ids[i] })));
         const claims = await Promise.all(access.map(item => verifier.verify(item.token)));
+        // Separate HTTP requests may overlap in the provider or arrive in sequence.
+        const requested = rooms.slice(roomsOpenedBeforeCall);
+        assert.ok(requested.length === 1 || requested.length === 2);
+        for (const options of requested)
+            assert.deepEqual(options, { name: 'securecom-' + callID, maxParticipants: 2, emptyTimeout: 90 });
         assert.notEqual(claims[0].sub, claims[1].sub);
-        for (const claim of claims) {
+        for (const [i, claim] of claims.entries()) {
+            assert.equal(claim.sub, i === 0 ? descriptor.participant1 : descriptor.participant2);
+            assert.equal(access[i].participant, claim.sub);
+            assert.equal(access[i].room, claim.video.room);
+            assert.equal(access[i].callID, callID);
+            assert.equal(access[i].requestID, ids[i]);
+            assert.equal(access[i].url, 'ws://127.0.0.1:7880');
             assert.equal(claim.exp - claim.nbf, 60);
             assert.deepEqual(claim.video, {
                 room: `securecom-${callID}`, roomJoin: true, canSubscribe: true,
@@ -390,7 +423,7 @@ test('room cleanup can finish after a new call starts', { timeout: 3_000 }, asyn
         diagnostics: log, cleanupRetryDelay: 15,
         media: {
             open: async () => {},
-            issue: async () => ({ token: 'test-room-credential' }),
+            issue: async () => ({ ...mediaReply(), token: 'test-room-credential' }),
             end: async callID => {
                 cleanupCalls.push(callID);
                 if (cleanupCalls.length === 1) throw new Error('Simulated temporary audio-service failure');
@@ -443,7 +476,7 @@ function controlledMedia(roomService) {
     return {
         ...createMedia({ url: 'wss://example.test', cloud: true,
             roomService: { createRoom: async () => {}, ...roomService } }),
-        issue: async () => ({ token: 'test-only' }),
+        issue: mediaReply,
     };
 }
 
@@ -489,10 +522,10 @@ test('phone restart preserves enrollment but an idle backend cannot certify old 
     try {
         for (const session of Object.values(original.registrations)) {
             const auth = 'Bearer ' + session;
-            const state = await replacement.handle('/state', {}, auth);
+            const state = await replacement.handle('/state', v3, auth);
             assert.equal(state.callID, undefined);
             assert.equal(state.roomAccess, false);
-            await assert.rejects(replacement.handle('/token', body, auth), {status: 409});
+            await assert.rejects(replacement.handle('/token', {...tokenRequest(),...body}, auth), {status: 409});
         }
         assert.deepEqual(replacement.diagnosticState(), {count: 0, running: false, granted: false});
         assert.ok(rooms.has('securecom-' + body.callID));
@@ -643,6 +676,31 @@ test('shutdown expedites pending retries and stops waiting at the deadline', { t
 
 import { capture, alias, randomID } from './diagnostics.mjs';
 import { exchanges, valid } from './evidence.mjs';
+import { approvalStarts, requireCoverage } from '../scripts/diagnostic-coverage.mjs';
+
+test('diagnostic request aliases match the independent Swift and Node fixture', () => {
+    assert.equal(alias('00112233445566778899aabbccddeeff', 'ffeeddccbbaa99887766554433221100'),
+        '3c0eac5435221c47278d1c3a');
+});
+
+test('offline review requires the exact attempts and phone coverage even when authority is unknown', () => {
+    const phones = ['A','B'];
+    const sends = phones.map((source, i) => ({ source, epoch:'0123456789abcdef', seq:i+2,
+        kind:'send', route:'approve' }));
+    const starts = approvalStarts(sends);
+    assert.deepEqual(starts, ['A/0123456789/2','B/0123456789/3']);
+    const attempts = starts.map(start => ({ start, authority:'unknown' }));
+    const check = (rows, sources = phones) => requireCoverage(rows, sources, starts, phones);
+    check(attempts);
+    for (const bad of [[], attempts.slice(1), [attempts[0], attempts[0]], attempts.toReversed(),
+        [...attempts, attempts[1]], [attempts[0], { start:'B/0123456789/4' }]]) {
+        assert.throws(() => check(bad), /approval attempts/);
+    }
+    for (const bad of [[], ['A'], ['A','A'], ['A','B','B']]) {
+        assert.throws(() => check(attempts, bad), /phone coverage/);
+    }
+    assert.throws(() => requireCoverage([], [], [], []), /expected attempts/);
+});
 
 test('offline evidence distinguishes returned and lost accepted approvals from rejection', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'sc-evidence-'));
@@ -664,8 +722,8 @@ test('offline evidence distinguishes returned and lost accepted approvals from r
         if (outcome === 'lost') await new Promise(resolve => setTimeout(resolve, 45));
         const response = await fetch(url + '/approve', {
             method: 'POST', headers: { authorization: 'Bearer ' + registrations.John,
-                'x-sc-observation': run + '.A.' + nonce },
-            body: JSON.stringify({ callID, ...proof, code: secrets[1] }),
+                'x-sc-observation': run + '.A.' + nonce, 'content-type':'application/json', 'x-unused':secrets[1] },
+            body: JSON.stringify({ ...v3, callID, ...proof }),
         });
         // Drop at the transport adapter before the simulated consumer can see a response.
         if (outcome === 'lost') {
@@ -688,6 +746,8 @@ test('offline evidence distinguishes returned and lost accepted approvals from r
     for (const secret of secrets) assert.ok(!raw.includes(secret));
     const events = raw.trim().split('\n').map(JSON.parse);
     assert.ok(events.every(valid));
+    const starts = approvalStarts(events);
+    assert.equal(starts.length, truth.length);
     // The reviewer process receives only exported files. Keep fixture order, transport
     // actions, independent timer and peer state in this process until scoring.
     const review = (name, ...inputs) => {
@@ -700,7 +760,10 @@ test('offline evidence distinguishes returned and lost accepted approvals from r
             const data = readFileSync(join(out,path),'utf8');
             for (const secret of secrets) assert.ok(!data.includes(secret));
         }
-        return JSON.parse(readFileSync(join(out,'analysis.json'))).approvals;
+        const attempts = JSON.parse(readFileSync(join(out,'analysis.json'))).approvals;
+        const { sources } = JSON.parse(readFileSync(join(out,'manifest.json')));
+        requireCoverage(attempts, sources.map(x => x.source).filter(s => s !== 'N'), starts, ['A']);
+        return attempts;
     };
     const results = review('review',phone.file,node.file);
     assert.equal(results.length,truth.length);
@@ -710,7 +773,8 @@ test('offline evidence distinguishes returned and lost accepted approvals from r
         assert.ok(Math.abs(result.elapsedMs-truth[i].elapsedMs)<5);
         if (result.client === 'transport') assert.ok(result.elapsedMs >= 40);
     }
-    assert.ok(review('withheld',phone.file).every(x => x.authority === 'unknown'));
+    const withheld = review('withheld',phone.file);
+    assert.deepEqual(withheld.map(x => x.authority), truth.map(() => 'unknown'));
     assert.ok(!exchanges(events.filter(e => e.source !== 'N'))[0].linked);
 });
 
@@ -786,7 +850,7 @@ test('bad correlation metadata cannot override enrollment or trigger capture fai
     const log = capture(dir,randomID());
     const {url,registrations} = await fixture(t,{diagnostics:log});
     for (const value of ['FAKE-SECRET',randomID()+'.A.'+randomID(),log.run+'.B.'+randomID()]) {
-        const send = authorization => fetch(url+'/state', {method:'POST',headers:{authorization,'x-sc-observation':value}});
+        const send = authorization => fetch(url+'/state', {method:'POST',headers:{authorization,'x-sc-observation':value,'content-type':'application/json'},body:JSON.stringify(v3)});
         assert.equal((await send('Bearer '+registrations.John)).status,200);
         assert.equal((await send('Bearer FAKE-SECRET')).status,401);
     }
@@ -833,7 +897,7 @@ test('managed capture and unauthenticated clock observations cannot advance appr
 });
 
 test('authenticated change waits wake across creation, approvals, hangup and shutdown', async t => {
-    const { url, invoke, approval, registrations, shutdown } = await fixture(t);
+    const { url, invoke, approval, registrations, shutdown, activity } = await fixture(t);
     let version;
     async function read() {
         const state = await invoke('Mark', '/state', {}, h => { version = h.get('x-sc-version'); });
@@ -850,38 +914,43 @@ test('authenticated change waits wake across creation, approvals, hangup and shu
     assert.equal((await read()).roomAccess, false);
     assert.equal(await wait(version,'none'), 401);
     const initial = version;
+    const held = async () => admitted(()=>activity().watchers===1);
     const ready = wait();
+    await held();
     const { callID } = await invoke('John','/call');
     assert.equal(await ready, 204);
     assert.equal(await wait(initial), 204);
     for (const person of ['John','Mark']) {
         assert.equal((await read()).roomAccess,false);
         const wake = wait();
+        await held();
         const challenge = await invoke(person,'/challenge',{ callID });
         await invoke(person,'/approve',{callID, ...approval(person,challenge)});
         assert.equal(await wake,204);
     }
     assert.equal((await read()).roomAccess,true);
     const ended = wait();
+    await held();
     await invoke('John','/hangup',{callID});
     assert.equal(await ended,204);
     assert.equal((await read()).ended,true);
     const finish = wait();
-    await new Promise(resolve => setTimeout(resolve,50));
+    await held();
     await shutdown();
     assert.equal(await finish,503);
 });
 
 test('approval deadline wakes the other participant with authoritative expiry', async t => {
-    const { url, invoke, approval, registrations } = await fixture(t,{approvalWindow:150});
+    const { url, invoke, approval, registrations, activity } = await fixture(t,{approvalWindow:500});
     const { callID } = await invoke('John','/call');
     const challenge = await invoke('John','/challenge',{callID});
     let version;
     await invoke('John','/approve',{callID,...approval('John',challenge)},h=>{version=h.get('x-sc-version');});
-    const result = await fetch(url+'/changes',{method:'POST',headers:{
+    const result = fetch(url+'/changes',{method:'POST',headers:{
         Authorization:'Bearer '+registrations.Mark, 'X-SC-Version':version
     },signal:AbortSignal.timeout(2000)});
-    assert.equal(result.status,204);
+    await admitted(()=>activity().watchers===1);
+    assert.equal((await result).status,204);
     assert.equal((await invoke('Mark','/state')).termination.reason,'approvalExpired');
 });
 
@@ -913,13 +982,14 @@ test('audio lease protocol is mandatory for both approvals and token issuance', 
 
 test('each phone renews only its own active audio and late state cannot revive the call', async t => {
     let clock = 0, closed = 0;
-    const {invoke, callID} = await leasedCall(t, {now:()=>clock, reconnectWindow:35000,
-        media:{ open:async()=>{}, issue:async()=>({}), end:async()=>{ closed++; return {room:'confirmed'}; } }});
+    const {invoke, callID} = await leasedCall(t, {now:()=>1000+clock, reconnectWindow:35000,
+        media:{ open:async()=>{}, issue:mediaReply, end:async()=>{ closed++; return {room:'confirmed'}; } }});
     const john = await invoke('John','/token',{callID});
     clock = 30000;
-    assert.equal((await invoke('Mark','/state',{audioCall:callID})).audioLeaseRemainingMs,5000);
+    await assert.rejects(invoke('Mark','/state',{callID,audioCall:callID}),{status:400});
+    assert.equal((await invoke('Mark','/state',{callID})).audioLeaseRemainingMs,5000);
     const mark = await invoke('Mark','/token',{callID});
-    const check = (user,session)=>invoke(user,'/state',{audioCall:callID,audioSession:session.presenceID});
+    const check = (user,session)=>invoke(user,'/state',{callID,audioCall:callID,audioSession:session.presenceID});
     const stale = await check('Mark',john);
     assert.equal(stale.audioSessionCurrent,false);
     assert.equal(stale.audioLeaseRenewed,false);
@@ -931,7 +1001,8 @@ test('each phone renews only its own active audio and late state cannot revive t
     clock = 64999;
     assert.equal((await check('John',john)).audioLeaseRemainingMs,1);
     await invoke('Mark','/state');
-    await invoke('Mark','/state',{audioCall:'different-call'});
+    await assert.rejects(invoke('Mark','/state',{callID,audioCall:randomUUID(),audioSession:mark.presenceID}),{status:400});
+    await assert.rejects(invoke('Mark','/state',{callID:randomUUID(),audioSession:mark.presenceID}),{status:409});
     clock++;
     const ended = await check('Mark',mark);
     assert.equal(ended.audioLeaseRemainingMs,undefined);
@@ -947,19 +1018,19 @@ test('each phone renews only its own active audio and late state cannot revive t
 for (const offset of [-1,0,1]) {
     test(`recovery check-in at deadline ${offset} ms cannot bypass either lease`, async t=>{
         let clock=0;
-        const {invoke,callID}=await leasedCall(t,{now:()=>clock,reconnectWindow:35000,
-            media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+        const {invoke,callID}=await leasedCall(t,{now:()=>1000+clock,reconnectWindow:35000,
+            media:{open:async()=>{},issue:mediaReply,end:async()=>({room:'confirmed'})}});
         const token=user=>invoke(user,'/token',{callID,presence:'v1',recovery:'v1'});
         const john=await token('John'), old=await token('Mark');
         clock=32000;
         const next=await token('Mark');
         const confirm=(user,cred,id=next.recoveryID)=>invoke(user,'/state',
-            {audioCall:callID,audioSession:cred.presenceID,recoveryID:id});
+            {callID,audioCall:callID,audioSession:cred.presenceID,recoveryID:id});
         const pending=['John','Mark'];
         assert.deepEqual((await invoke('Mark','/state')).awaitingAudio,pending);
         assert.deepEqual((await confirm('Mark',old)).awaitingAudio,pending);
         assert.deepEqual((await confirm('Mark',john)).awaitingAudio,pending);
-        assert.deepEqual((await confirm('Mark',next,'stale')).awaitingAudio,pending);
+        assert.deepEqual((await confirm('Mark',next,randomUUID())).awaitingAudio,pending);
         assert.deepEqual((await confirm('John',john)).awaitingAudio,['Mark']);
         clock=35000+offset;
         const updated=await confirm('Mark',next);
@@ -981,21 +1052,24 @@ for (const offset of [-1,0,1]) {
 }
 
 test('abandoned audio expires without requests and no late token escapes', async t => {
-    let finish;
-    const pending = new Promise(resolve=>{finish=resolve;});
-    const {invoke,callID,diagnosticState} = await leasedCall(t, {reconnectWindow:200,
-        media:{open:async()=>{}, issue:()=>pending, end:async()=>({room:'confirmed'})}});
+    const entered = Promise.withResolvers(), pending = Promise.withResolvers(), expired = Promise.withResolvers();
+    const {invoke,callID,diagnosticState,activity} = await leasedCall(t, {reconnectWindow:500,
+        media:{open:async()=>{}, issue:()=>{ entered.resolve(); return pending.promise; },
+            end:async()=>{ expired.resolve(); return {room:'confirmed'}; }}});
     const late = assert.rejects(invoke('John','/token',{callID}), /no longer active/);
-    await new Promise(resolve=>setTimeout(resolve,350));
+    await entered.promise;
+    assert.equal(activity().issuing,1);
+    await expired.promise;
     assert.equal(diagnosticState().running,false);
-    finish({});
+    assert.equal(activity().issuing,0);
+    pending.resolve(mediaReply());
     await late;
 });
 
 test('presence is token-scoped and loss wakes only a pause, without revoking or extending audio', async t=>{
     let clock = 0;
-    const {url, invoke, registrations, callID} = await leasedCall(t, {now:()=>clock,
-        media:{open:async()=>{}, issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {url, invoke, registrations, callID, activity} = await leasedCall(t, {now:()=>1000+clock,
+        media:{open:async()=>{}, issue:mediaReply,end:async()=>({room:'confirmed'})}});
     const {presenceID} = await invoke('Mark','/token',{callID,presence:'v1'});
     assert.ok(presenceID);
     const channel=(user,id,signal)=>fetch(url+'/presence',{method:'POST',headers:{
@@ -1004,14 +1078,14 @@ test('presence is token-scoped and loss wakes only a pause, without revoking or 
     assert.equal((await channel('John',presenceID)).status,409);
     const first=new AbortController();
     const stream=channel('Mark',presenceID,first.signal).catch(e=>e.name);
-    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-    await pause(60);
+    await admitted(()=>activity().presence===1);
     assert.equal((await channel('Mark',presenceID,AbortSignal.timeout(2000))).status,409);
     let version;
     const info=await invoke('John','/state',{},h=>{version=h.get('x-sc-version');});
     assert.ok(!info.missingAudio);
     const watch=fetch(url+'/changes',{method:'POST',headers:{
         Authorization:'Bearer '+registrations.John,'X-SC-Version':version},signal:AbortSignal.timeout(2500)});
+    await admitted(()=>activity().watchers===1);
     clock=15000;
     first.abort();
     assert.equal(await stream,'AbortError');
@@ -1024,8 +1098,8 @@ test('presence is token-scoped and loss wakes only a pause, without revoking or 
     assert.equal((await channel('Mark',presenceID)).status,409);
     assert.deepEqual((await invoke('John','/state')).missingAudio,['Mark']);
     const active=channel('Mark',next.presenceID,AbortSignal.timeout(3000));
-    await pause(70);
-    assert.equal((await invoke('John','/state',{audioCall:callID})).missingAudio,undefined);
+    await admitted(()=>activity().presence===1);
+    assert.equal((await invoke('John','/state',{callID})).missingAudio,undefined);
     clock=35000;
     assert.equal((await invoke('John','/state')).termination.reason,'reconnectExpired');
     assert.equal((await active).status,409);
@@ -1033,16 +1107,16 @@ test('presence is token-scoped and loss wakes only a pause, without revoking or 
 });
 
 test('normal hangup closes outstanding presence without a signal in the next call',async t=>{
-    const {url, invoke, registrations, callID} = await leasedCall(t, {
-        media:{open:async()=>{},issue:async()=>({}),end:async()=>({room:'confirmed'})}});
+    const {url, invoke, registrations, callID, activity} = await leasedCall(t, {
+        media:{open:async()=>{},issue:mediaReply,end:async()=>({room:'confirmed'})}});
     const {presenceID}=await invoke('John','/token',{callID,presence:'v1'});
     const hold=fetch(url+'/presence',{method:'POST',headers:{Authorization:'Bearer '+registrations.John,
         'X-SC-Presence':presenceID},signal:AbortSignal.timeout(2500)});
-    await new Promise(resolve=>setTimeout(resolve,50));
+    await admitted(()=>activity().presence===1);
     await invoke('John','/hangup',{callID});
     assert.equal((await hold).status,409);
     await invoke('Mark','/call');
-    await new Promise(resolve=>setTimeout(resolve,250));
+    assert.equal(activity().presence,0);
     const fresh=await invoke('Mark','/state');
     assert.equal(fresh.missingAudio,undefined);
     assert.equal(fresh.roomAccess,false);

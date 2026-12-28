@@ -5,7 +5,7 @@
   "engines": { "node": "26.15.1" },
   "scripts": {
     "start": "bash ../scripts/node.sh start.mjs",
-    "test": "bash ../scripts/node.sh --test test.mjs",
+    "test": "bash ../scripts/node.sh --test test.mjs service-v3.test.mjs",
     "phones": "bash ../scripts/node.sh start.mjs phones",
     "demo:status": "bash ../scripts/node.sh demo-status.mjs"
   },

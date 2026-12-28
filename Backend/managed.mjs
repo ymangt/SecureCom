@@ -1,12 +1,12 @@
 // Private Mac socket only. Only a service launched by the controller offers shutdown.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { capture, backendBuild } from './diagnostics.mjs';
+import { capture, requireBackendBuild } from './diagnostics.mjs';
 import { localServer, directory, childPath, requireOK, hex, id } from '../DiagnosticsCollector/private.mjs';
 
 export function managed(root, phones, describe, initial, isReady = () => true, lifecycle) {
     const owner = new AsyncLocalStorage();
-    const boot = id(), build=backendBuild();
+    const boot = id(), build=requireBackendBuild();
     let active, last, timer;
     const current = () => (owner.getStore() ?? active)?.log;
     const adapter = {
@@ -30,10 +30,10 @@ export function managed(root, phones, describe, initial, isReady = () => true, l
     function commandHandler(command) {
         const { action, run, launch, until } = command;
         const base = { protocol:1, boot, build, phones, ready:isReady(),
-            ...(phones ? {host:lifecycle?.bind, approval:lifecycle?.approval} : {}),
-            port:lifecycle?.port, enrollment:phones?undefined:lifecycle?.enrollment, canStop:!!lifecycle };
+            ...(phones ? {host:lifecycle?.bind} : {}), approval:lifecycle?.approval, media:lifecycle?.media,
+            port:lifecycle?.port, enrollment:phones?undefined:lifecycle?.enrollment, canStop:!!lifecycle?.shutdown };
         if (action === 'shutdown') {
-            requireOK(lifecycle && command.boot===boot && isReady(),'backend-changed');
+            requireOK(lifecycle?.shutdown && command.boot===boot && isReady(),'backend-changed');
             return lifecycle.shutdown().then(drained=>({boot,drained,last}));
         }
         if (action === 'status') return { ...base, callRunning:describe().running, active:active && {...active.info,...active.log.health()}, last };

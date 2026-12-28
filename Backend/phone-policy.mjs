@@ -1,7 +1,7 @@
 import { constants, lstatSync, readFileSync } from 'node:fs';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 export function privateIPv4(address) {
     if (!isIPv4(address)) return false;
@@ -75,6 +75,39 @@ export const phoneTransport = Object.freeze({
     connectionsCheckingInterval: 1000, keepAliveTimeout: 5000, maxHeaderSize: 16384,
 });
 
+// A simulator may compare localhost as an alias, but only the numeric
+// loopback origins enter a call. Phones keep their exact provisioned origins.
+export function serviceProfile(profile, phones) {
+    if (phones) {
+        check(validOrigin(profile?.approval,'https') && Number(new URL(profile.approval).port) >= 1024
+            && validOrigin(profile.media,'wss'));
+        return Object.freeze({approval:profile.approval, media:profile.media});
+    }
+    function loopback(value, scheme) {
+        check(typeof value === 'string');
+        const match = /^(http|ws):\/\/(localhost|127\.0\.0\.1):([1-9]\d{3,4})$/.exec(value);
+        check(match && match[1]===scheme && Number(match[3])>=1024 && Number(match[3])<=65535);
+        return scheme+'://127.0.0.1:'+match[3];
+    }
+    const approval = loopback(profile.approval,'http'), media = loopback(profile.media,'ws');
+    check(new URL(approval).port !== new URL(media).port);
+    return Object.freeze({approval,media});
+}
+
+// Only a fully configured managed launch can select a private store and
+// override the ports. Never let a partial override touch the normal store.
+export function servicePorts(env, phones) {
+    const {SC_PORTS:value, SC_SERVICE_DIR:directory, SC_CONTROL:control} = env;
+    if (value === undefined && directory === undefined) return [phones ? 8788 : 8787,7880,7882];
+    check(control && directory && isAbsolute(directory) && value !== undefined &&
+        (env.SC_SIMULATOR_PROFILE ?? 'default') === 'default');
+    const ports = value.split(',').map(Number);
+    check(ports.length===3 && new Set(ports).size===3 && ports.join(',')===value &&
+        ports.every(n=>Number.isInteger(n) && n>=1024 && n<=65535));
+    check(phones || ports[0] !== 8787);
+    return ports;
+}
+
 // One short-lived bucket per source, with fixed global and participant budgets.
 // Authenticated control traffic never competes with enrollment or calibration requests.
 export function phoneAdmission(clock = () => performance.now()) {
@@ -94,7 +127,8 @@ export function phoneAdmission(clock = () => performance.now()) {
         const now = clock();
         if (user) {
             // Only authenticated John and Mark reach this branch. Do not key on arbitrary paths.
-            const lane = ['/state','/hangup','/presence','/changes'].includes(route) ? route : 'actions';
+            const lane = ['/state','/hangup','/presence','/changes'].includes(route) ? route
+                : ['/relayPush','/relayPull'].includes(route) ? 'relay' : 'actions';
             return take(totals, user + lane, 80, now);
         }
         if (!take(totals, 'anonymous', 160, now)) return false;

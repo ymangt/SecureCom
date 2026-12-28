@@ -29,7 +29,7 @@ export function parse(raw, warnings) {
         check(valid(e) && !line.includes(String.fromCharCode(92)) && line.split(':').length === Object.keys(e).length+1);
         const prev = events.at(-1);
         if (prev) {
-            check(e.source === prev.source && e.epoch === prev.epoch && e.run === prev.run && prev.kind !== 'end');
+            check(e.v === prev.v && e.source === prev.source && e.epoch === prev.epoch && e.run === prev.run && prev.kind !== 'end');
             check(e.seq > prev.seq && e.ms >= prev.ms && e.kind !== 'begin');
             if (Math.abs(e.wall - prev.wall - delta(prev, e)) > 25) warnings.push(ref(e) + ' wall clock discontinuity');
         }
