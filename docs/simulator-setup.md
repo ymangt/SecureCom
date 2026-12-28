@@ -1,6 +1,6 @@
 # Set up a two-simulator call
 
-> **v0.5 · Phase 2.3.** Verify each other’s phones and complete the peer handshake. The app keeps audio off and never asks for microphone permission. The [automated test](testing.md#two-simulator-smoke-test) uses new temporary simulators.
+> **v0.5 · Phase 3.1.** Verify each other’s phones and complete the peer handshake. The regular controls keep audio off and never ask for microphone permission. Only the [opt-in hosted check](testing.md#initial-protected-audio) exercises system input. The [automated test](testing.md#two-simulator-smoke-test) uses new temporary simulators.
 
 [SecureCom](../README.md) · [Diagnostics controls](diagnostics.md#managed-workflow) · [Automated tests](testing.md)
 

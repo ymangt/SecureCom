@@ -2,7 +2,7 @@
 
 [Verification guide](testing.md) · [Release driver](diagnostics.md#repeatable-release-measurements) · [v0.4 results](release-v0.4.md#40-call-simulator-run) · [Hardware checklist](diagnostics-hardware.md)
 
-**Phase 2.3.** Run [the fast checks and disposable pair](testing.md#two-simulator-smoke-test) for changes to approval, peer acceptance and End. Exercise both roles with microphone permission denied and granted. Audio stays off in every case.
+**Phase 3.1.** Run [the fast checks and disposable pair](testing.md#two-simulator-smoke-test) for changes to approval, peer acceptance and End. Exercise both roles with microphone permission denied and granted. These controls keep audio off in every case. Use the [separate simulator audio check](testing.md#initial-protected-audio) for denial, replacement, first call after boot, warm call and confirmed shutdown.
 
 **Media campaigns.** The eight and forty calls below exercised v0.4. They expect Live. Adapt them to protected media before using them for v0.5. Keep the [eight-call regression](expanded-campaign.md) for changes that cross both phones and the 40-call run for reliability. The shorter run covers all four release combinations once and adds four instrumented edge cases.
 

@@ -1,6 +1,6 @@
 # Protected audio integration
 
-The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. The [installed app](approval-service.md) now uses the public package for call approval, the TLS handshake and peer acceptance. **The app stops before media activation.** The media pipeline, publication and recovery tests below run separately with synthetic signals. They do not establish speech quality or end-to-end audio on phones.
+The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. The [app](approval-service.md#initial-audio-authorization) uses one protected owner for approval, the TLS handshake and initial audio. Its public controls still stop at peer acceptance. The [hosted app check](testing.md#initial-protected-audio) exercises the operating system microphone path separately from the synthetic pipeline, publication and recovery tests below. Neither establishes speech quality on physical phones.
 
 ## Where the audio goes
 
@@ -30,9 +30,11 @@ WebRTC creates and destroys its encoder and decoder adapters inside its own bina
 
 ## Driving one call
 
-The [app adapter](../SecureCom/CallHandshake.swift) exposes only handshake operations. It verifies zero media counters and closed input and playout on each step. The [attempt driver](../SecureCom/CallAttemptDriver.swift) owns relay order, cancellation and closure. The full media API below is exercised in the separate harness.
+The [app adapter](../SecureCom/CallHandshake.swift) verifies zero media counters and closed input and playout through peer acceptance. In the [opt-in hosted check](testing.md#initial-protected-audio) it continues the same call through setup, activation and release, reporting media progress without exposing keys. The [attempt driver](../SecureCom/CallAttemptDriver.swift) owns relay order, cancellation and closure. The separate harness also exercises renewal and recovery.
 
-Use only the public module in `SecureMedia.xcframework`. Embed and sign the accompanying `LiveKitWebRTC` and `RustLiveKitFFI` frameworks with the application. Keep the supplied notices. The SDK is linked inside SecureMedia. Do not simultaneously load the stock LiveKit SDK or another RTC audio owner. The library assumes a trusted process, one exclusive engine, arm64 and iOS 27 or later. Device builds accept canonical HTTPS and WSS origins. The simulator uses a loopback WebSocket, manual rendering and no device microphone.
+Use only the public module in `SecureMedia.xcframework`. Embed and sign the accompanying `LiveKitWebRTC` and `RustLiveKitFFI` frameworks with the application. Keep the supplied notices. The SDK is linked inside SecureMedia. Do not simultaneously load the stock LiveKit SDK or another RTC audio owner. The library assumes a trusted process, one exclusive engine, arm64 and iOS 27 or later. Device builds accept canonical HTTPS and WSS origins. Simulator connections use a loopback WebSocket. On the simulator, `ProtectedAudioCall()` selects manual rendering for the lifetime of the call. Synthetic clients use this path. The integrated client also rejects a running system input. The app selects `ProtectedAudioCall.microphoneCall()` before signing on both platforms. Creation never requests access or starts audio.
+
+A microphone call runs the protected probes in manual mode. During release, the owner parks the engine, checks the original track binding again and switches to system I/O. Input starts only after validating the permission, current grant, probe freshness and native gate. The owner verifies the binding and permission again after start. `systemInputRunning` means the nonmanual engine is running with input and output available. Use the post-release counters to check frame progress separately. The simulator cannot attest to acoustic playback or microphone quality.
 
 Create a `CallDescriptor` with the **local** expected origins, the directory origins, the frozen call and the verified pair. Use `call.approval(for:challengeID:issuedAt:expires:nonce:payload:now:)` for each validation of the same challenge. Keep signing in `DeviceIdentity`. Supply the two original record bodies in slot order and the local signed envelope to `CallConsent`. [ApprovalConsumer.swift](../ProtectedMediaHarness/ApprovalConsumer.swift) exercises the entire sequence against a separate Node encoder.
 
@@ -112,6 +114,7 @@ bash scripts/test-protected-packets.sh "$w" "$FIXTURE_SIMULATOR_ID"
 bash scripts/test-protected-packets.sh "$second" "$FIXTURE_SIMULATOR_ID"
 bash scripts/build-protected-probes.sh "$w"
 bash scripts/build-observed-client.sh "$w"
+python3.13 -B scripts/test-protected-offer.py "$w" "$FIXTURE_SIMULATOR_ID"
 bash scripts/build-frame-peer.sh Forwarding
 bash scripts/build-frame-receipts.sh
 bash scripts/build-frame-receipts.sh --integrated "$w"
@@ -149,13 +152,47 @@ The [driver](../ProtectedMediaHarness/Integrated/rooms.mjs) also accepts explici
 
 The [packet checks](../ProtectedMediaHarness/Integrated/PacketTests.cpp) use the pinned WebRTC packet writer and parser. They change timestamps, sequence numbers and source identifiers across a forwarding hop, exercise retries, and verify that clear Opus closes playback. The [separate host control](../scripts/test-protected-classifier.mjs) sends known clear Opus and known SFrame to the keyless observer. A valid-looking header alone cannot establish confidentiality or integrity.
 
-The manual audio tests check the original [calibrated marker criteria](sframe-prototype.md) at both the input and the receiver. Each direction must recover all 50 ordered labels in the correct band, with 4–19 confident 10 ms windows per label and a total of 6.86–7.15 seconds. First and last marker delays must each be between zero and 250 ms on the shared simulator clock. A failed sequence still fails the run after both clients return their evidence.
+The manual audio tests check the original [calibrated marker criteria](sframe-prototype.md) at both the input and the receiver. The [simulator fixture](../ProtectedMediaHarness/Integrated/Client.swift) queues a bounded test sequence before waiting for all its capture callbacks. This avoids relying on a Swift task to supply another block while the manual renderer is catching up after a delay. It does not skip late callbacks or shorten the measured stream. Each direction must recover all 50 ordered labels in the correct band, with 4–19 confident 10 ms windows per label and a total of 6.86–7.15 seconds. First and last marker delays must each be between zero and 250 ms on the shared simulator clock. A failed sequence still fails the run after both clients return their evidence.
 
 The [conformance fixture](../ProtectedMediaHarness/ProtectedVectors.cpp) links each build’s actual SFrame and OpenSSL static libraries. It reads 289 header examples and the [suite 5 example](https://www.rfc-editor.org/rfc/rfc9605.html#appendix-C.3) from a pinned public test file. It checks both directions, disabled suites, key replacement, metadata and tags. The example’s extended key ID and metadata are confined to this fixture. The call profile uses only IDs 1 and 2 with no external metadata.
 
 The [shutdown fixture](../ProtectedMediaHarness/ProtectedShutdown.cpp) first inserts valid audio. It then closes the gate with work queued, sealed, sent, opened or already inserted. It checks both directions with a stop, a voluntary pause, a lost binding and an expired grant. A seal can be waiting for the pacer when a call stops. A completed send can be waiting at the receiver. After the stop, the test retries those operations and requires zero new send or decoder callbacks. This is a controlled native test of those states. It cannot identify the fate of an individual packet from another run.
 
 [Native tests](../ProtectedMediaHarness/Integrated/GateTests.cpp) exercise key absence, deliberate clear Opus, replay, reordering, source binding, lifetime, counter exhaustion, stale workers, in-flight handoffs and the real-time fence. Sanitizers cover the host gate, harness and Cisco sources. The OpenSSL archive and full RTC application are outside that sanitizer claim. These checks complement the [acceptance plan](e2ee-acceptance.md) and [earlier synthetic measurements](sframe-prototype.md). They do not establish real microphone, speaker, route-change or physical interruption behavior.
+
+### Initial sender negotiation
+
+A local publication can finish before its sender has a synchronization source identifier (SSRC). If the remote track arrives first, the session waits for that one missing value inside the original subscription deadline. Both track watchers remain installed. Binding is attempted once. A changed binding, invalid encoding or timeout closes the attempt before input.
+
+The [publisher ordering check](../scripts/test-protected-offer.py) above copies the test SDK into a new private directory. It holds the responder’s first publisher offer until that endpoint observes the missing SSRC. Run these three cases with each caller and both approval orders.
+
+- Send the delayed offer. Require both endpoints to release and close.
+- Send the offer but keep reporting the initial identifier as unavailable. Record that an identifier did arrive underneath the fixture. Require the original subscription timeout and confirmed shutdown.
+- Keep the offer back. The pinned server sends a participant update that no longer matches the binding. Require the watcher to retire the gate and the endpoint to stop before probes.
+
+Each test checks which endpoint actually ran the scheduling action. It records the exit code and checks the steps on each phone independently. Both phones must accept and enter setup in order. A successful run needs both probe and receipt sequences, release and a clean close. A refusal needs exactly one matching retirement cause. A launch error or another refusal cannot satisfy the requested outcome. The fixture uses manual rendering only. Its changes stay out of the distributed SDK.
+
+### First boot and next call
+
+Use a private SDK probe build with the iOS 27.2 runtime. The [startup check](../scripts/test-protected-startup.py) creates its own iPhone SE simulator, runs the two-process recovery case immediately after boot completion and runs it once more on the same simulator. Neither call requests microphone access. Leave the Mac free of unrelated builds and simulator runs while measuring.
+
+```bash
+python3.13 -B scripts/test-protected-startup.py --run "$w"
+# Set startup to the private startup directory printed by the runner.
+python3.13 -B scripts/test-protected-startup.py --verify "$startup"
+```
+
+The runner deletes only the temporary simulator. It keeps the boot log, both trial logs, relative start and end times, exit codes and input and result hashes. The second call is a separate control. If either call fails, the comparison fails. Read the source rows first, then the receiver rows, marker delays and final shutdown result. A first boot of a new simulator and a restart of a previously provisioned simulator can have different workloads. Neither is a substitute for the [application check](testing.md#initial-protected-audio).
+
+### Replay startup checks offline
+
+After a successful first-boot comparison and all 12 publisher cases on the same build, keep the two result directories printed by the runners. Set `offer` to the publisher test directory.
+
+```bash
+python3.13 -B scripts/test-protected-startup-evidence.py "$startup" "$offer"
+```
+
+The [replay test](../scripts/test-protected-startup-evidence.py) rechecks the originals before and after changing temporary copies. It checks for a failed first call hidden by a successful next call, altered timing or roles, missing receipts, conflicting shutdown results and progress attributed to the wrong phone. It needs no simulator, microphone or service. Use a new publisher run if your old records lack exit codes.
 
 ### Recovery timing check
 
@@ -180,7 +217,7 @@ A pass requires the command to succeed and end with `trials 1 2 2`. Look for the
 
 ## Simulator measurements for the selected build
 
-The [current manifest](../Vendor/ProtectedMedia.json) identifies distribution `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
+The [current manifest](../Vendor/ProtectedMedia.json) identifies the Phase 3.1 distribution `deecbf4ed964`. It supersedes the initial microphone build `b2e7dbb52433`. The Phase 2 package was `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
 
 ### Original Phase 1B baseline
 

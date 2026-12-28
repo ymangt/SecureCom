@@ -1,6 +1,6 @@
 # Reconstructing a SecureCom test
 
-**v0.5 · Phase 2.3.** [Set up both phones](simulator-setup.md) and read the [v2 event guide](reviewer.md#reading-v2). For this phase, verify the same call’s approval records, peer acceptance and local stop on both endpoints. Audio stays off. A report with just the service and screen observations cannot prove both endpoints verified ACCEPT. The live audio, rejoin and performance procedures below describe v0.4.
+**v0.5 · Phase 3.1.** [Set up both phones](simulator-setup.md) and read the [v2 event guide](reviewer.md#reading-v2). For the approval-only workflow, verify the same call’s approval records, peer acceptance and local stop on both endpoints. Audio stays off. The [hosted audio test](testing.md#initial-protected-audio) runs separately. A report with just the service and screen observations cannot prove both endpoints verified ACCEPT. The live audio, rejoin and performance procedures below describe v0.4.
 
 See the [simulator comparison for Tests 0004–0009](diagnostics-performance-followup.md) for measured latency, request counts and limitations.
 

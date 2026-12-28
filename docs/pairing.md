@@ -1,6 +1,6 @@
 # Device comparison and call approval
 
-Both app layouts use the same [verification screen](../SecureCom/PeerVerificationView.swift), read-only identity lookup and [call controller](../SecureCom/CallModel.swift). All three builds use the [v3 approval service](approval-service.md) and public SecureMedia package. The [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) checks the same contract independently. In Phase 2.3 both paths stop after authenticating the peer, with audio off.
+Both app layouts use the same [verification screen](../SecureCom/PeerVerificationView.swift), read-only identity lookup and [call controller](../SecureCom/CallModel.swift). All three builds use the [v3 approval service](approval-service.md) and public SecureMedia package. The [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) checks the same contract independently. The public controls and isolated approval consumer stop after authenticating the peer, with audio off. Only the [opt-in hosted check](testing.md#initial-protected-audio) requests an audio session on that same accepted attempt.
 
 ## Before approval
 
@@ -53,7 +53,7 @@ The [independent Node encoder](../scripts/test-protected-approval.mjs) compares 
 
 The 26 December 2026 local run used Xcode 27.3 (27C47) and iOS 27.2 simulators. Two protected SDK builds used separate build directories and dependency caches. Each reused the corresponding verified native inputs from a previous independent build. The WebRTC source check covered both copies. This run did not fetch and rebuild the native dependency tree from scratch.
 
-The [manifest](../Vendor/ProtectedMedia.json) pins 40 inputs, 136 exports and the six framework slices. All 268 files and the independently produced ZIPs matched. The distribution manifest starts with `7f92c1cb3d7c` and the archive SHA-256 starts with `e9b48f14314b`. All 24 package and archive negative checks rejected the intended changes. The extracted package passed 288 checks for suite `0002` and 16 historical controls. All 12 public consumer scenarios reached bilateral ACCEPT with capture and playback closed.
+The Phase 2.1 manifest pinned 40 inputs, 136 exports and the six framework slices. Use the [current manifest](../Vendor/ProtectedMedia.json) for new builds. All 268 files and the independently produced ZIPs matched. The distribution manifest starts with `7f92c1cb3d7c` and the archive SHA-256 starts with `e9b48f14314b`. All 24 package and archive negative checks rejected the intended changes. The extracted package passed 288 checks for suite `0002` and 16 historical controls. All 12 public consumer scenarios reached bilateral ACCEPT with capture and playback closed.
 
 The [five synthetic groups](protected-audio.md#exercise-the-boundaries) passed 996 scenarios. The direct, SDK and observed groups recovered all 3,200 expected receiver markers.
 

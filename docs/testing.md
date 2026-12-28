@@ -1,6 +1,6 @@
 # Verify SecureCom
 
-> **v0.5 · Phase 2.3.** The [app check](#two-simulator-smoke-test) exercises both phones through peer acceptance with audio off. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the standalone SDK consumer, Mac packaging and both enrollment profiles. Live audio, recovery and release campaign instructions describe v0.4 until those workflows have been requalified.
+> **v0.5 · Phase 3.1.** The [app check](#two-simulator-smoke-test) exercises the public controls through peer acceptance with audio off. A separate [hosted check](#initial-protected-audio) continues the same attempt into protected audio. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the isolated SDK consumer, Mac packaging and both enrollment profiles. Live UI, recovery and release campaign instructions still describe v0.4.
 
 [SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Diagnostics runbook](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
 
@@ -10,7 +10,7 @@ Run commands from the repository root after [installing the prerequisites](simul
 | --- | --- |
 | Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
 | Do both apps handle approval, cancellation and failure? | Run the [disposable pair](#two-simulator-smoke-test). Keep the [v0.4 campaign](expanded-campaign.md) for comparison. |
-| Can both participants complete a call and shut down cleanly? | [Two-simulator smoke test](#two-simulator-smoke-test) |
+| Can both simulator apps start protected audio and stop? | [Initial protected audio](#initial-protected-audio) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
 | Do the controls fit at large text sizes? | [Accessibility checks](#accessibility-checks) |
@@ -90,6 +90,33 @@ Run the same command each time you want to rerun the test. A successful run prin
 
 **What the runner icon does.** `SecureComSmokeTests-Runner` lets XCTest control the regular SecureCom app. Xcode installs and launches the helper each run. Tapping its Home Screen icon directly can show a launch error because it needs an active XCTest session. The script removes the helper when it finishes and keeps the SecureCom app and both enrollments in place.
 
+## Initial protected audio
+
+Use Xcode 27, the iOS 27.2 runtime, the [verified package](approval-service.md#prepare-the-app) and the pinned local LiveKit server. Keep loopback ports 18787, 17880 and 17882 free. Run one test at a time. Each command creates two disposable simulators, enrolls a temporary pair and compares their keys. The regular app buttons end at peer acceptance. The [hosted XCTest](../SecureComTests/SimulatorMicrophoneTests.swift) invokes the model’s internal Join action after both peers have accepted.
+
+```bash
+bash scripts/test-initial-audio.sh --denied-only
+```
+
+With permission denied, the preflight and Join must leave both phones off. No token, presence, room or renewal is allowed. The following command also **uses the Mac microphone and speakers briefly**. Run it only with permission, in a quiet setting where short playback or echo is acceptable. No audio is recorded. Media stays on the local simulator pair and loopback server.
+
+```bash
+bash scripts/test-initial-audio.sh --microphone
+```
+
+The [runner](../scripts/test-initial-audio.sh) verifies the signed Developer app before adding XCTest, then compares its code, metadata and all three framework binaries to the hosted copy. It first checks denial and an unexpected session replacement. The first normal attempt after restarting both simulators is separate from the next attempt on the already running pair. The runner adds no audio warm-up, startup sleep or retry. Boot completion to test launch and launch to the call request are separate measurements.
+
+Each endpoint must have one initial token and fresh service decisions for setup, activation and release. The final probe counts are frozen before system input. Require additional sends, incoming traffic and authenticated decoder insertions on both phones after input starts. Confirm both local stops, room deletion and service shutdown. These are short initial calls, with no lease renewal, automatic recovery, user-facing Live claim or acoustic quality measurement. The [synthetic qualification](protected-audio.md#exercise-the-boundaries) checks markers separately.
+
+The command prints the private results directory. After a full run, keep that directory intact. The [offline checker](../scripts/verify-initial-audio.mjs) matches each temporary phone to its boot log for the first call, requires both XCTest methods to have run and checks the endpoint observations against the service activity. Replace the example path with the printed directory.
+
+```bash
+run=build/AudioSetup.XXXXXXXX
+bash scripts/node.sh scripts/verify-initial-audio.mjs "$run"/{denied,replacement,cold,warm}-*
+```
+
+Keep failed attempts and their conditions alongside later results. Incomplete evidence cannot demonstrate success. The script removes the pair and disposable enrollment material. Keep local XCTest logs private.
+
 ## Release build checks
 
 From the Git root, run these checks without launching an app, starting a call or changing a simulator enrollment. The first two commands are for setup. The installer checks the pinned macOS archive and keeps Node under `build/Toolchain`. Keep that directory available to the local Mac app.
@@ -156,12 +183,12 @@ To include the collector and its two opt-in service checks, install LiveKit and 
 SC_BACKEND_TEST=1 bash scripts/node.sh --test Backend/test.mjs DiagnosticsCollector/test.mjs
 ```
 
-Run the Swift call lifecycle tests on one booted simulator. Get its ID from `xcrun simctl list devices booted`.
+Run the Swift call lifecycle tests on one booted simulator. Get its ID from `xcrun simctl list devices booted`. Keep the [paired microphone test](#initial-protected-audio) in its own runner.
 
 ```sh
 JOHN_SIMULATOR_ID='john-simulator-id'
 xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id=$JOHN_SIMULATOR_ID" \
-  -parallel-testing-enabled NO -only-testing:SecureComTests test
+  -parallel-testing-enabled NO -only-testing:SecureComTests -skip-testing:SecureComTests/SimulatorMicrophoneTests test
 ```
 
 ### Isolated Swift fixtures

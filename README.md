@@ -1,10 +1,10 @@
 # SecureCom
 
-**v0.5 development · Phase 2.3** · SecureCom is a two-person SwiftUI calling prototype. Both phones compare their installation keys, sign the same call context and verify each other’s acceptance over a private peer connection. The app displays **Peer acceptance verified** and **Microphone off · Audio unavailable**. Both people must see the first message for a successful two-sided check.
+**v0.5 development · Phase 3.1** · SecureCom is a two-person SwiftUI calling prototype. Both phones compare their installation keys, sign the same call context and verify each other’s acceptance over a private peer connection. The app displays **Peer acceptance verified** and **Microphone off · Audio unavailable**. Both people must see the first message for a successful two-sided check.
 
 [Run the current app](#run-locally) · [Compare phones](docs/pairing.md) · [Approval and relay](docs/approval-service.md) · [Test the integration](docs/testing.md)
 
-Audio will be enabled separately in Phase 3. The current app never requests microphone access, joins a LiveKit room or sends audio. The [protected audio tests](docs/protected-audio.md) use generated signals in separate processes.
+The ordinary controls stop at peer acceptance. A separate [opt-in simulator check](docs/testing.md#initial-protected-audio) can ask the same app to continue the accepted call through protected setup and a brief microphone session. The [synthetic tests](docs/protected-audio.md) use generated signals only. User calls still need monitoring, shutdown checks and both updated interfaces.
 
 ## Earlier release · v0.4.0
 

@@ -1,6 +1,6 @@
 # Approval service on the v0.5 branch
 
-**Phase 2.3 ends with both peers’ acceptance.** All three iOS variants use the [same call model](../SecureCom/CallModel.swift), the public SecureMedia package and the [service](../Backend/server.mjs) with `sc3`, suite `0002`. **Both approved** means that the service accepted two signatures. **Peer acceptance verified** means the local phone has also checked the peer’s ACCEPT. Verify this on both phones for the same call. The microphone and speaker remain closed.
+**The user controls still end at peer acceptance.** All three iOS variants use the [same call model](../SecureCom/CallModel.swift), the public SecureMedia package and the [service](../Backend/server.mjs) with `sc3`, suite `0002`. **Both approved** means that the service accepted two signatures. **Peer acceptance verified** means the local phone has also checked the peer’s ACCEPT. Verify this on both phones for the same call. No room, microphone or speaker starts from that screen.
 
 The [attempt driver](../SecureCom/CallAttemptDriver.swift) keeps one owner from approval through shutdown. A lost approval reply triggers a lookup of that exact signed submission. The driver never signs or posts it again. Local End revokes immediately, even during an approval prompt or relay wait. **Retry Call Shutdown** retries local cleanup. **Retry Ending Call** asks the service to finish the original call. A relaunched app can reconcile a pending End. It cannot recover the previous call’s keys or start audio.
 
@@ -31,13 +31,21 @@ Use POST, UTF-8 JSON, an Authorization bearer header and no redirects. The [requ
 | `/challenge`, `/approve` | Bind the signed bytes to the selected pair, call, slot, origins and one-call public key. Reissuing replaces the pending challenge. Consume a matching submission once before verification. Require ML-DSA-65. P-256 is an optional comparison. |
 | `/approvalRecord` | Return one immutable accepted record. The first can be checked before the other person approves. Neither a record nor a grant proves that a peer completed TLS. |
 | `/relayPush`, `/relayPull` | Forward opaque chunks only while both approvals and leases remain valid. The service never terminates the peer TLS connection. |
-| `/token` | Reserve a unique request ID per call and serialize issuance per slot. Recheck after opening the room and issuing the credential. The client must end an attempt after an ambiguous response. Only provider and service tests request tokens in this phase. |
+| `/token` | Reserve a unique request ID per call and serialize issuance per slot. Recheck after opening the room and issuing the credential. The client must end an attempt after an ambiguous response. Only an explicit Join can request a token in the app. The current UI offers no Join. |
 | `/changes`, `/presence` | Bodyless waits. Neither renews authority. A check-in through `/state` requires a current nonmissing session, matching call and current recovery ID when present. |
 | `/hangup` | Authenticated End for the exact call remains available to older installations. Revoke access, retire waits and clear relay queues synchronously before provider cleanup. A provider error leaves termination in force. |
 
 A challenge lasts 60 seconds. The first acceptance starts a separate 60-second window for the second approval. Check both deadlines again after signature verification. A result at either boundary is late. The second acceptance starts two 35-second leases. Either expiry closes the call. Room tokens are valid for 60 seconds, identify one participant and one two-person room, and permit microphone publication and subscription with data publication disabled. Issuance does not extend either lease.
 
 Each [relay direction](../Backend/call-relay.mjs) holds up to eight unacknowledged chunks of at most 8,192 bytes. Only the last identical push is retryable. A pull repeats the next chunk until acknowledged and can wait up to six seconds when empty. Relay traffic has its own per-slot quota and Swift connection pool. The [transport](../SecureCom/ServiceTransport.swift) exposes valid retry delays in seconds for 429 and 503. The app driver must keep any retry within the original lease.
+
+## Initial audio authorization
+
+Only the [opt-in app check](testing.md#initial-protected-audio) continues past acceptance in Phase 3.1. An explicit local Join with microphone permission requests a single token for the verified participant, room and expected media origin. The two phones hold their own authenticated presence requests. Issuing a token alone cannot establish presence.
+
+A session-scoped `/state` read for an approved active call returns `audioSessionCurrent`, `audioLeaseRenewed` and `audioPresenceReady`. Readiness requires the requesting session to be current and both requests to be held for this call, with nobody missing. It is false during a lost socket’s grace period. The second listener wakes the existing change waiters. Ordinary reads omit these fields. Update both clients and the service together. The app rejects a missing or contradictory field.
+
+The [driver](../SecureCom/CallAttemptDriver.swift) obtains a new scoped decision before setup, activation and microphone release. It never renews a lease or retries a token in this initial flow. The service normally completes a held presence request after 24 seconds. This short check stops if either request finishes, even normally. Longer calls require the monitoring and check-ins planned for Phase 3.2. A lost presence wait, unexpected replacement, lease expiry or lost permission closes the attempt. A conflict triggers local revocation before checking whether the peer already ended it.
 
 ## Prepare the app
 
