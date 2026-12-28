@@ -499,7 +499,7 @@ test('Device Hub launch waits for backend and offers attach for already running 
         calls.push('backend');
         c.lib.reserve(r,'N').build=build;
     };
-    c.adapter.check=async(_,key)=>({running:key==='first'});
+    c.adapter.check=async(_,key)=>({debug:true,running:key==='first'});
     c.adapter.provision=async(_,key,ticket,action)=>{
         calls.push([key,action]);
         return {build};
@@ -591,6 +591,63 @@ test('Mac observations discard private text and reject other processes',async()=
     }
     assert.equal(cpuMillis('1:00.25'),60250);
     assert.equal(cpuMillis('bad'),undefined);
+});
+
+test('retired simulator builds cannot start, retry, attach or relaunch, but remain reviewable',async t=>{
+    const {prepare,variants}=await import('./performance.mjs');
+    assert.deepEqual(variants,['standard','instrumented','developer']);
+    const root=folder(t), c=new Controller(root);
+    const p={...profile,approval:'http://127.0.0.1:8787',port:18444,ports:[8787,7880,7882],
+        minutes:5,together:true,A:'one',B:'two',deviceHub:true,variant:'optimizedDeveloper',image:build};
+    c.serviceStatus=async()=>assert.fail('must reject before preflight');
+    for (const variant of [p.variant,'unknown','',false]) {
+        await assert.rejects(c.act({...p,action:'start',variant}),/invalid-variant/);
+        await assert.rejects(prepare({}, {...p,variant}),/invalid-variant/);
+    }
+    assert.equal(c.lib.runs.size,0);
+    // Model an earlier helper exiting with one retry queued and a log already collected.
+    const old=c.lib.create({...p,B:undefined},5), a=c.lib.reserve(old,'A');
+    const bytes=raw(old,a);
+    c.lib.admit(old,a,bytes,{bytes:bytes.length,sha256:digest(bytes)});
+    const queued=c.lib.reserve(old,'A');
+    queued.error='waiting-for-device';
+    queued.at-=15000;
+    c.lib.save(old,queued,'launch-unconfirmed');
+    const restored=new Controller(root);
+    const r=restored.lib.runs.get(old.run);
+    restored.serviceStatus=c.serviceStatus;
+    restored.adapter={devices:async()=>assert.fail('must reject before discovery')};
+    const before=structuredClone(r);
+    await assert.rejects(restored.launch(r,'A',false),/invalid-variant/);
+    for (const request of [{action:'assign',source:'B',key:'two'}, {action:'launch',source:'N'},
+        {action:'launch',source:'A',attach:true}, {action:'launch',source:'A',recoverInterrupted:true}]) {
+        await assert.rejects(restored.act({run:r.run,...request}),/invalid-variant/);
+    }
+    await restored.tick();
+    assert.deepEqual(r,before);
+    assert.equal(restored.snapshot(null).runs[0].variant,p.variant);
+    await restored.act({action:'stop',run:r.run});
+    await restored.publish(r);
+    assert.equal(r.publishError,false);
+    assert.equal(r.revisions.length,1);
+    const out=join(restored.lib.dir(r),r.revisions[0].out);
+    const manifest=regular(join(out,'manifest.json'));
+    assert.equal(digest(manifest),r.revisions[0].digest);
+    assert.equal(JSON.parse(manifest).configuration.variant,p.variant);
+    assert.deepEqual(regular(join(out,name(a))),bytes);
+});
+
+test('installed Debug sessions reject Release images before issuing a phone ticket',async t=>{
+    const c=new Controller(folder(t));
+    const r=c.lib.create({...profile,deviceHub:true,A:'one',B:'two'},1);
+    c.adapter.boot=async()=>({id:'one'});
+    for (const debug of [false,undefined]) {
+        c.adapter.check=async()=>({build,running:true,debug});
+        await c.launch(r,'A',true);
+        assert.equal(r.launches.at(-1).error,'install-debug');
+        assert.equal(r.launches.at(-1).tokenHash,undefined);
+        await assert.rejects(c.adapter.provision('simulator','one',{},'attach'),/install-debug/);
+    }
 });
 
 test('standard launch uses no managed arguments and creates no phone transfer ticket',async t=>{

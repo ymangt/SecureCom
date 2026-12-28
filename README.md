@@ -136,7 +136,7 @@ To run the same checks with temporary devices, follow [the paired test instructi
 
 ## Verification
 
-[SecureCom Diagnostics](docs/diagnostics.md) aligns call events from both phones with backend decisions without recording audio. The [reader guide](docs/reviewer.md#reading-v2) explains how to tell a service approval from verified peer acceptance. Standard Release supports external observations only.
+[SecureCom Diagnostics](docs/diagnostics.md) aligns call events from both phones with backend decisions without recording audio. The [reader guide](docs/reviewer.md#reading-v2) explains how to tell a service approval from verified peer acceptance. For [simulator tests](docs/diagnostics.md#choosing-a-simulator-build), choose **Production** for external observations and backend events or **Production with Diagnostics** (the default) for phone logs as well. **Advanced tools** contains Developer Debug.
 
 [Compare two reports](docs/images/diagnostics-compare.png) · [Explore a synthetic report](docs/diagnostic-report-example/Report.md) · [Review evidence](docs/reviewer.md) · [Test procedures](docs/testing.md)
 

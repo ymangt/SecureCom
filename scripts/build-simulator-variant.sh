@@ -9,8 +9,7 @@ case "$1" in
   developer) config=Debug; folder=Developer ;;
   instrumented) folder=Instrumented ;;
   standard) folder=Standard ;;
-  optimizedDeveloper) folder=OptimizedDeveloper ;;
-  *) exit 64 ;;
+  *) echo 'Expected standard, instrumented or developer.' >&2; exit 64 ;;
 esac
 /usr/bin/python3 -B scripts/protected-app.py check >&2
 dd="$PWD/build/SimulatorBuild"

@@ -60,7 +60,14 @@ final class DeviceHubTests: XCTestCase {
       session.note = "In-place update • simulator call verification"
     }
     if let note = env["SC_HUB_NOTE"] { session.note = note }
-    session.variant = try XCTUnwrap(TestBuild(rawValue: env["SC_HUB_VARIANT"] ?? "developer"))
+    if let selected = env["SC_HUB_VARIANT"] {
+      if selected == "developer" {
+        session.debugMode = .build
+      } else {
+        session.productionBuild = try XCTUnwrap(ProductionBuild(rawValue: selected))
+      }
+    }
+    XCTAssertEqual(session.variant?.rawValue, env["SC_HUB_VARIANT"] ?? "instrumented")
     let returning = env["SC_HUB_REOPEN"] ?? ""
     guard ["", "A", "B"].contains(returning) else { throw CocoaError(.fileReadCorruptFile) }
     let forceQuit = !returning.isEmpty

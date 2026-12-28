@@ -1,30 +1,30 @@
 --- a/SecureComTests/CallModelTests.swift
 +++ b/SecureComTests/CallModelTests.swift
 @@ -1118,0 +1119 @@
-+        #if DEBUG || SC_DEVELOPER_UI
++        #if DEBUG
 @@ -1121,0 +1123 @@
 +        #endif
 @@ -1186,0 +1189 @@
-+        #if DEBUG || SC_DEVELOPER_UI
++        #if DEBUG
 @@ -1187,0 +1191 @@
 +        #endif
 @@ -1192,0 +1197 @@
-+            #if DEBUG || SC_DEVELOPER_UI
++            #if DEBUG
 @@ -1193,0 +1199 @@
 +            #endif
 @@ -1199,0 +1206 @@
-+        #if DEBUG || SC_DEVELOPER_UI
++        #if DEBUG
 @@ -1200,0 +1208 @@
 +        #endif
 @@ -2081,0 +2090 @@
-+        #if DEBUG || SC_DEVELOPER_UI
++        #if DEBUG
 @@ -2085,2 +2094,4 @@
 -    }
 -
 +        #endif
 +    }
 +
-+    #if DEBUG || SC_DEVELOPER_UI
++    #if DEBUG
 @@ -2119,0 +2131 @@
 +    #endif
 @@ -2284 +2296 @@

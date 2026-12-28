@@ -16,7 +16,7 @@ struct ContentView: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
     }
 
-    #if DEBUG || SC_DEVELOPER_UI
+    #if DEBUG
     @State private var showsLogs = false
     @Environment(\.verticalSizeClass) private var heightClass
     private var scrollLogStatus: Bool { heightClass == .compact || typeSize.isAccessibilitySize }
@@ -25,7 +25,7 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            #if DEBUG || SC_DEVELOPER_UI
+            #if DEBUG
             installationForm
             #else
             if let enrollment = model.enrollment {
@@ -46,7 +46,7 @@ struct ContentView: View {
     private var installationForm: some View {
         NavigationStack {
             Form {
-                #if DEBUG || SC_DEVELOPER_UI
+                #if DEBUG
                 if scrollLogStatus, let log = Diagnostics.current {
                     CaptureStatus(log: log)
                 }
@@ -71,7 +71,7 @@ struct ContentView: View {
                     Section { errorLabel(message) }
                 }
 
-                #if DEBUG || SC_DEVELOPER_UI
+                #if DEBUG
                 if model.enrollment != nil {
                     RecentCallActivity(trace: model.trace) { showsFullTrace = true }
                 }
@@ -89,7 +89,7 @@ struct ContentView: View {
             .navigationTitle("SecureCom")
             #endif
             .navigationBarTitleDisplayMode(.inline)
-            #if DEBUG || SC_DEVELOPER_UI
+            #if DEBUG
             .toolbar {
                 if let log = Diagnostics.current, log.canStop {
                     ToolbarItem(placement: .topBarLeading) {
@@ -212,14 +212,14 @@ struct ContentView: View {
             .accessibilityHint("Enrolls this phone as \(model.person.rawValue).")
             .disabled(model.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || missingServer || model.busy)
         }
-        #if DEBUG || SC_DEVELOPER_UI
+        #if DEBUG
         Section {
             Button("Full Trace") { showsFullTrace = true }
         }
         #endif
     }
 
-    #if DEBUG || SC_DEVELOPER_UI
+    #if DEBUG
     @ViewBuilder
     private func callSections(_ enrollment: Enrollment) -> some View {
         let call = CallPresentation(model: model, person: enrollment.person)

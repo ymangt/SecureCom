@@ -11,7 +11,7 @@ import { Library, name, collector, identity, bytesUsed, space } from './collecto
 import { phoneAddresses, phoneDeployment, validOrigin } from '../Backend/phone-policy.mjs';
 import { loadedBackendBuild } from '../Backend/diagnostics.mjs';
 import { review } from './review.mjs';
-import { Monitor, prepare, bundle, providerSnapshot } from './performance.mjs';
+import { Monitor, prepare, bundle, providerSnapshot, variants } from './performance.mjs';
 import { Launcher, preflightBackend, startBackend, checkBackendBuild, helperBuild } from './launch.mjs';
 
 const file=fileURLToPath(import.meta.url);
@@ -27,6 +27,8 @@ function requireCurrent(expected=controllerBuild) {
 const hostIPs=()=>Object.values(networkInterfaces()).flat().filter(x=>x.family==='IPv4').map(x=>x.address);
 const phase=l=>l.external?'external':l.conflict?'conflict':l.error==='altered-or-missing'?'altered':l.receipt?'verified':
     l.withheld&&!l.recovery?'withheld':l.sealed?'transferring':l.error?'recovery pending':'waiting';
+// Keep historical runs readable and stoppable, even when their build has been retired.
+const canLaunch=p=>p.variant==null || (p.mode==='simulator' && p.deviceHub===true && variants.includes(p.variant));
 const socketName='controller.sock';
 function validateBackend({mode,ports,approval,port,host}) {
     if (mode==='phone') requireOK(phoneAddresses().includes(host),'private-phone-address');
@@ -185,6 +187,7 @@ export class Controller {
     }
     async start(p) {
         requireCurrent();
+        requireOK(canLaunch(p),'invalid-variant');
         requireOK(p.mode!=='phone' || p.phoneConsent===true,'confirm-phone-consent');
         const {mode,host,port,ports,approval}=p;
         requireOK(['simulator','phone'].includes(mode) && hostIPs().includes(host) && (mode==='simulator')===(host==='127.0.0.1'));
@@ -200,7 +203,8 @@ export class Controller {
         if (p.together && !existing && mode==='simulator' && ports[0]===8787) await preflightBackend(p);
         requireOK(!p.A || !p.B || p.A!==p.B,'choose-distinct-participants');
         const deviceHub=mode==='simulator' && p.deviceHub===true;
-        const profile={mode,host,port,ports,approval,deviceHub,enrollment,destination:'https://'+host+':'+port,A:p.A,B:p.B,executable:p.executable,probes:p.probes===true};
+        const profile={mode,host,port,ports,approval,deviceHub,enrollment,destination:'https://'+host+':'+port,A:p.A,B:p.B,executable:p.executable,
+            probes:p.probes===true && p.variant!=='standard'};
         if (p.variant!=null) {
             profile.variant=p.variant;
             const checkIdle=async()=>{
@@ -231,6 +235,7 @@ export class Controller {
     }
     async launch(r,source,attach,previous,recoverInterrupted=false) {
         requireCurrent();
+        requireOK(canLaunch(r.profile),'invalid-variant');
         const l=previous??this.lib.reserve(r,source,attach);
         if (this.pending.has(l.launch) || r.stop || r.retired) return;
         this.pending.add(l.launch);
@@ -268,7 +273,7 @@ export class Controller {
                             prior.exit=Date.now();
                             if (recoverInterrupted && !prior.external) await this.interrupted(r,prior);
                         }
-                    } else requireOK(checked.info.debug!==false,'install-debug');
+                    } else requireOK(checked.info.debug===true,'install-debug');
                     if (!attach && checked.info.running) {
                         attach=true;
                         l.attach=true;
@@ -423,7 +428,7 @@ export class Controller {
                         Object.assign(l,status.active);
                         if (r.stop) await this.closeNode(r,l);
                     }
-                    if (!r.stop && !l.build && l.error==='waiting-for-device' && Date.now()-(l.retry??l.at)>10000) {
+                    if (!r.stop && canLaunch(r.profile) && !l.build && l.error==='waiting-for-device' && Date.now()-(l.retry??l.at)>10000) {
                         l.retry=Date.now();
                         void this.launch(r,l.source,l.attach,l);
                     }
@@ -466,6 +471,7 @@ export class Controller {
         }
         const r=this.lib.runs.get(p.run);
         requireOK(r && !r.deleted,'unknown-run');
+        if (p.action==='assign' || p.action==='launch') requireOK(canLaunch(r.profile),'invalid-variant');
         const l=r.launches.find(l=>l.launch===p.launch);
         if (p.action==='delete') requireOK(!this.pending.has(r.run) &&
             !r.launches.some(x=>this.pending.has(x.launch)),'wait-for-publication');

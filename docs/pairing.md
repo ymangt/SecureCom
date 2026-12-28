@@ -1,6 +1,6 @@
 # Device comparison and call approval
 
-Both app layouts use the same [verification screen](../SecureCom/PeerVerificationView.swift), read-only identity lookup and [call controller](../SecureCom/CallModel.swift). All four builds use the [v3 approval service](approval-service.md) and public SecureMedia package. The [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) checks the same contract independently. In Phase 2.3 both paths stop after authenticating the peer, with audio off.
+Both app layouts use the same [verification screen](../SecureCom/PeerVerificationView.swift), read-only identity lookup and [call controller](../SecureCom/CallModel.swift). All three builds use the [v3 approval service](approval-service.md) and public SecureMedia package. The [isolated consumer](../ProtectedMediaHarness/ApprovalConsumer.swift) checks the same contract independently. In Phase 2.3 both paths stop after authenticating the peer, with audio off.
 
 ## Before approval
 
@@ -36,7 +36,7 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -configuration D
   -only-testing:SecureComTests/ServiceTransportTests test
 ```
 
-The unit tests use temporary Keychain namespaces, simulated interruptions and real loopback HTTP responses. For the three optimized variants, add `ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES` to the test command, change the configuration to `Release` and run once per `SC_VARIANT` of `standard`, `instrumented` and `optimizedDeveloper`. Verify the ordinary app builds separately without testability overrides.
+The unit tests use temporary Keychain namespaces, simulated interruptions and real loopback HTTP responses. For the two Release builds, add `ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES` to the test command, change the configuration to `Release` and run once per `SC_VARIANT` of `standard` and `instrumented`. Verify the ordinary app builds separately without testability overrides.
 
 After [building the package and archive](protected-audio.md#reproduce-a-candidate), use the same private root and archive directory.
 

@@ -40,7 +40,7 @@ final class CallModel {
     private(set) var peerVerified = false
     private(set) var verification: PeerVerification?
     private(set) var pairingWarning = false
-    #if DEBUG || SC_DEVELOPER_UI
+    #if DEBUG
     let trace = CallTrace()
     #endif
 
@@ -136,7 +136,7 @@ final class CallModel {
                 code = ""
                 message = nil
                 configure(enrollment)
-                #if DEBUG || SC_DEVELOPER_UI
+                #if DEBUG
                 trace.fingerprint = identity.signingFingerprint()
                 #endif
             } else { try identity.checkEligibility() }
@@ -191,7 +191,7 @@ final class CallModel {
             configure(value)
             code = ""
             message = nil
-            #if DEBUG || SC_DEVELOPER_UI
+            #if DEBUG
             trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
             trace.record(.backend, "Installation registered")
             #endif
@@ -474,7 +474,7 @@ extension CallModel {
             if changed {
                 revision += 1
                 message = nil
-                #if DEBUG || SC_DEVELOPER_UI
+                #if DEBUG
                 trace.beginCall()
                 #endif
             }
@@ -489,7 +489,7 @@ extension CallModel {
                 else { next.estimatedApprovalExpiry = bound }
             }
         }
-        #if DEBUG || SC_DEVELOPER_UI
+        #if DEBUG
         let old = state
         #endif
         state = next
@@ -511,7 +511,7 @@ extension CallModel {
                 return
             }
         }
-        #if DEBUG || SC_DEVELOPER_UI
+        #if DEBUG
         if old.callID != next.callID, active { trace.record(.backend, "Call request received") }
         if next.ended && (!old.ended || changed) { trace.revokeApprovals(outcome: endDescription) }
         if active, old.results != next.results {
@@ -639,7 +639,7 @@ extension CallModel {
                 try await attempt.waitForForeground()
                 try await beforeSigning()
             }, record: { label, duration in
-                #if DEBUG || SC_DEVELOPER_UI
+                #if DEBUG
                 guard self.driver === attempt else { return }
                 self.trace.record(.device, "\(label) · \(duration.traceMilliseconds) ms", step: .approval)
                 #endif
@@ -711,7 +711,7 @@ extension CallModel {
             observe(.bilateralAccept, .success, id)
             off(id)
             #endif
-            #if DEBUG || SC_DEVELOPER_UI
+            #if DEBUG
             trace.record(.device, "Peer acceptance verified · microphone off", step: .room)
             #endif
         case .handshakeFailed:

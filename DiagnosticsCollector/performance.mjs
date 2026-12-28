@@ -9,7 +9,7 @@ import { backendBuild } from '../Backend/diagnostics.mjs';
 
 const execute=promisify(execFile);
 export const bundle='com.ymangt.SecureCom';
-export const variants=['developer','instrumented','standard','optimizedDeveloper'];
+export const variants=Object.freeze(['standard','instrumented','developer']);
 export function simulatorImage(app) {
     const debug=join(app,'SecureCom.debug.dylib');
     const binary=existsSync(debug)?debug:join(app,'SecureCom');

@@ -59,7 +59,7 @@ Under **New Test → Simulators**, choose the enrollment profile and the verifie
 
 ## Install SecureCom and make a call
 
-The steps below build **Standard Release** once and install the same app on both simulators. If you already enrolled the pair, finish any call and close SecureCom on both simulators. Keep both installations in place.
+The steps below build **Standard Release** (Production) once and install the same app on both simulators. If you already enrolled the pair, finish any call and close SecureCom on both simulators. Keep both installations in place.
 
 ### Install Standard Release
 
@@ -93,9 +93,9 @@ After pulling changes, repeat the installation on **both** simulators. Restartin
 
 ## Record a call
 
-For internal app events or developer controls, see [Choosing a simulator build](diagnostics.md#choosing-a-simulator-build). Standard Release supports external observations only.
+[Choose the build](diagnostics.md#choosing-a-simulator-build) for both simulators. **Production with Diagnostics** is selected when you open the Mac app. It adds phone logs during the test. **Production** collects only backend events and Mac observations. **Advanced tools → Developer Debug** offers the on-device Logs screen or lets you use Debug apps already installed from Xcode.
 
-Stop the Terminal services before switching to Diagnostics. Select the enrolled pair and use **Check build**. With **Launch together** on, click **Start Test**. Join the recording invitation on any already-open app. Check **Participants** for both phones and the backend before placing the call. End the call and wait for revocation and local shutdown before **Stop Test**. Follow the [v2 reader guide](reviewer.md#reading-v2) for this phase.
+Stop the Terminal services before switching to Diagnostics. Select the enrolled pair and use **Check build**. With **Launch together** on, click **Start Test**. If you chose **Use installed apps** for an already-open Debug app, join the invitation from Logs. Check **Participants** for both phones and the backend before placing the call. End the call and wait for revocation and local shutdown before **Stop Test**. Follow the [v2 reader guide](reviewer.md#reading-v2) for this phase.
 
 ## Keep setup codes and enrollments private
 

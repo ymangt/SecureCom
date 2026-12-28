@@ -9,7 +9,7 @@ import { checkRuntime, runtimeInputs } from './diagnostic-inventory.mjs';
 
 process.chdir(join(import.meta.dirname,'..'));
 const version = '0.4.0';
-const variants = {standard:'40001',instrumented:'40002',developer:'40003',optimizedDeveloper:'40004'};
+const variants = {standard:'40001',instrumented:'40002',developer:'40003'};
 function save(path, data) {
     const temp = path+'.'+process.pid;
     writeFileSync(temp, JSON.stringify(data,null,2)+'\n',{mode:0o600,flag:'wx'});
@@ -46,23 +46,22 @@ function verifyApp(variant, app, platform='iphonesimulator') {
     // Verify the signed product first. Compare only temporary copies when
     // normalizing Xcode's signatures against the reviewed framework slices.
     run('/usr/bin/python3','-B','scripts/protected-app.py','embedded',app,platform);
-    const developer=debug || variant==='optimizedDeveloper';
     const capture=variant!=='standard';
     // Positive controls use long strings retained even by optimized Swift.
     for (const marker of ['X-SC-Observation','SecureCom.diagnostic.path','DiagnosticTransfer']) {
         assert.equal(data.includes(marker),capture,variant+' capture marker '+marker);
     }
-    assert.equal(data.includes('capture-stop-now'),developer,variant+' phone privacy controls');
+    assert.equal(data.includes('capture-stop-now'),debug,variant+' phone privacy controls');
     if (!capture) assert(!data.includes('TransferConsent'),'Unexpected log transfer consent');
-    assert.equal(data.includes('Call activity will appear here.'),developer,variant+' developer controls');
-    if (!developer) for (const marker of ['full-trace','FullCallTrace','Clear Trace']) {
+    assert.equal(data.includes('Call activity will appear here.'),debug,variant+' developer controls');
+    if (!debug) for (const marker of ['full-trace','FullCallTrace','Clear Trace']) {
         assert(!data.includes(marker),'Unexpected trace interface: '+marker);
     }
     if (!capture) for (const marker of ['--sc-managed','--sc-run','CaptureLibrary','_TtC9SecureCom11Diagnostics']) {
         assert(!data.includes(marker),'Unexpected capture workflow: '+marker);
     }
     return {variant,version,build:info.CFBundleVersion,platform,sdk:info.DTSDKName,xcode:info.DTXcodeBuild,
-        image:sha(binary),executable:sha(join(app,'SecureCom')),developer,capture};
+        image:sha(binary),executable:sha(join(app,'SecureCom')),developer:debug,capture};
 }
 // Compare against reviewed pins, never regenerate expectations from the workspace.
 function verifyProtectedInputs() {
@@ -286,7 +285,7 @@ case 'verify-stage': {
     const server=existsSync(media)?{sha256:sha(media),version:run(media,'--version').split('\n')[0]}:null;
     const manifest=join(build,'release-manifest.json');
     save(manifest,{...provenance(),inputs:expected,builds,diagnostics,localMediaServer:server});
-    console.log('Verified four variants and Diagnostics. See '+manifest);
+    console.log('Verified '+builds.length+' variants and Diagnostics. See '+manifest);
     break;
 }
 default: throw Error('Expected app, archive, mac, dependencies, verify, verify-stage or sources');

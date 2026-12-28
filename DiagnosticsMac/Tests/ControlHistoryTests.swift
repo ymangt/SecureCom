@@ -7,6 +7,27 @@ final class ControlHistoryTests: XCTestCase {
     return try JSONDecoder().decode(Visit.self, from: Data(json.utf8))
   }
 
+  func testJoinGuidanceRequiresAnIssuedInvitation() throws {
+    let rejected = try visit(#""collection":"recovery pending","attach":true,"error":"install-debug""#)
+    XCTAssertEqual(rejected.state(false), "App logging did not start")
+    XCTAssertEqual(rejected.state(true), rejected.state(false))
+    XCTAssertTrue(rejected.needsDebugInstallation)
+    XCTAssertFalse(rejected.awaitingJoin)
+    let pending = try visit(#""collection":"waiting","attach":true"#)
+    XCTAssertFalse(pending.awaitingJoin)
+    let expired = try visit(#""collection":"waiting","attach":true,"expires":10"#)
+    XCTAssertFalse(expired.awaitingJoin)
+    let expiry = Date.now.addingTimeInterval(600).timeIntervalSince1970 * 1000
+    let offered = try visit(#""collection":"waiting","attach":true,"expires":\#(expiry)"#)
+    XCTAssertTrue(offered.awaitingJoin)
+    XCTAssertFalse(offered.needsDebugInstallation)
+    let failed = try visit(
+      #""collection":"recovery pending","attach":true,"expires":\#(expiry),"error":"launch-unconfirmed""#)
+    XCTAssertFalse(failed.awaitingJoin)
+    let joined = try visit(#""collection":"waiting","attach":true,"expires":\#(expiry),"contact":3"#)
+    XCTAssertFalse(joined.awaitingJoin)
+  }
+
   func testLocalStopIsSeparateFromRecoveryAndVerification() throws {
     let held = try visit(#""collection":"withheld","withheld":true"#)
     let recovered = try visit(#""collection":"verified","withheld":true,"receipt":{"clean":true,"loss":false,"bytes":1,"count":1,"seq":1}"#)

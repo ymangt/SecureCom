@@ -1,6 +1,6 @@
 # Approval service on the v0.5 branch
 
-**Phase 2.3 ends with both peers’ acceptance.** All four iOS variants use the [same call model](../SecureCom/CallModel.swift), the public SecureMedia package and the [service](../Backend/server.mjs) with `sc3`, suite `0002`. **Both approved** means that the service accepted two signatures. **Peer acceptance verified** means the local phone has also checked the peer’s ACCEPT. Verify this on both phones for the same call. The microphone and speaker remain closed.
+**Phase 2.3 ends with both peers’ acceptance.** All three iOS variants use the [same call model](../SecureCom/CallModel.swift), the public SecureMedia package and the [service](../Backend/server.mjs) with `sc3`, suite `0002`. **Both approved** means that the service accepted two signatures. **Peer acceptance verified** means the local phone has also checked the peer’s ACCEPT. Verify this on both phones for the same call. The microphone and speaker remain closed.
 
 The [attempt driver](../SecureCom/CallAttemptDriver.swift) keeps one owner from approval through shutdown. A lost approval reply triggers a lookup of that exact signed submission. The driver never signs or posts it again. Local End revokes immediately, even during an approval prompt or relay wait. **Retry Call Shutdown** retries local cleanup. **Retry Ending Call** asks the service to finish the original call. A relaunched app can reconcile a pending End. It cannot recover the previous call’s keys or start audio.
 

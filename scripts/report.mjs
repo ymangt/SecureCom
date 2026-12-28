@@ -37,7 +37,7 @@ function describe(result,context) {
     const external=context.variant==='standard';
     if (external) {
         m.warnings=m.warnings.filter(w=>!/^missing source [AB]$/.test(w));
-        out.push('Standard Release · external observations and backend only. App logs are disabled by design.');
+        out.push('Production · external observations and backend only. App logs are disabled by design.');
     }
     const compromised=inventory.filter(l=>!l.external).some(l=>l.status!=='verified' || l.conflict || l.loss || l.failed || l.mismatch || l.attach || l.earlyStop ||
         !m.sources.some(e=>e.epoch===l.epoch && e.source===l.source && e.clean));

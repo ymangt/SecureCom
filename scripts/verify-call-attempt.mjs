@@ -184,7 +184,10 @@ export function verifyCallAttempt(root) {
     if (action==='collected') {
         assert.equal(variant,'instrumented');
         assert(existsSync(join(root,'transferred')));
-    } else assert(['developer','optimizedDeveloper'].includes(variant));
+    } else {
+        // The offline verifier can also replay archived Optimized Developer evidence.
+        assert(['developer','optimizedDeveloper'].includes(variant));
+    }
     assert.equal(files.length,3);
     assert(traffic.links>0);
     const data=merge(files.map(f=>readFileSync(join(folder,f),'utf8')));

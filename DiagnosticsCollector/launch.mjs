@@ -88,8 +88,11 @@ export class Launcher {
             path.endsWith('/SecureCom.app/SecureCom'))};
     }
     async provision(mode,key,ticket,action,authorized=()=>true,checked) {
-        const info=mode==='simulator' && checked?.key===key ? checked.info : await this.check(mode,key);
+        const prechecked=mode==='simulator' && checked?.key===key;
+        const info=prechecked ? checked.info : await this.check(mode,key);
         requireOK(authorized(),'authorization-ended');
+        // Only Device Hub can verify a managed Release image. Legacy launches use installed Debug.
+        if (mode==='simulator' && !prechecked && action!=='recover') requireOK(info.debug===true,'install-debug');
         const file='sc-'+ticket.launch+'.json';
         requireOK(action!=='launch' || !info.running,'already-running-use-attach');
         if (mode==='simulator') {

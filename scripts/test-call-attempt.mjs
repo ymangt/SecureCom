@@ -20,13 +20,13 @@ process.umask(0o077);
 const [work, variant, action, permission='revoke', first='John', approval=first] = process.argv.slice(2);
 assert(realpathSync(work) === work && /^Phase23\.[A-Za-z0-9]{8}$/.test(basename(work)) &&
     (statSync(work).mode & 0o077) === 0, 'Expected a private simulator test root');
-assert(['developer','optimizedDeveloper','standard','instrumented'].includes(variant) ||
+assert(['developer','standard','instrumented'].includes(variant) ||
     (variant==='legacy' && action==='enroll'));
 const calls=['end','collected','large-end','pending-end','expire','withhold','lost-approval',
     'hold-challenge','hold-submit','hold-relay','offline-end'];
 assert(['fresh','enroll','compare','accessibility','logs','upgrade',...calls].includes(action));
 if (action==='offline-end') assert.equal(variant,'standard');
-if (action==='withhold') assert(['developer','optimizedDeveloper'].includes(variant));
+if (action==='withhold') assert(variant==='developer');
 assert(['grant','revoke','reset'].includes(permission));
 const people = ['John','Mark'];
 assert(people.includes(first) && people.includes(approval));
@@ -56,7 +56,7 @@ console.log(result);
 // transfer path. Only the opaque launch selector enters launch arguments.
 const collected = action==='collected';
 if (collected) assert.equal(variant,'instrumented');
-const recording = collected || (['developer','optimizedDeveloper'].includes(variant) && calls.includes(action));
+const recording = collected || (variant==='developer' && calls.includes(action));
 function prepareCollection() {
     const root=mkdtempSync(join(fixture,'collector-'));
     const library=new Library(root);

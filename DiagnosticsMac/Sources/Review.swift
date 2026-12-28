@@ -107,9 +107,9 @@ struct Retention: View {
       }
       Section("On the phones") {
         if run.variant == .standard {
-          Text("Standard Release did not create a log on either phone.")
+          Text("Production did not create a log on either phone.")
         } else if run.variant == .instrumented {
-          Text("Release with Diagnostics keeps logs in the same installation. To manage them, switch back to Developer on the same simulators and open Logs.")
+          Text("Production with Diagnostics keeps logs in the same installation. To manage them, choose Developer Debug in Advanced tools, build on the same simulators and open Logs.")
         } else {
           Text("Each phone keeps its own logs. To check them, open Logs on the phone and look for test ID \(run.run.prefix(8)).")
         }

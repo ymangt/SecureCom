@@ -56,7 +56,7 @@ bash scripts/test-call-attempt.sh
 
 By default John uses the iPhone 17 and Mark uses the SE. For a second pass with the screen sizes reversed, wait for the first run to finish and run `bash scripts/test-call-attempt.sh --swap-screens`. Each run creates a fresh pair.
 
-The [runner](../scripts/test-call-attempt.sh) builds and verifies four products, enrolls the new pair, checks every comparison group and exercises both layouts. It saves, cancels deletion and deletes a test log with an empty library and again with prior logs. Existing copies must stay byte-identical. It tests the previous service, a lost approval reply, held requests, missing peer acceptance, expiry and an offline End across relaunch. It also checks maximum text size, controls, microphone permission and the real diagnostic transfer on Release with Diagnostics. The credentials and temporary pair are removed on exit. XCTest retains the non-setup test results and attachments without collecting full system diagnostics on failure. Keep the remaining results under `build` private.
+The [runner](../scripts/test-call-attempt.sh) builds and verifies all three supported simulator products, enrolls the new pair, checks every comparison group and exercises both layouts. It saves, cancels deletion and deletes a test log with an empty library and again with prior logs. Existing copies must stay byte-identical. It tests the previous service, a lost approval reply, held requests, missing peer acceptance, expiry and an offline End across relaunch. It also checks maximum text size, controls, microphone permission and the real diagnostic transfer on Production with Diagnostics. It then returns to Developer Debug on the same pair and verifies a new recording. The credentials and temporary pair are removed on exit. XCTest retains the non-setup test results and attachments without collecting full system diagnostics on failure. Keep the remaining results under `build` private.
 
 [Verification](../scripts/verify-call-attempt.mjs) checks UI checkpoints against service requests, queues, provider calls, local media sockets, permission state and available recordings. For captured successes require the same call on both phones, two verified records per endpoint, both peer ACCEPT events, audio off and local shutdown. A Standard run supplies external observations only. The reader checks the route and diagnostic link counts against individual requests. It requires explicit values for the final grant, service activity and media counters. A missed checkpoint fails the run. When a phone restores a previous End on launch, the runner requires a linked read of an empty service before a new intent. Any action on the old ID or later reference to that ID fails the check. The disposable service also checks saved phone and server epochs for parts of the actual test keys, approvals and relay messages. It keeps the search values in memory only. See [how to interpret the evidence](reviewer.md#reading-v2).
 
@@ -71,9 +71,9 @@ bash scripts/test-call-attempt.sh --pair-smoke standard
 
 ### Managed checks in Device Hub
 
-The opt-in [Device Hub test](../DiagnosticsMac/Tests/DeviceHubTests.swift) and [paired UI tests](../SecureComSmokeTests/TwoSimulatorCallTests.swift) can share a disposable, enrolled pair. Run the Mac test with its own private library. Wait for its `started` file before driving the two installed apps. Pass `TEST_RUNNER_SC_MANAGED=1` for Developer or Optimized Developer and `TEST_RUNNER_SC_MANAGED=release` for either Release layout. These are UI test runner settings only. Use the same private marker folder and different roles for the two tests. Signal `ended` to the Mac after both `John-ended` and `Mark-ended` exist.
+The opt-in [Device Hub test](../DiagnosticsMac/Tests/DeviceHubTests.swift) and [paired UI tests](../SecureComSmokeTests/TwoSimulatorCallTests.swift) can share a disposable, enrolled pair. Run the Mac test with its own private library. Wait for its `started` file before driving the two installed apps. With `SC_HUB_VARIANT` unset the Mac test uses the same default as New Test, Production with Diagnostics. Use `standard`, `instrumented` or `developer` to select a build explicitly. The release benchmark requires an explicit Release build. Pass `TEST_RUNNER_SC_MANAGED=1` for Developer Debug and `TEST_RUNNER_SC_MANAGED=release` for either production choice. These are UI test runner settings only. Use the same private marker folder and different roles for the two tests. Signal `ended` to the Mac after both `John-ended` and `Mark-ended` exist.
 
-Check **Peer acceptance verified**, **Microphone off** and the locked room after End on both screens. Developer also checks Add marker and the transfer result on each phone. Both Release layouts must omit those controls. Verify the Mac revision separately. Expect three clean receipts for a recorded run and one service receipt for Standard. Only the recorded runs can establish a complete two-phone verdict. Keep the profile, logs and test results private.
+Check **Peer acceptance verified**, **Microphone off** and the locked room after End on both screens. Developer Debug also checks Add marker and the transfer result on each phone. Both Release layouts must omit those controls. Verify the Mac revision separately. Expect three clean receipts for a recorded run and one service receipt for Production. Only the recorded runs can establish a complete two-phone verdict. Keep the profile, logs and test results private.
 
 ### Already compared simulators
 
@@ -99,7 +99,7 @@ bash scripts/install-node.sh
 bash scripts/node.sh npm ci --prefix Backend
 /usr/bin/python3 -B scripts/protected-app.py prepare "$archive"
 bash scripts/check-build-policy.sh
-for variant in standard instrumented developer optimizedDeveloper; do
+for variant in standard instrumented developer; do
   bash scripts/build-simulator-variant.sh "$variant" || break
 done
 bash scripts/build-diagnostics-mac.sh
@@ -111,18 +111,19 @@ bash scripts/node.sh scripts/release-check.mjs sources
 
 Each iOS product has its own directory in `build/SimulatorBuild`. All use the same [verified distribution](../Vendor/ProtectedApp/archive.sha256) and `com.ymangt.SecureCom` application identifier. Build numbers distinguish variants. They retain the previous version metadata during development.
 
-| Variant | Build | Capture | Developer interface |
-| --- | --- | --- | --- |
-| Standard Release | 40001 | Off | Off |
-| Release with Diagnostics | 40002 | On | Off |
-| Developer | 40003 | On | On |
-| Optimized Developer | 40004 | On | On |
+| Mac choice | `SC_VARIANT` | Configuration | Build | Phone logging available | Developer interface |
+| --- | --- | --- | --- | --- | --- |
+| Production | `standard` | Release | 40001 | No | No |
+| Production with Diagnostics | `instrumented` | Release, simulator only | 40002 | Yes | No |
+| Developer Debug under Advanced tools | `developer` | Debug | 40003 | Yes | Yes |
 
-The app target defaults to Standard for Release and Developer for Debug. The two experimental Release modes require a simulator. Signed iPhone Debug remains available for diagnostics. Use the variant script for simulator experiments. The old `SC_TEST_FLAGS` setting no longer injects compiler options.
+Xcode defaults to `standard` for Release and `developer` for Debug. [Mac Diagnostics](diagnostics.md#choosing-a-simulator-build) opens with `instrumented` selected on the regular simulator service. New Test keeps the current selection while the app is open. Selecting a build alone starts no recording. The installed Debug option skips building, installation and Mac performance sampling. Signed phones support only the two Xcode defaults.
+
+Build 40004 (Optimized Developer) is retired. Preserve its identifier in archived evidence. Verify that old reports open and that the retired build, its developer UI flag and the old `SC_TEST_FLAGS` override fail before installation. Ignore stale build folders when checking a new release manifest.
 
 **Artifact verification.** The [bundle verifier](../scripts/protected-app.py) checks the application’s direct dependency, the exact embedded frameworks, signed image contents, required symbols, privacy files and notices. The [mutation tests](../scripts/test-protected-app.py) change private copies only. Run `python3 -B scripts/test-protected-app.py "$app" iphonesimulator` with a built simulator app, or use `iphoneos` with a generic phone build. The release checker also verifies identity, signing, platform, capture policy and developer markers. The Mac stage checks its production dependencies, controller and backend. These local checks do not establish distribution signing.
 
-**Build record.** The verify command writes `build/release-manifest.json` after checking all four images, the packaged Mac app and the shared source fingerprints. It records the revision, local changes flag, toolchain, dependency versions, backend, controller and media server identity. Set `SECURECOM_LIVEKIT_BIN` to the server path when using an external installation. The manifest records no enrollment credentials.
+**Build record.** The verify command writes `build/release-manifest.json` after checking all three iOS images, the packaged Mac app and the shared source fingerprints. It records the revision, local changes flag, toolchain, dependency versions, backend, controller and media server identity. Set `SECURECOM_LIVEKIT_BIN` to the server path when using an external installation. The manifest records no enrollment credentials.
 
 **Dependency review.** Use `bash scripts/node.sh scripts/release-check.mjs dependencies "$w/SourcePackages"` with the [independent SDK build](protected-audio.md#reproduce-a-candidate). It checks the source snapshot, local edits, license files, resolved revisions, archive metadata and four upstream iOS binaries against [reviewed pins](../Vendor/dependencies.json). The app uses a local package and has no separate SwiftPM checkout of the stock SDK. Repeat the SDK checks from an empty cache for release.
 

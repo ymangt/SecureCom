@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 compact=B
-variants=(developer standard instrumented optimizedDeveloper)
+variants=(developer standard instrumented)
 pair_only=
 if [[ $# == 1 && $1 == --swap-screens ]]; then
     compact=A
@@ -119,7 +119,8 @@ run developer logs
 run standard end grant John Mark
 run instrumented end revoke Mark John
 run instrumented collected grant Mark Mark
-run optimizedDeveloper end grant John John
+# Return to Debug after instrumented collection and verify a fresh log.
+run developer end grant John John
 run standard offline-end revoke John John
 run standard end grant Mark Mark
 echo "All paired checks passed."

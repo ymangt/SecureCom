@@ -11,14 +11,14 @@ SC_TEST_SUITE=0002 bash scripts/node.sh --test scripts/peer-tls-relay.test.mjs s
 # Exclude the collector's opt-in simulator and live service tests. Node exits
 # successfully on an empty selection. Check the actual number passed, too.
 bash scripts/node.sh --test --test-reporter=tap \
-  --test-name-pattern='Mac observations|pause cannot|Live windows|observer shares|rejoin time|performance rows|CPU windows|standard launch uses|ready crossing|screen quality|recovery order' \
+  --test-name-pattern='Mac observations|pause cannot|Live windows|observer shares|rejoin time|performance rows|CPU windows|standard launch uses|retired simulator builds|installed Debug sessions|ready crossing|screen quality|recovery order' \
   DiagnosticsCollector/test.mjs | awk '
     { print }
     /^# tests / { total=$3 }
     /^# pass / { passed=$3 }
     END {
-      if (total!=12 || passed!=12) {
-        print "Expected all 12 offline collector checks to run and pass" > "/dev/stderr"
+      if (total!=14 || passed!=14) {
+        print "Expected all 14 offline collector checks to run and pass" > "/dev/stderr"
         exit 1
       }
     }'
