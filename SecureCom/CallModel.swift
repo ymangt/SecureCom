@@ -9,99 +9,17 @@ struct AudioLeaseClock {
     }
 }
 
-nonisolated enum AudioAuthorizationIssue: String {
-    case expired = "Audio authorization expired. Check call status before joining again."
-    case incompatible = "Audio unavailable. Update both apps and the approval server."
-    case replaced = "Audio session changed. Check call status before joining again."
-    case denied = "Audio authorization denied. Check call status before joining again."
-}
-
-nonisolated struct Challenge: Decodable {
-    let challengeID: String
-    let payload: String
-    let expires: Int64
-
-    func validate(callID: String, person: Person, now: Date = Date()) throws {
-        let milliseconds = Int64(now.timeIntervalSince1970 * 1_000)
-        // The server issues a 60 s challenge. Allow a small clock offset on issuance only.
-        guard expires > milliseconds, expires <= milliseconds + 65_000 else {
-            throw ServiceError(error: "Challenge expired")
-        }
-        guard payload.utf8.count <= 512, UUID(uuidString: challengeID) != nil,
-              !callID.isEmpty, callID.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw ServiceError(error: "Unknown challenge")
-        }
-        let prefix = "SecureCom approval v2\nML-DSA-65 required, P-256 ECDSA optional\n\(callID)\n\(person.rawValue)\n\(challengeID)\n\(expires)\n"
-        // A 32-byte unpadded base64url nonce has 43 characters and two zero padding bits.
-        let bytes = payload.utf8
-        guard bytes.count == prefix.utf8.count + 43, bytes.starts(with: prefix.utf8),
-              bytes.suffix(43).allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
-                  (48...57).contains($0) || $0 == 45 || $0 == 95 }),
-              let last = bytes.last, "AEIMQUYcgkosw048".utf8.contains(last) else {
-            throw ServiceError(error: "Unknown challenge")
-        }
-    }
-}
-private nonisolated struct Registration: Decodable {
-    let session: String
-    let ecdsaEnrolled: Bool
-}
-private nonisolated struct AudioAuthorizationDenied: Error {}
-
-private nonisolated struct ServiceError: Decodable, LocalizedError {
-    static let closureUnconfirmed = "Call ended. Audio server did not confirm room closure."
-    let error: String
-    // Response text is untrusted, including on a local demo server.
-    var errorDescription: String? {
-        switch error {
-        case "Enter a valid approval server address.": "Enter a valid approval server address."
-        case "Setup code invalid or already used": "Check your setup code and selected user. The code may already be used."
-        case "This key is already registered to an installation": "This signing key is already registered."
-        case "Installation not registered", "This installation is not registered.":
-            "This installation is not registered with the approval server."
-        case "A call is already active": "A call is already active."
-        case "Already approved": "You already approved this call."
-        case "Call is no longer active": "This call is no longer active."
-        case "Challenge expired", "Replay rejected", "Unknown challenge":
-            "This approval request is no longer valid. Try approving again."
-        case "ML-DSA-65 signature rejected": "The server couldn’t verify your required ML-DSA-65 signature."
-        case "Both approvals required": "Both approvals are required before audio can start."
-        case "Audio protocol upgrade required": AudioAuthorizationIssue.incompatible.rawValue
-        case "Audio service not configured": "The audio service is unavailable."
-        case "Can’t reach the audio service. Try again.": "Can’t reach the audio service. Try again."
-        case Self.closureUnconfirmed: Self.closureUnconfirmed
-        case "Please retry later": "Too many requests. Wait 10 seconds and try again."
-        case "Service shutting down": "The approval service is shutting down. Try again later."
-        default: "The approval service did not accept the request."
-        }
-    }
-}
-
-struct AudioAttempt: Equatable {
-    let callID: String
-    let retry: Int
-}
-
-private struct LocalCallEnd: Codable {
+// Retain the v0.4 persistence format. No peer session, intent, approval,
+// deadline, token or TLS material is ever restored from disk.
+private struct LocalCallEnd: Codable, Equatable {
     let callID: String
     let action: CallEndReason
 }
 
-private enum CallAction {
-    case register, start, approve, end(CallEndReason)
-
-    var title: String {
-        switch self {
-        case .register: "Register Installation"
-        case .start: "Start Call"
-        case .approve: "Approve"
-        case .end(let reason): reason.actionTitle
-        }
-    }
-}
-
-@Observable
+@MainActor @Observable
 final class CallModel {
+    enum Stage { case idle, authorizing, submitting, waiting, securing, accepted }
+    enum Stop { case stopping, retry }
     #if targetEnvironment(simulator)
     var serverAddress = "http://127.0.0.1:8787"
     #else
@@ -116,47 +34,59 @@ final class CallModel {
     private(set) var message: String?
     private(set) var connectionIssue: String?
     private(set) var hasReceivedState = false
-    private(set) var closureUnconfirmed = false
-    private var failedAction: CallAction?
-    private let identity: any CallIdentity
-    let audio: any CallAudioClient
+    private(set) var stage = Stage.idle
+    private(set) var stop: Stop?
+    private(set) var submittingEnd = false
+    private(set) var peerVerified = false
+    private(set) var verification: PeerVerification?
+    private(set) var pairingWarning = false
     #if DEBUG || SC_DEVELOPER_UI
     let trace = CallTrace()
     #endif
+
+    private let identity: any CallIdentity
     private let requestData: (URLRequest) async throws -> (Data, URLResponse)
     private let defaults: UserDefaults
     private static let localEndKey = "SecureCom.lastLocalCallEnd"
-    private var stateGeneration = 0
+    private var localEnd: LocalCallEnd?
+    private let leaseClock: AudioLeaseClock
+    private var deadline: ContinuousClock.Instant?
     private var phase: ScenePhase = .active
     private var activation = 0
-    private var needsForegroundCheck = false
-    private var callRevision = 0
-    private var approvingRevision: Int?
-    var approvalInProgress: Bool {
-        approvingRevision == callRevision && active && !localApprovalVerified && !awaitingEndConfirmation
-    }
-    private var backgroundRevision = 0
-    // A saved enrollment or a restored server grant never restores mic intent.
-    private var audioIntentCallID: String?
-    private var audioRetry = 0
-    private let leaseClock: AudioLeaseClock
-    @ObservationIgnored private var audioDeadline: ContinuousClock.Instant?
+    private var needsFreshReview = false
+    private var revision = 0
+    @ObservationIgnored private var refreshGeneration = 0
+    private var lastRead: ContinuousClock.Instant?
+    private var descriptor: V3Descriptor?
+    private var slots: [UInt8] = []
+    private var version: String?
+    private var startID: UUID?
+    @ObservationIgnored private var service: (any CallService)?
+    @ObservationIgnored private var store: VerifiedPeerStore?
+    @ObservationIgnored private let storage: (any PeerStorage)?
+    @ObservationIgnored private var verified: VerifiedPeer?
+    @ObservationIgnored private var directory: PeerDirectory?
+    @ObservationIgnored private let factory: CallAttemptDriver.Factory
+    @ObservationIgnored private var driver: CallAttemptDriver?
+    @ObservationIgnored private var retiring: CallAttemptDriver?
+    @ObservationIgnored private var attemptTask: Task<Void, Never>?
     @ObservationIgnored private var leaseTimer: Task<Void, Never>?
-    private(set) var audioAuthorizationIssue: AudioAuthorizationIssue?
-    @ObservationIgnored private var audioSession: String?
-    @ObservationIgnored private var sentRecovery: String?
-    @ObservationIgnored private var recoveryCheck: Task<Void, Never>?
-    private var localEnd: LocalCallEnd?
-    private var submittingEnd = false
+    @ObservationIgnored private var closeTask: Task<Void, Never>?
+    @ObservationIgnored private var endTask: Task<Void, Never>?
+    #if DEBUG || SC_CAPTURE
+    @ObservationIgnored private var recording: (log: Diagnostics, op: Int, pending: Bool)?
+    #endif
 
-    init(enrollment: Enrollment? = nil, audio: (any CallAudioClient)? = nil,
-         defaults: UserDefaults = .standard,
-         leaseClock: AudioLeaseClock = AudioLeaseClock(),
-         identity injectedIdentity: (any CallIdentity)? = nil,
-         requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
-        self.leaseClock = leaseClock
-        self.identity = injectedIdentity ?? DeviceIdentity()
-        self.audio = audio ?? CallAudio()
+    init(enrollment: Enrollment? = nil, defaults: UserDefaults = .standard,
+         leaseClock: AudioLeaseClock? = nil, identity: (any CallIdentity)? = nil,
+         requestData: ((URLRequest) async throws -> (Data, URLResponse))? = nil,
+         service: (any CallService)? = nil, storage: (any PeerStorage)? = nil,
+         factory: @escaping CallAttemptDriver.Factory = { try CallHandshake($0, directory: $1) }) {
+        self.leaseClock = leaseClock ?? AudioLeaseClock()
+        self.identity = identity ?? DeviceIdentity()
+        self.service = service
+        self.storage = storage
+        self.factory = factory
         self.defaults = defaults
         if let requestData {
             self.requestData = requestData
@@ -168,1217 +98,774 @@ final class CallModel {
             localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
         }
         self.enrollment = enrollment
-        checkInstallation()
+        if let enrollment { configure(enrollment) } else { checkInstallation() }
         #if DEBUG || SC_CAPTURE
-        // Only the initial lookup can authorize an operator-requested simulator launch.
-        // A later unlock or registration must never silently start a recording.
+        // Unlocking and first-time setup cannot silently join a recording.
         Diagnostics.registry.prepareLaunch(server: self.enrollment?.server)
         if self.enrollment != nil {
             if let localEnd { Diagnostics.current?.record(.restoredEnd, call: localEnd.callID) { $0.termination = localEnd.action } }
             Diagnostics.current?.record(.installation, .restored) { $0.slot = self.enrollment?.person == .john ? 1 : 2 }
         }
         #endif
-        (self.audio as? CallAudio)?.onMonitored = { [weak self] attempt in
-            self?.scheduleRecoveryCheck(attempt)
+    }
+
+    private func configure(_ enrollment: Enrollment) {
+        guard let profile = CallDeployment.selected(for: enrollment.server) else {
+            service = nil
+            connectionIssue = "This installation is outside the configured deployment."
+            return
         }
-        (self.audio as? CallAudio)?.checkDisconnect = { [weak self] attempt in
-            guard let self, self.audioAttempt == attempt else { return false }
-            if !self.busy { await self.refresh() }
-            return self.audioAttempt == attempt
+        do {
+            if service == nil { service = try V3Transport(profile: profile, enrollment: enrollment) }
+            store = VerifiedPeerStore(profile: profile, storage: storage) { [weak self] in self?.invalidatePair() }
+            if let localEnd {
+                _ = try V3Codec.uuid(localEnd.callID)
+                state.callID = localEnd.callID
+            }
+        } catch {
+            service = nil
+            connectionIssue = IdentityError.invalidBinding.localizedDescription
         }
-        #if DEBUG || SC_DEVELOPER_UI
-        self.audio.trace = { [weak self] attempt, detail, step in
-            guard let self, state.callID == attempt.callID, audioRetry == attempt.retry else { return }
-            trace.record(.audio, detail, step: audioAttempt == attempt ? step : nil)
-        }
-        #endif
     }
 
     func checkInstallation() {
         guard enrollment == nil, !busy else { return }
         do {
             enrollment = try identity.enrollment()
-            if enrollment == nil { try identity.checkEligibility() }
-            installationIssue = nil
-            if enrollment != nil {
+            if let enrollment {
                 code = ""
                 message = nil
+                configure(enrollment)
                 #if DEBUG || SC_DEVELOPER_UI
                 trace.fingerprint = identity.signingFingerprint()
                 #endif
+            } else { try identity.checkEligibility() }
+            installationIssue = nil
+        } catch { installationIssue = error as? IdentityError ?? .storage }
+    }
+
+    static func allowedServer(_ url: URL) -> Bool { DeploymentPolicy.allowsApproval(url) }
+
+    func register() async {
+        guard !busy, enrollment == nil, installationIssue == nil else { return }
+        checkInstallation()
+        guard enrollment == nil, installationIssue == nil else { return }
+        let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address, encodingInvalidCharacters: false),
+              Self.allowedServer(url), CallDeployment.selected(for: url) != nil else {
+            message = "Enter a configured approval server address."
+            return
+        }
+        busy = true
+        defer { busy = false }
+        let submittedPerson = person
+        do {
+            let publicKey = try identity.mlDsaPublicKey()
+            let session = try identity.registrationSession(server: url, person: submittedPerson)
+            var body = [
+                "user": submittedPerson.rawValue,
+                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                "mlDsaPublicKey": publicKey.base64EncodedString(),
+                "session": session
+            ]
+            if let ecdsa = try? identity.ecdsaPublicKey() { body["ecdsaPublicKey"] = ecdsa.base64EncodedString() }
+            let destination = url.appending(path: "register")
+            var request = URLRequest(url: destination, timeoutInterval: 8)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (bytes, response) = try await requestData(request)
+            guard let http = response as? HTTPURLResponse, http.url == destination,
+                  bytes.count <= WireJSON.limit else { throw IdentityError.invalidBinding }
+            guard (200..<300).contains(http.statusCode) else {
+                message = Self.registrationFailure(bytes)
+                return
             }
+            struct Registration: Decodable { let session: String; let ecdsaEnrolled: Bool }
+            let registered = try JSONDecoder().decode(Registration.self, from: bytes)
+            guard registered.session == session else { throw IdentityError.invalidBinding }
+            let value = Enrollment(person: submittedPerson, server: url, session: session,
+                                   ecdsaEnrolled: registered.ecdsaEnrolled)
+            try identity.save(value)
+            enrollment = value
+            configure(value)
+            code = ""
+            message = nil
+            #if DEBUG || SC_DEVELOPER_UI
+            trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
+            trace.record(.backend, "Installation registered")
+            #endif
         } catch {
-            installationIssue = error as? IdentityError ?? .storage
+            message = (error as? IdentityError)?.localizedDescription ??
+                "Can’t reach the approval server. Check the address and connection."
+        }
+    }
+
+    private static func registrationFailure(_ data: Data) -> String {
+        struct Failure: Decodable { let error: String }
+        switch (try? JSONDecoder().decode(Failure.self, from: data))?.error {
+        case "Setup code invalid or already used": return "Check your setup code and selected user. The code may already be used."
+        case "This key is already registered to an installation": return "This signing key is already registered."
+        case "Please retry later": return "Too many requests. Wait 10 seconds and try again."
+        default: return "The approval service did not accept the request."
         }
     }
 
     var active: Bool { state.callID != nil && !state.ended }
-
-    var hasCurrentState: Bool {
-        phase == .active && !needsForegroundCheck && hasReceivedState && connectionIssue == nil
-    }
-
-    var roomAccessStatus: String {
-        guard hasReceivedState else { return "Unknown" }
-        if audioAuthorizationIssue != nil { return "Unconfirmed" }
-        let access = state.roomAccess && state.bothApproved ? "Granted" : "Locked"
-        return hasCurrentState ? access : "\(access) (last known)"
-    }
-
-    var awaitingEndConfirmation: Bool { active && localEnd?.callID == state.callID }
-
+    var hasCurrentState: Bool { phase == .active && !needsFreshReview && hasReceivedState && connectionIssue == nil }
+    var awaitingEndConfirmation: Bool { localEnd != nil }
+    var closureUnconfirmed: Bool { state.roomClosurePending == true || state.participantRemovalPending == true }
     var localApprovalVerified: Bool {
         guard let person = enrollment?.person else { return false }
         return state.results[person.rawValue]?.mlDsa == .verified
     }
-
-    var currentAudio: AudioActivity? {
-        guard let attempt = audioAttempt, audio.activity?.attempt == attempt else { return nil }
-        return audio.activity
-    }
-
-    var awaitingRecovery: Bool {
-        state.recoveryID != nil && state.awaitingAudio?.isEmpty != true
-    }
-
-    var callConnected: Bool { currentAudio?.isLive == true && !awaitingRecovery }
-
-    var audioActionStatus: String {
-        if let stop = audio.stopState { return stop == .stopping ? "Stopping…" : "Check mic" }
-        if audioAuthorizationIssue != nil || !state.bothApproved { return "Audio unavailable" }
-        if let activation = currentAudio?.activation { return activation == .restoring ? "Restoring…" : "Starting…" }
-        if callConnected { return "Connected" }
-        if currentAudio?.paused == true { return "Mic off" }
-        if let currentAudio, currentAudio.monitoring {
-            return currentAudio.microphonePublished ? "Mic on" : "Mic unavailable"
-        }
-        return "Connecting…"
-    }
-
-    var callHeading: String {
-        if awaitingEndConfirmation { return submittingEnd ? "Ending call…" : "Call end unconfirmed" }
-        if !hasCurrentState { return "Checking call status…" }
-        if state.ended { return endDescription(for: state) }
-        guard active, let person = enrollment?.person else { return "No active call" }
-        let peer = person.peer.rawValue
-        if !localApprovalVerified {
-            return state.initiator == person ? "Approve your call with \(peer)" : "Incoming call from \(peer)"
-        }
-        if !state.roomAccess { return "Waiting for \(peer) to approve" }
-        if needsAudioJoin { return "Join audio with \(peer)" }
-        return "Call with \(peer)"
-    }
-
-    var approvalGuidance: String? {
-        guard active, hasCurrentState, !awaitingEndConfirmation, !state.roomAccess,
-              let person = enrollment?.person else { return nil }
-        let peer = person.peer.rawValue
-        if localApprovalVerified { return "\(peer) has one minute from your approval." }
-        let timing = state.results[peer]?.mlDsa == .verified
-            ? "Approve within one minute of \(peer)’s approval."
-            : "Both must approve within one minute of each other."
-        return "\(timing) Audio starts after both approve."
+    var orphaned: Bool { active && localApprovalVerified && stage == .idle && localEnd == nil }
+    var approvalInProgress: Bool { stage == .authorizing || stage == .submitting }
+    var canPair: Bool { !active && !busy && hasCurrentState && stop == nil && localEnd == nil && !closureUnconfirmed }
+    var canStart: Bool { canPair && verification == nil && peerVerified }
+    var canApprove: Bool {
+        active && stage == .idle && hasCurrentState && localEnd == nil && peerVerified && !busy &&
+            verification == nil && stop == nil && !localApprovalVerified && descriptor != nil
     }
 
     var endAction: CallEndReason {
-        if awaitingEndConfirmation, let localEnd { return localEnd.action }
-        if hadPeerAudio { return .hungUp }
+        if let localEnd { return localEnd.action }
         guard !state.roomAccess, let initiator = state.initiator, initiator != enrollment?.person else {
             return .canceled
         }
         return localApprovalVerified ? .withdrew : .declined
     }
+}
 
-    private var audioAuthorized: Bool {
-        active && state.roomAccess && state.bothApproved && enrollment != nil &&
-            !awaitingEndConfirmation && audioAuthorizationIssue == nil && audioDeadline != nil
+extension CallModel {
+    // MARK: Local comparison and read-only installation checks
+
+    func showVerification() {
+        guard canPair, verification == nil, let store else { return }
+        verification = PeerVerification(store: store, identity: { [weak self] in
+            try self?.identity.pairingIdentity()
+        }, directory: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.requestDirectory()
+        }, idle: { [weak self] in self?.canPair == true })
     }
 
-    deinit { leaseTimer?.cancel() }
-
-    private func clearAudioSession() {
-        recoveryCheck?.cancel()
-        recoveryCheck = nil
-        audioSession = nil
-        sentRecovery = nil
-    }
-
-    private func setAudioDeadline(_ deadline: ContinuousClock.Instant?, issue: AudioAuthorizationIssue? = nil) {
-        audioAuthorizationIssue = issue
-        guard deadline != audioDeadline else { return }
-        leaseTimer?.cancel()
-        leaseTimer = nil
-        audioDeadline = deadline
-        guard let deadline else { return }
-        // Independent of long polls, room samples and scene tasks. Never retain
-        // the call model across the sleep or act on a superseded deadline.
-        leaseTimer = Task { [weak self, leaseClock] in
-            do { try await leaseClock.sleepUntil(deadline) } catch { return }
-            guard !Task.isCancelled, self?.audioDeadline == deadline else { return }
-            self?.expireAudioIfNeeded()
+    func dismissVerification() {
+        guard let verification else { return }
+        if let peer = verification.verified, canPair {
+            verified = peer
+            peerVerified = true
+            pairingWarning = false
+            message = nil
         }
+        verification.cancel()
+        self.verification = nil
     }
 
-    private func revokeAudio(_ issue: AudioAuthorizationIssue) {
-        let hadAttempt = audioAttempt != nil
-        stateGeneration += 1
-        setAudioDeadline(nil, issue: issue)
-        audioIntentCallID = nil
-        audioRetry += 1
-        clearAudioSession()
-        if hadAttempt { audio.stop() }
+    private func invalidatePair() {
+        verified = nil
+        directory = nil
+        peerVerified = false
+        pairingWarning = true
+        if let driver { stopLocally(driver.binding.id, failure: true) }
     }
 
-    // Also check synchronous boundaries in case the process was suspended
-    // or a network reply reached the main actor ahead of the sleeping task.
-    private func expireAudioIfNeeded() {
-        if let audioDeadline, leaseClock.now() >= audioDeadline { revokeAudio(.expired) }
+    private func requestDirectory() async throws -> PeerDirectory {
+        guard let service else { throw IdentityError.invalidBinding }
+        let response = try await service.send(.directory)
+        try Task.checkCancellation()
+        guard case .directory(let directory) = response.reply else { throw V3Error.invalid }
+        return directory
     }
 
-    private func applyAudioLease(_ updated: CallState, changedCall: Bool) {
-        guard active, !awaitingEndConfirmation, updated.roomAccess, updated.bothApproved else {
-            setAudioDeadline(nil)
-            return
+    private func review(_ current: PeerDirectory, expected: VerifiedPeer? = nil) throws {
+        guard let store, let enrollment, let local = try identity.pairingIdentity(),
+              enrollment.person == local.person, enrollment.server.absoluteString == local.origin else {
+            try store?.mismatch()
+            throw IdentityError.invalidBinding
         }
-        guard let deadline = updated.audioDeadline else {
-            setAudioDeadline(nil, issue: .incompatible)
-            return
-        }
-        guard deadline > leaseClock.now() else {
-            setAudioDeadline(nil, issue: .expired)
-            return
-        }
-        if !changedCall, audioSession != nil {
-            guard updated.audioSessionCurrent == true else {
-                setAudioDeadline(nil, issue: updated.audioSessionCurrent == false ? .replaced : .incompatible)
-                return
+        let result = try store.review(identity: local, directory: current)
+        if case .verified(let peer) = result {
+            guard expected == nil || peer == expected else {
+                invalidatePair()
+                throw IdentityError.invalidBinding
             }
-        }
-        // A read can shorten the bound. During an attempt only a confirmed
-        // renewal on its current session can move the bound forward.
-        if !changedCall, let audioDeadline, audioIntentCallID != nil,
-           audioSession == nil || updated.audioLeaseRenewed != true {
-            setAudioDeadline(min(audioDeadline, deadline))
+            verified = peer
+            peerVerified = true
+            pairingWarning = false
+            directory = current
         } else {
-            setAudioDeadline(deadline)
+            verified = nil
+            peerVerified = false
+            pairingWarning = store.warning
+            directory = nil
+            if expected != nil { throw IdentityError.invalidBinding }
         }
     }
 
-    var needsAudioJoin: Bool { audioAuthorized && audioIntentCallID != state.callID }
-
-    #if DEBUG || SC_CAPTURE
-    func recordAudioRender() {
-        guard let log = Diagnostics.current else { return }
-        let activity = audio.stopState == nil ? currentAudio : nil
-        let reason: Cause? = switch activity?.activation {
-        case .starting: .started
-        case .restoring: .automatic
-        case nil: nil
-        }
-        log.record(.render, reason, call: state.callID) {
-            $0.fresh = hasCurrentState
-            $0.live = callConnected
-            // The boolean has no transitional value. Leave it unknown until confirmed.
-            if activity?.activation == nil { $0.mic = activity?.microphonePublished }
-            $0.state(state, person: enrollment?.person)
-        }
-    }
-
-    private func recordIntent(_ reason: Cause) {
-        Diagnostics.current?.record(.intent, reason, call: state.callID) {
-            $0.fresh = hasCurrentState
-            $0.intent = audioIntentCallID != nil
-            $0.revision = callRevision
-        }
-    }
-    #endif
-
-    func joinAudio() {
-        expireAudioIfNeeded()
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.join)
-        #endif
-        guard hasCurrentState, !busy, needsAudioJoin, audio.stopState == nil else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        // A relaunched phone can prepare the SDK concurrently with the
-        // foreground and token checks. No capture or permission request here.
-        (audio as? CallAudio)?.prepare()
-        recordTrace(.device, "Join Audio tapped")
-        #if DEBUG || SC_CAPTURE
-        Diagnostics.current?.record(.audioIntent, .explicit, call: state.callID)
-        #endif
-        audioIntentCallID = state.callID
-    }
-
-    var audioAttempt: AudioAttempt? {
-        guard audioAuthorized, let callID = state.callID, audioIntentCallID == callID else { return nil }
-        return AudioAttempt(callID: callID, retry: audioRetry)
-    }
-
-    var audioStatus: String {
-        if let stop = audio.stopState { return stop.rawValue }
-        if state.ended { return "Ended" }
-        if awaitingEndConfirmation {
-            return submittingEnd ? "Ending call…" : "Microphone off · end unconfirmed"
-        }
-        if let audioAuthorizationIssue { return audioAuthorizationIssue.rawValue }
-        if needsAudioJoin { return "Microphone off · tap Join Audio" }
-        if awaitingRecovery && currentAudio?.microphonePublished == true {
-            return "Mic on · Confirming recovery"
-        }
-        return audioAttempt == nil ? "Microphone off" : currentAudio?.status ?? "Starting audio…"
-    }
-
-    private func checkAudio(_ attempt: AudioAttempt) async throws {
-        try await waitForForeground()
-        expireAudioIfNeeded()
-        guard audioAttempt == attempt else { throw CancellationError() }
-        guard hasCurrentState else { throw AudioFailure(message: "Check call status and retry audio.") }
-    }
-
-    func runAudio(_ attempt: AudioAttempt) async {
-        #if DEBUG || SC_CAPTURE
-        if let log = Diagnostics.current {
-            await log.withOperation {
-                log.record(.operation, .join, call: attempt.callID) { $0.attempt = attempt.retry }
-                await runAudioAttempt(attempt)
-                log.record(.completed, .join, call: attempt.callID) { $0.attempt = attempt.retry }
+    private func refreshPeer(expected: VerifiedPeer? = nil, poll: Int? = nil) async throws -> PeerDirectory {
+        // An older background lookup must not overwrite a later comparison
+        // or turn its own network failure into a current call failure.
+        func current() -> Bool { poll == nil || poll == refreshGeneration }
+        let epoch = revision
+        do {
+            let fresh = try await requestDirectory()
+            guard current(), epoch == revision, localEnd == nil else { throw CancellationError() }
+            try review(fresh, expected: expected)
+            return fresh
+        } catch {
+            guard current(), epoch == revision, !Task.isCancelled else { throw CancellationError() }
+            switch error {
+            case V3Error.invalid, V3Error.destination, V3Error.size, V3Error.encoding:
+                try store?.mismatch()
+            default: break
             }
-            return
-        }
-        #endif
-        await runAudioAttempt(attempt)
-    }
-
-    private var peerLinkDown: Bool {
-        guard let peer = enrollment?.person.peer else { return false }
-        return state.missingAudio?.contains(peer.rawValue) == true
-    }
-
-    // Independent of SwiftUI scene and change-wait lifetimes. No mic decisions
-    // or lease refreshes happen on this connection. Never log either header.
-    private func maintainPresence(_ id: String, attempt: AudioAttempt) async {
-        guard let enrollment, UUID(uuidString: id) != nil else { return }
-        var req = URLRequest(url: enrollment.server.appending(path: "presence"), timeoutInterval: 29)
-        req.httpMethod = "POST"
-        req.setValue("Bearer \(enrollment.session)", forHTTPHeaderField: "Authorization")
-        req.setValue(id, forHTTPHeaderField: "X-SC-Presence")
-        while !Task.isCancelled && audioAttempt == attempt {
-            do {
-                let (_, reply) = try await requestData(req)
-                guard let response = reply as? HTTPURLResponse else { return }
-                if response.statusCode == 204 { continue }
-                if (400..<500).contains(response.statusCode) { return }
-            } catch {}
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-        }
-    }
-
-    // Ordinary state reconciliation also counts as a check-in. Schedule
-    // only one extra read per token and recovery epoch, strictly after the
-    // current publication enters monitoring. Leave recurring waits alone.
-    private var canCheckIn: Bool {
-        phase == .active && audioSession != nil && currentAudio?.microphonePublished == true &&
-            currentAudio?.monitoring == true && !peerLinkDown &&
-            currentAudio?.paused == false && !awaitingEndConfirmation
-    }
-
-    private func scheduleRecoveryCheck(_ attempt: AudioAttempt) {
-        guard let id = state.recoveryID, let session = audioSession,
-              sentRecovery != id, state.awaitingAudio?.contains(enrollment?.person.rawValue ?? "") == true,
-              attempt == audioAttempt, canCheckIn, hasCurrentState, !busy else { return }
-        sentRecovery = id
-        recoveryCheck?.cancel()
-        recoveryCheck = Task { [weak self] in
-            guard let self, !Task.isCancelled, self.state.recoveryID == id,
-                  self.audioSession == session, self.audioAttempt == attempt,
-                  self.canCheckIn, self.hasCurrentState, !self.busy else { return }
-            await self.refresh()
-        }
-    }
-
-    private func runAudioAttempt(_ attempt: AudioAttempt) async {
-        do { try await waitForForeground() } catch {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.discarded, .foreground, call: attempt.callID)
-            #endif
-            return
-        }
-        expireAudioIfNeeded()
-        guard !Task.isCancelled, attempt == audioAttempt else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .revision, call: attempt.callID)
-            #endif
-            return
-        }
-        guard hasCurrentState else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.audioIntent, .stale, call: attempt.callID)
-            #endif
-            audioIntentCallID = nil
-            return
-        }
-        var presence: Task<Void, Never>?
-        var session: String?
-        var returning: String?
-        defer {
-            presence?.cancel()
-            if let session, audioSession == session {
-                clearAudioSession()
-            }
-        }
-        await audio.join(attempt: attempt, beforePublish: {
-            if self.currentAudio?.paused == true || returning != nil {
-                guard !self.busy else { throw CancellationError() }
-                let fresh = await self.readState()
-                guard fresh, returning == nil || self.state.recoveryID == returning else {
-                    throw AudioFailure(message: "Check call status and retry audio.")
-                }
-                returning = nil
-            }
-            try await self.checkAudio(attempt)
-            guard !self.peerLinkDown else { throw AudioFailure(message: "Waiting for peer audio. Try again.") }
-        }) {
-            try await self.checkAudio(attempt)
-            self.recordTrace(.device, "Requesting audio access")
-            do {
-                let credentials: AudioAccess = try await self.request("token", body: [
-                    "callID": attempt.callID, "presence": "v1", "recovery": "v1", "audioLease": "v2"
-                ])
-                try Task.checkCancellation()
-                self.expireAudioIfNeeded()
-                guard self.audioAttempt == attempt else { throw CancellationError() }
-                guard DeploymentPolicy.allowsMedia(credentials.url),
-                      let id = credentials.presenceID, UUID(uuidString: id) != nil else {
-                    self.revokeAudio(.incompatible)
-                    throw CancellationError()
-                }
-                session = id
-                self.audioSession = id
-                self.sentRecovery = nil
-                returning = credentials.recoveryID
-                presence = Task { await self.maintainPresence(id, attempt: attempt) }
-                self.recordTrace(.backend, "Issued microphone-only room access")
-                return credentials
-            } catch {
-                #if DEBUG || SC_DEVELOPER_UI
-                if !Task.isCancelled && self.audioAttempt == attempt {
-                    self.recordFailure(error, action: "Audio access request", step: .incomingAudio)
-                }
-                #endif
-                throw AudioFailure(message: self.userMessage(error))
-            }
-        }
-    }
-
-    func retryAudio() {
-        expireAudioIfNeeded()
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.retry)
-        #endif
-        guard hasCurrentState, audioAttempt != nil else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        #if DEBUG || SC_DEVELOPER_UI
-        trace.resetAudio()
-        #endif
-        recordTrace(.device, "Retry Audio tapped")
-        clearAudioSession()
-        stateGeneration += 1
-        audio.stop()
-        audioRetry += 1
-    }
-
-    func retryMicrophoneStop() {
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.retryStop)
-        #endif
-        guard audio.stopState == .unconfirmed else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        audio.stop()
-    }
-
-    func register() async {
-        #if DEBUG || SC_CAPTURE
-        if let log = Diagnostics.current {
-            await log.withOperation {
-                await registerIntent()
-            }
-            return
-        }
-        #endif
-        await registerIntent()
-    }
-
-    private func registerIntent() async {
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.register)
-        #endif
-        guard enrollment == nil, !busy, installationIssue == nil else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        checkInstallation()
-        guard enrollment == nil, installationIssue == nil else { return }
-        await perform(.register) {
-            let submittedPerson = person
-            let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: address), Self.allowedServer(url) else {
-                throw ServiceError(error: "Enter a valid approval server address.")
-            }
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.binding, .submitted) { $0.slot = submittedPerson == .john ? 1 : 2 }
-            #endif
-            let publicKey = try identity.mlDsaPublicKey()
-            var body = [
-                "user": submittedPerson.rawValue,
-                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-                "mlDsaPublicKey": publicKey.base64EncodedString(),
-                "session": try identity.registrationSession(server: url, person: submittedPerson)
-            ]
-            if let ecdsa = try? identity.ecdsaPublicKey() {
-                body["ecdsaPublicKey"] = ecdsa.base64EncodedString()
-            }
-            let response: Registration = try await request("register", server: url, body: body)
-            guard response.session == body["session"] else { throw IdentityError.invalidBinding }
-            recordTrace(.backend, response.ecdsaEnrolled ? "Registered ML-DSA-65 and ECDSA public keys"
-                        : "Registered ML-DSA-65 public key · ECDSA unavailable")
-            let registered = Enrollment(
-                person: submittedPerson, server: url, session: response.session, ecdsaEnrolled: response.ecdsaEnrolled
-            )
-            try identity.save(registered)
-            #if DEBUG || SC_DEVELOPER_UI
-            trace.fingerprint = DeviceIdentity.fingerprint(for: publicKey)
-            #endif
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.binding, .saved) { $0.slot = registered.person == .john ? 1 : 2 }
-            #endif
-            enrollment = registered
-            code = ""
+            throw error
         }
     }
 
     func start() async {
-        #if DEBUG || SC_CAPTURE
-        if let log = Diagnostics.current {
-            await log.withOperation {
-                await startIntent()
+        guard canStart, let service, let expected = verified else { return }
+        let intent = UUID()
+        startID = intent
+        busy = true
+        message = nil
+        revision += 1
+        defer {
+            if startID == intent {
+                startID = nil
+                busy = false
             }
-            return
         }
-        #endif
-        await startIntent()
-    }
-
-    private func startIntent() async {
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.start)
-        #endif
-        guard hasCurrentState, !active else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        await perform(.start) {
-            updateState(try await request("call"), startedHere: true)
-        }
-    }
-
-    func approve() async {
-        #if DEBUG || SC_CAPTURE
-        if let log = Diagnostics.current {
-            await log.withOperation {
-                await approveIntent()
-            }
-            return
-        }
-        #endif
-        await approveIntent()
-    }
-
-    private func approveIntent() async {
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.approve)
-        #endif
-        guard hasCurrentState, active, !localApprovalVerified, !awaitingEndConfirmation,
-              let callID = state.callID, let enrollment else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        await perform(.approve, step: .approval) {
-            approvingRevision = callRevision
-            defer { approvingRevision = nil }
-            let revision = callRevision
-            let background = backgroundRevision
-            func stillPending() -> Bool {
-                revision == callRevision && background == backgroundRevision &&
-                    state.callID == callID && self.enrollment?.person == enrollment.person &&
-                    active && !awaitingEndConfirmation && !localApprovalVerified
-            }
-            #if DEBUG || SC_DEVELOPER_UI
-            let started = ContinuousClock.now
-            defer {
-                if revision == callRevision && background == backgroundRevision {
-                    recordSigningTime("Approval attempt including waits", started.duration(to: .now))
-                }
-            }
-            #endif
-            let challenge: Challenge = try await request("challenge", body: ["callID": callID])
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.challenge, call: callID) {
-                if challenge.expires > 0 { $0.deadline = Int(exactly: challenge.expires) }
-                $0.challenge = Diagnostics.current?.alias(challenge.challengeID)
-            }
-            #endif
-            try await waitForForeground()
-            guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
-            try challenge.validate(callID: callID, person: enrollment.person)
-            #if DEBUG || SC_DEVELOPER_UI
-            let expiration = Date(timeIntervalSince1970: Double(challenge.expires) / 1_000)
-            trace.record(.backend, "Issued a challenge · expires at \(expiration.formatted(date: .omitted, time: .standard))")
-            #endif
-            recordTrace(.device, "Requesting approval · \(DeviceIdentity.label)")
-            let signatures = try await identity.sign(challenge.payload, includeECDSA: enrollment.ecdsaEnrolled, beforeSigning: {
-                guard stillPending() else { throw CancellationError() }
-                try await self.waitForForeground()
-                guard stillPending() else { throw CancellationError() }
-                // The peer may have ended the call while Face ID was waiting.
-                #if DEBUG || SC_CAPTURE
-                Diagnostics.current?.record(.revalidate, .started, call: callID)
-                #endif
-                await self.refresh()
-                #if DEBUG || SC_CAPTURE
-                Diagnostics.current?.record(.revalidate, stillPending() && self.hasCurrentState && !Task.isCancelled ? .success : .stale, call:callID)
-                #endif
-                guard stillPending(), self.hasCurrentState, !Task.isCancelled else { throw CancellationError() }
-                try challenge.validate(callID: callID, person: enrollment.person)
-            }) {
-                #if DEBUG || SC_DEVELOPER_UI
-                if stillPending() { self.recordSigningTime($0, $1) }
-                #endif
-            }
-            guard stillPending(), hasCurrentState, !Task.isCancelled else { throw CancellationError() }
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.signatureBytes, .required, call: callID) { $0.bytes = signatures.mlDsa.count }
-            if let optional = signatures.ecdsa {
-                Diagnostics.current?.record(.signatureBytes, .optional, call: callID) { $0.bytes = optional.count }
-            } else {
-                Diagnostics.current?.record(.signatureBytes, .unavailable, call: callID)
-            }
-            #endif
-            recordTrace(.device, "ML-DSA-65 signature · \(signatures.mlDsa.count) bytes")
-            var body = [
-                "callID": callID, "challengeID": challenge.challengeID,
-                "mlDsaSignature": signatures.mlDsa.base64EncodedString()
-            ]
-            if let ecdsa = signatures.ecdsa {
-                recordTrace(.device, "ECDSA signature · \(ecdsa.count) bytes")
-                body["ecdsaSignature"] = ecdsa.base64EncodedString()
-            }
-            // A lost response may be confirmed later by polling this same call.
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.audioIntent, .automatic, call: callID)
-            #endif
-            audioIntentCallID = callID
-            updateState(try await request("approve", body: body))
+        do {
+            _ = try await refreshPeer(expected: expected)
+            guard startID == intent, !active, hasCurrentState, localEnd == nil, stop == nil else { return }
+            let observation = try await service.send(.call)
+            try Task.checkCancellation()
+            guard startID == intent, !active, phase == .active, localEnd == nil else { return }
+            guard case .view(let view) = observation.reply, view.descriptor != nil,
+                  view.state.initiator == enrollment?.person, view.acceptedSlots.isEmpty else { throw V3Error.invalid }
+            try apply(observation)
+        } catch {
+            guard startID == intent else { return }
+            message = "Couldn’t start the call. Check the connection and the verified installation."
+            await refresh()
         }
     }
 
-    func endCall() async {
-        #if DEBUG || SC_CAPTURE
-        if let log = Diagnostics.current {
-            await log.withOperation {
-                await endCallIntent()
-            }
-            return
-        }
-        #endif
-        await endCallIntent()
-    }
+    // MARK: Single state observer
 
-    private func endCallIntent() async {
-        #if DEBUG || SC_CAPTURE
-        recordIntent(.end)
-        #endif
-        guard active, let callID = state.callID else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .unavailable, call: state.callID)
-            #endif
-            return
-        }
-        let action = endAction
-        await perform(.end(action)) {
-            let end = LocalCallEnd(callID: callID, action: action)
-            #if DEBUG || SC_DEVELOPER_UI
-            trace.resetAudio()
-            #endif
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.binding, .end, call: callID) { $0.termination = action }
-            #endif
-            localEnd = end
-            setAudioDeadline(nil)
-            clearAudioSession()
-            defaults.set(try JSONEncoder().encode(end), forKey: Self.localEndKey)
-            audioIntentCallID = nil
-            audio.stop()
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.audioIntent, .cleared, call: callID)
-            #endif
-            submittingEnd = true
-            defer { submittingEnd = false }
-            updateState(try await request("hangup", body: [
-                "callID": callID,
-                "action": action == .hungUp ? "hangup" : "cancel"
-            ]))
-        }
-    }
+    var pollID: Int? { enrollment != nil && phase == .active && service != nil ? activation : nil }
 
-    var pollID: Int? { enrollment != nil && phase == .active ? activation : nil }
-
-    func sceneChanged(_ newPhase: ScenePhase) {
-        guard phase != newPhase else { return }
+    func sceneChanged(_ next: ScenePhase) {
+        guard phase != next else { return }
         #if DEBUG || SC_CAPTURE
-        if newPhase == .active && phase == .background { Diagnostics.current?.calibrate() }
-        Diagnostics.current?.record(.scene, newPhase == .active ? .active : newPhase == .background ? .background : .inactive, call: state.callID)
+        if next == .active && phase == .background { Diagnostics.current?.calibrate() }
+        Diagnostics.current?.record(.scene, next == .active ? .active : next == .background ? .background : .inactive,
+                                    call: state.callID)
         #endif
-        expireAudioIfNeeded()
-        phase = newPhase
-        stateGeneration += 1
-        needsForegroundCheck = true
+        expireIfNeeded()
+        phase = next
+        needsFreshReview = true
         if phase == .active {
             activation += 1
             checkInstallation()
         }
         if phase == .background {
-            backgroundRevision += 1
-            // A system prompt only makes the app inactive. A real background
-            // transition withdraws pending joins, while live calls can reconnect.
-            if audioIntentCallID != nil && currentAudio?.microphonePublished != true && !hadPeerAudio {
-                audioIntentCallID = nil
-                audioRetry += 1
-                clearAudioSession()
-                audio.stop()
-                #if DEBUG || SC_CAPTURE
-                Diagnostics.current?.record(.audioIntent, .background, call: state.callID)
-                #endif
-            }
+            verification?.cancel()
+            verification = nil
+            if startID != nil { startID = nil; busy = false; revision += 1 }
+            if let driver { stopLocally(driver.binding.id) }
         }
-    }
-
-    private var hadPeerAudio: Bool {
-        guard let callID = state.callID else { return false }
-        return audio.establishedCallID == callID
-    }
-
-    private func waitForForeground() async throws {
-        if phase != .active || needsForegroundCheck {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.wait, .foreground)
-            defer { Diagnostics.current?.record(.resume, .foreground) }
-            #endif
-            let background = backgroundRevision
-            let ready = Observations {
-                self.phase == .background || self.backgroundRevision != background ||
-                    (self.phase == .active && !self.needsForegroundCheck)
-            }
-            for await active in ready where active { break }
-            guard phase == .active, background == backgroundRevision else { throw CancellationError() }
-        }
-        try Task.checkCancellation()
-    }
-
-    // This endpoint never returns call state. A wakeup is a reason to fetch
-    // /state, not a grant. Older servers simply omit the version header.
-    private func waitForChange(_ version: String) async throws {
-        guard let enrollment else { throw CancellationError() }
-        var request = URLRequest(url: enrollment.server.appending(path: "changes"), timeoutInterval: 9)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(enrollment.session)", forHTTPHeaderField: "Authorization")
-        request.setValue(version, forHTTPHeaderField: "X-SC-Version")
-        #if DEBUG || SC_CAPTURE
-        let logging = Diagnostics.current
-        logging?.record(.watch, .started, call: state.callID)
-        #endif
-        do {
-            let (_, reply) = try await requestData(request)
-            guard let response = reply as? HTTPURLResponse, response.statusCode == 204 else {
-                throw URLError(.badServerResponse)
-            }
-            #if DEBUG || SC_CAPTURE
-            let heartbeat = response.value(forHTTPHeaderField: "X-SC-Wake") == "heartbeat"
-            logging?.record(.watch, heartbeat ? .heartbeat : .change, call: state.callID)
-            #endif
-        } catch {
-            #if DEBUG || SC_CAPTURE
-            logging?.record(.watch, Task.isCancelled ? .canceled : Diagnostics.error(error))
-            #endif
-            throw error
-        }
+        driver?.stateChanged()
     }
 
     func poll(_ id: Int) async {
-        var reconcile = true
-        while !Task.isCancelled && pollID == id {
-            if needsForegroundCheck || (reconcile && !busy) { await refresh() }
-            reconcile = true
-            guard !Task.isCancelled, pollID == id else { return }
-            if let version = state.changeVersion, hasCurrentState {
-                do {
-                    try await waitForChange(version)
-                    // An action can already have delivered the matching snapshot.
-                    // Re-arm with its version. Any intervening change immediately
-                    // wakes the next wait, including changes during this handoff.
-                    while busy && !needsForegroundCheck && pollID == id {
-                        try await Task.sleep(for: .milliseconds(25))
-                    }
-                    reconcile = !hasCurrentState || state.changeVersion == version
-                    continue
-                } catch {
-                    if Task.isCancelled || pollID != id { return }
+        guard let service, pollID == id else { return }
+        // A restored marker can outlive the service acknowledgment. Read
+        // current state first so a terminal or replacement call clears it
+        // without another POST. Manual End stays independent of this poll.
+        while pollID == id, !Task.isCancelled {
+            await refresh()
+            guard pollID == id, !Task.isCancelled else { return }
+            do {
+                if let version, connectionIssue == nil, localEnd == nil {
+                    try await service.wait(.changes(version))
+                } else {
+                    try await Task.sleep(for: .seconds(1))
                 }
+            } catch {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .milliseconds(500))
             }
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.wait, .poll) { $0.count = id }
-            #endif
-            do { try await Task.sleep(for: .seconds(1)) }
-            catch { return }
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.resume, .poll) { $0.count = id }
-            #endif
         }
     }
 
-    func refresh() async { _ = await readState() }
-
-    private func readState() async -> Bool {
-        guard phase == .active, !Task.isCancelled else { return false }
-        expireAudioIfNeeded()
-        let session = audioSession
-        stateGeneration += 1
-        let generation = stateGeneration
+    func refresh() async {
+        guard phase == .active, let service else { return }
+        refreshGeneration += 1
+        let poll = refreshGeneration
+        var epoch = revision
+        let foreground = activation
         do {
-            let updated: CallState = try await request("state")
-            if updated.roomAccess && updated.callID == state.callID && !updated.ended {
-                expireAudioIfNeeded()
-                guard session == audioSession else { return false }
+            let result = try await service.send(.state())
+            guard !Task.isCancelled, poll == refreshGeneration, epoch == revision, pollID == foreground else { return }
+            try apply(result)
+            // Applying a new call advances the revision. The directory
+            // check belongs to that new call, including any error it returns.
+            epoch = revision
+            if verification == nil, localEnd == nil, stop == nil, startID == nil {
+                _ = try await refreshPeer(expected: driver?.binding.peer, poll: poll)
             }
-            guard !Task.isCancelled, generation == stateGeneration else {
-                #if DEBUG || SC_CAPTURE
-                Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .generation) {
-                    $0.generation = generation
-                    $0.revision = stateGeneration
-                }
-                #endif
-                return false
+            guard !Task.isCancelled, poll == refreshGeneration, epoch == revision,
+                  pollID == foreground else { return }
+            // Only the current foreground poll can release this barrier.
+            // An older call-scoped response may still shorten the lease,
+            // but must not authorize work while peer review is pending.
+            if needsFreshReview {
+                needsFreshReview = false
+                driver?.stateChanged()
             }
-            needsForegroundCheck = false
-            updateState(updated)
-            return true
+            if let pending = localEnd, !submittingEnd { submitEnd(pending) }
         } catch {
-            guard !Task.isCancelled, generation == stateGeneration else {
-                #if DEBUG || SC_CAPTURE
-                Diagnostics.current?.record(.discarded, Task.isCancelled ? .canceled : .generation) {
-                    $0.generation = generation
-                    $0.revision = stateGeneration
-                }
-                #endif
-                return false
+            guard !Task.isCancelled, phase == .active, foreground == activation,
+                  !(error is CancellationError) else { return }
+            guard poll == refreshGeneration, epoch == revision else { return }
+            // A failed read leaves the exact saved End actionable. A failed
+            // POST retains the marker for the next poll or explicit retry.
+            if let pending = localEnd, !submittingEnd { submitEnd(pending) }
+            needsFreshReview = true
+            let terminal: Bool
+            switch error {
+            case V3Error.incompatible, V3Error.response(404, _), V3Error.response(409, _):
+                connectionIssue = "Calls unavailable. Update both apps and the approval server."
+                terminal = true
+            case V3Error.response(401, _), V3Error.response(403, _):
+                connectionIssue = "The approval server denied access."
+                terminal = true
+            case is URLError, V3Error.response(429, _), V3Error.response(503, _):
+                connectionIssue = "Can’t reach the approval server. Check your connection."
+                terminal = false
+            default:
+                connectionIssue = "The call or installation couldn’t be verified."
+                terminal = true
             }
-            needsForegroundCheck = false
-            if error is AudioAuthorizationDenied, active, !awaitingEndConfirmation {
-                revokeAudio(.denied)
-            } else {
-                expireAudioIfNeeded()
-            }
-            let issue = userMessage(error)
-            if connectionIssue != issue { recordTrace(.device, "Couldn’t refresh call status") }
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.stale, Diagnostics.error(error), call: state.callID)
-            #endif
-            connectionIssue = issue
-            return false
+            if terminal, let driver { stopLocally(driver.binding.id, failure: true) }
         }
     }
 
-    private func perform(
-        _ action: CallAction, step: CallActivityStep? = nil, _ operation: () async throws -> Void
-    ) async {
-        guard !busy, !Task.isCancelled else {
-            #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.refused, busy ? .busy : .canceled)
-            #endif
+    private func apply(_ observation: V3Transport.Observation) throws {
+        guard case .view(let view) = observation.reply else { throw V3Error.invalid }
+        if let lastRead, lastRead > observation.started { return }
+        var next = view.state
+        let changed = state.callID != next.callID
+        if let pending = localEnd {
+            if next.callID == pending.callID && !next.ended { return }
+            clearPending(pending)
+        }
+        if !changed && state.ended && !next.ended { throw V3Error.invalid }
+        if !changed && !next.ended, let descriptor {
+            guard descriptor == view.descriptor, Set(slots).isSubset(of: view.acceptedSlots)
+            else { throw V3Error.invalid }
+        }
+        if changed || next.ended {
+            if driver != nil { retire() }
+            setDeadline(nil)
+            if changed {
+                revision += 1
+                message = nil
+                #if DEBUG || SC_DEVELOPER_UI
+                trace.beginCall()
+                #endif
+            }
+        } else if expireIfNeeded() { return }
+        if !next.ended {
+            let remaining = next.roomAccess ? next.audioLeaseRemainingMs : next.approvalRemainingMs
+            if let remaining {
+                let candidate = observation.started + .milliseconds(remaining)
+                let sameWindow = !changed && state.roomAccess == next.roomAccess
+                let bound = sameWindow ? min(deadline ?? candidate, candidate) : candidate
+                if next.roomAccess { next.audioDeadline = bound }
+                else { next.estimatedApprovalExpiry = bound }
+            }
+        }
+        #if DEBUG || SC_DEVELOPER_UI
+        let old = state
+        #endif
+        state = next
+        descriptor = view.descriptor
+        slots = view.acceptedSlots
+        version = observation.version
+        lastRead = observation.started
+        hasReceivedState = true
+        connectionIssue = nil
+        if active {
+            if verification != nil { dismissVerification() }
+            setDeadline(next.audioDeadline ?? next.estimatedApprovalExpiry)
+            if expireIfNeeded() { return }
+            if let driver, (driver.binding.descriptor != descriptor ||
+                            (localApprovalVerified && stage == .authorizing) ||
+                            next.recoveryID != nil || next.missingAudio?.isEmpty == false ||
+                            next.participantRemovalPending == true) {
+                stopLocally(driver.binding.id, failure: true)
+                return
+            }
+        }
+        #if DEBUG || SC_DEVELOPER_UI
+        if old.callID != next.callID, active { trace.record(.backend, "Call request received") }
+        if next.ended && (!old.ended || changed) { trace.revokeApprovals(outcome: endDescription) }
+        if active, old.results != next.results {
+            for person in Person.allCases where old.results[person.rawValue] != next.results[person.rawValue] {
+                if let result = next.results[person.rawValue] {
+                    trace.record(.backend, "\(person.rawValue) · ML-DSA-65 \(result.mlDsa.title)", step: .verification)
+                }
+            }
+        }
+        #endif
+        #if DEBUG || SC_CAPTURE
+        if let log = Diagnostics.current, observation.recordingEpoch == log.epoch {
+            log.record(.applied, call: next.callID) {
+                $0.appliedRequest = observation.requestAlias
+                $0.state(next, person: enrollment?.person)
+            }
+        }
+        #endif
+        driver?.stateChanged()
+    }
+
+    var endDescription: String {
+        guard let termination = state.termination else { return "Call ended" }
+        if let by = termination.by { return "\(by.rawValue) \(termination.reason.outcome)" }
+        return "Call ended · \(termination.reason.outcome)"
+    }
+
+    private func setDeadline(_ value: ContinuousClock.Instant?) {
+        guard deadline != value else { return }
+        deadline = value
+        leaseTimer?.cancel()
+        leaseTimer = nil
+        guard let value, let id = state.callID else { return }
+        let sleep = leaseClock.sleepUntil
+        leaseTimer = Task { [weak self] in
+            do { try await sleep(value) } catch { return }
+            guard let self, !Task.isCancelled, self.deadline == value, self.state.callID == id else { return }
+            self.expireIfNeeded()
+        }
+    }
+
+    @discardableResult
+    private func expireIfNeeded() -> Bool {
+        guard let deadline, leaseClock.now() >= deadline, active, let id = state.callID else { return false }
+        stopLocally(id, expired: true)
+        return true
+    }
+}
+
+extension CallModel {
+    // MARK: Attempt ownership and authorization
+
+    /// Called synchronously by both layouts. Reserve before the first await.
+    func approveIntent(_ renderedID: String) {
+        guard !expireIfNeeded(), canApprove, driver == nil, let service, let peer = verified,
+              let descriptor, descriptor.callID == renderedID else { return }
+        let current = CallAttemptDriver(binding: .init(descriptor: descriptor, peer: peer),
+                                        service: service, model: self, factory: factory)
+        driver = current
+        stage = .authorizing
+        message = nil
+        #if DEBUG || SC_CAPTURE
+        if let log = Diagnostics.current {
+            let op = log.nextOperation()
+            recording = (log, op, false)
+            off(renderedID)
+            attemptTask = Task {
+                await Diagnostics.$owningEpoch.withValue(log.epoch) {
+                    await Diagnostics.$operation.withValue(op) { await current.run() }
+                }
+            }
             return
         }
-        #if DEBUG || SC_CAPTURE
-        Diagnostics.current?.record(.operation, .started, call: state.callID)
-        defer { Diagnostics.current?.record(.completed) }
         #endif
-        let revision = callRevision
-        let background = backgroundRevision
-        busy = true
-        stateGeneration += 1
-        message = nil
-        failedAction = nil
-        defer { busy = false }
-        recordTrace(.device, "\(action.title) tapped", step: step)
-        do { try await operation() }
-        catch {
+        attemptTask = Task { await current.run() }
+    }
+
+    private func owns(_ attempt: CallAttemptDriver) throws {
+        try Task.checkCancellation()
+        guard driver === attempt, !expireIfNeeded(), localEnd == nil, active,
+              attempt.binding.descriptor == descriptor, attempt.binding.peer == verified,
+              state.recoveryID == nil, state.missingAudio?.isEmpty != false,
+              state.participantRemovalPending != true, phase != .background else { throw CancellationError() }
+    }
+
+    func permission(for attempt: CallAttemptDriver) throws -> AttemptPermission {
+        try owns(attempt)
+        guard hasCurrentState else { return .suspended }
+        return .active(lease: slots == [1, 2] ? deadline : nil)
+    }
+
+    private func checkSigning(_ attempt: CallAttemptDriver) throws {
+        try owns(attempt)
+        guard let directory, hasCurrentState else { throw CancellationError() }
+        try review(directory, expected: attempt.binding.peer)
+        try owns(attempt)
+    }
+
+    func revalidate(_ attempt: CallAttemptDriver) async throws -> PeerDirectory {
+        try owns(attempt)
+        guard let service else { throw IdentityError.invalidBinding }
+        let response = try await service.send(.state(callID: attempt.binding.id))
+        try owns(attempt)
+        try apply(response)
+        try owns(attempt)
+        let refreshed = try await refreshPeer(expected: attempt.binding.peer)
+        try owns(attempt)
+        return refreshed
+    }
+
+    func authorize(_ attempt: CallAttemptDriver, challenge: V3Challenge, owner: any HandshakeOwner) async throws {
+        try checkSigning(attempt)
+        guard stage == .authorizing, !localApprovalVerified, let enrollment else { throw V3Error.invalid }
+        let auth = ApprovalAuthorization(challenge: challenge, publicKey: owner.publicKey,
+                                         ownKey: attempt.binding.peer.identity.publicKey,
+                                         now: { UInt64(Date.now.timeIntervalSince1970 * 1000) })
+        try await auth.perform(check: { try self.checkSigning(attempt) }, refresh: {
+            _ = try await self.revalidate(attempt)
+        }, prepare: { challenge, now in
+            try await owner.prepare(challenge, now: now)
+        }, sign: { payload, beforeSigning in
+            try await self.identity.sign(payload, includeECDSA: enrollment.ecdsaEnrolled, beforeSigning: {
+                // Face ID may temporarily deactivate all scenes. Never
+                // continue on the pre-prompt view after returning.
+                try await attempt.waitForForeground()
+                try await beforeSigning()
+            }, record: { label, duration in
+                #if DEBUG || SC_DEVELOPER_UI
+                guard self.driver === attempt else { return }
+                self.trace.record(.device, "\(label) · \(duration.traceMilliseconds) ms", step: .approval)
+                #endif
+            })
+        }, submit: { signed in
+            _ = try await self.revalidate(attempt)
+            try self.checkSigning(attempt)
+            guard UInt64(Date.now.timeIntervalSince1970 * 1000) < signed.challenge.expires else {
+                throw ApprovalAuthorization.Refusal.stale
+            }
+            try await attempt.submit(signed, publicKey: owner.publicKey)
+        })
+    }
+
+    func applyApproval(_ result: V3Transport.Observation, for attempt: CallAttemptDriver) throws {
+        try owns(attempt)
+        try apply(result)
+        try owns(attempt)
+    }
+
+    func progress(_ event: AttemptProgress, for attempt: CallAttemptDriver) throws {
+        try owns(attempt)
+        let id = attempt.binding.id
+        switch event {
+        case .submitting:
+            guard stage == .authorizing, !localApprovalVerified, hasCurrentState else { throw V3Error.invalid }
+            try checkSigning(attempt)
+            stage = .submitting
             #if DEBUG || SC_CAPTURE
-            Diagnostics.current?.record(.failed, Diagnostics.error(error))
-            if Task.isCancelled || error is CancellationError || revision != callRevision {
-                Diagnostics.current?.record(.discarded, revision != callRevision ? .revision : .canceled)
-            } else if case .approve = action, background != backgroundRevision {
-                Diagnostics.current?.record(.discarded, .background)
-            }
+            recording?.pending = true
+            observe(.approvalSubmission, .submitted, id)
             #endif
-            guard !Task.isCancelled, !(error is CancellationError), revision == callRevision else { return }
-            if case .approve = action, background != backgroundRevision { return }
-            if case .register = action, let issue = error as? IdentityError, issue != .pendingMismatch {
-                installationIssue = issue
-                return
-            }
+        case .uncertain:
+            #if DEBUG || SC_CAPTURE
+            recording?.pending = false
+            observe(.authorityResult, .unknown, id)
+            #endif
+        case .denied:
+            #if DEBUG || SC_CAPTURE
+            recording?.pending = false
+            observe(.authorityResult, .denied, id)
+            #endif
+        case .approved:
+            guard localApprovalVerified, stage == .submitting else { throw V3Error.invalid }
+            stage = .waiting
+            #if DEBUG || SC_CAPTURE
+            recording?.pending = false
+            observe(.authorityResult, .confirmed, id)
+            #endif
+        case .verifying(let success):
+            #if DEBUG || SC_CAPTURE
+            for slot in [1, 2] { observe(.recordVerification, success ? .success : .failure, id) { $0.slot = slot } }
+            #endif
+        case .securing:
+            guard stage == .waiting, slots == [1, 2], hasCurrentState else { throw V3Error.invalid }
+            stage = .securing
+            #if DEBUG || SC_CAPTURE
+            observe(.handshake, .started, id)
+            off(id)
+            #endif
+        case .confirming:
+            #if DEBUG || SC_CAPTURE
+            observe(.handshake, .confirmed, id)
+            #endif
+        case .accepted:
+            guard stage == .securing, slots == [1, 2], hasCurrentState else { throw V3Error.invalid }
+            stage = .accepted
+            #if DEBUG || SC_CAPTURE
+            observe(.bilateralAccept, .success, id)
+            off(id)
+            #endif
             #if DEBUG || SC_DEVELOPER_UI
-            recordFailure(error, action: action.title, step: step == .approval ? .verification : nil)
+            trace.record(.device, "Peer acceptance verified · microphone off", step: .room)
             #endif
-            if case .end = action, (error as? ServiceError)?.error == ServiceError.closureUnconfirmed {
-                closureUnconfirmed = true
-            } else {
-                failedAction = action
-                message = userMessage(error)
-                if error is URLError {
-                    switch action {
-                    case .register: break
-                    case .start: message = "Couldn’t confirm call start. Try again."
-                    case .approve: message = "Couldn’t confirm approval. Try again."
-                    case .end: message = "Tap Retry Ending Call to send the request again."
-                    }
-                }
+        case .handshakeFailed:
+            #if DEBUG || SC_CAPTURE
+            observe(.handshake, .failure, id)
+            #endif
+        }
+    }
+
+    func attemptFailed(_ attempt: CallAttemptDriver, error: Error) {
+        guard driver === attempt else { return }
+        if stage == .authorizing, error as? IdentityError == .canceled {
+            message = IdentityError.canceled.localizedDescription
+            retire()
+            return
+        }
+        message = "Couldn’t verify this call. Audio stayed off."
+        stopLocally(attempt.binding.id, failure: true)
+    }
+
+    // MARK: Interruptible local stop and separately retried remote End
+
+    func endCall(_ renderedID: String) {
+        guard active, state.callID == renderedID else { return }
+        stopLocally(renderedID)
+    }
+
+    func relayClosed(_ attempt: CallAttemptDriver) {
+        guard driver === attempt else { return }
+        stopLocally(attempt.binding.id, checkFirst: true)
+    }
+
+    private func stopLocally(_ id: String, failure: Bool = false, expired: Bool = false, checkFirst: Bool = false) {
+        guard active, state.callID == id else { return }
+        if let localEnd {
+            if localEnd.callID == id { submitEnd(localEnd) }
+            return
+        }
+        let pending = LocalCallEnd(callID: id, action: endAction)
+        revision += 1
+        localEnd = pending
+        retire(failure: failure, expired: expired)
+        setDeadline(nil)
+        if expired { message = "Call approval expired. Audio stayed off." }
+        defaults.set(try? JSONEncoder().encode(pending), forKey: Self.localEndKey)
+        if checkFirst {
+            // A conflict on its own is ambiguous. Reconcile the original
+            // ID after the local stop. A still-active call needs our End.
+            endTask = Task { [weak self] in
+                guard let self, self.localEnd == pending else { return }
+                await self.refresh()
+                if self.localEnd == pending { self.submitEnd(pending) }
             }
-            // Record the failure first so a successful recovery cannot be overwritten.
-            if enrollment != nil, !(error is IdentityError) { await refresh() }
-        }
+        } else { submitEnd(pending) }
     }
 
-    private func recordTrace(
-        _ source: TraceSource, _ detail: @autoclosure () -> String, step: CallActivityStep? = nil
-    ) {
-        #if DEBUG || SC_DEVELOPER_UI
-        trace.record(source, detail(), step: step)
-        #endif
-    }
-
-    private func updateState(_ updated: CallState, startedHere: Bool = false) {
-        #if DEBUG || SC_DEVELOPER_UI
-        recordCallChanges(updated, startedHere: startedHere)
-        #endif
-        let changedCall = updated.callID != state.callID
-        if changedCall || updated.ended != state.ended { callRevision += 1 }
-        stateGeneration += 1
-        let previousAttempt = audioAttempt
-        state = updated
-        applyAudioLease(updated, changedCall: changedCall)
-        if changedCall || updated.ended || audioAuthorizationIssue != nil ||
-            updated.roomAccess != updated.bothApproved || (previousAttempt != nil && !audioAuthorized) {
-            audioIntentCallID = nil
-        }
-        if let previousAttempt, previousAttempt != audioAttempt {
-            clearAudioSession()
-            audioRetry += 1
-            audio.stop()
-        }
-        if let attempt = audioAttempt {
-            (audio as? CallAudio)?.peerLinkChanged(down: peerLinkDown, attempt: attempt)
-        }
-        if active && !updated.roomAccess && !awaitingEndConfirmation {
-            (audio as? CallAudio)?.prepare()
-        }
-        hasReceivedState = true
-        if connectionIssue != nil {
-            recordTrace(.device, "Approval service connection restored")
-            connectionIssue = nil
-        }
-        if let attempt = audioAttempt { scheduleRecoveryCheck(attempt) }
-        // Older servers omit this field. An ended call alone doesn't confirm media cleanup.
-        if changedCall { closureUnconfirmed = false }
-        if let pending = updated.roomClosurePending { closureUnconfirmed = pending }
+    private func retire(failure: Bool = false, expired: Bool = false) {
+        guard let owner = driver else { return }
+        driver = nil
+        stage = .idle
+        owner.revoke()
+        attemptTask?.cancel()
+        attemptTask = nil
+        retiring = owner
         #if DEBUG || SC_CAPTURE
-        Diagnostics.current?.record(.applied, call: updated.callID) { event in
-            event.state(updated, person: enrollment?.person)
-            event.appliedRequest = updated.observationEpoch == event.epoch ? updated.observationID : nil
-            event.revision = callRevision
-            event.generation = stateGeneration
-            event.fresh = hasCurrentState
-            event.intent = audioIntentCallID != nil
+        // A cancellation or failed read-back cannot establish rejection.
+        if recording?.pending == true {
+            recording?.pending = false
+            observe(.authorityResult, .unknown, owner.binding.id)
         }
+        observe(.attemptCanceled, expired ? .expired : failure ? .failure : .canceled, owner.binding.id) { event in
+            if let deadline {
+                // Diagnostic projection only. Local authority always uses ContinuousClock.
+                let remaining = leaseClock.now().duration(to: deadline).components
+                let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+                event.deadline = max(0, event.wall + Int(ms))
+            }
+        }
+        off(owner.binding.id)
         #endif
-        guard let failedAction else { return }
-        let resolved: Bool
-        switch failedAction {
-        case .register: resolved = enrollment != nil
-        case .start: resolved = active
-        case .approve: resolved = !active || localApprovalVerified
-        case .end: resolved = !active
-        }
-        if changedCall || resolved {
-            self.failedAction = nil
-            message = nil
-        }
+        retryStop()
     }
 
-    private func endDescription(for state: CallState) -> String {
-        guard let ending = state.termination else { return "Call ended" }
-        if ending.reason == .reconnectExpired { return "Call timed out" }
-        if ending.reason == .approvalExpired { return "Approval timed out" }
-        guard let by = ending.by else { return "Call ended" }
-        let subject = by == enrollment?.person ? "You" : by.rawValue
-        return "\(subject) \(ending.reason.outcome)"
-    }
-
-    #if DEBUG || SC_DEVELOPER_UI
-    private func recordSigningTime(_ label: String, _ duration: Duration) {
-        trace.record(.device, "\(label) · \(duration.traceMilliseconds) ms")
-    }
-
-    private func recordApprovalRequest(_ route: String, _ requestBytes: Int, response: HTTPURLResponse?,
-                                       _ responseBytes: Int, _ duration: Duration) {
-        trace.record(.device, "\(route.capitalized) HTTP round trip · \(duration.traceMilliseconds) ms · \(requestBytes) B sent · \(responseBytes) B received")
-        guard let metrics = response?.value(forHTTPHeaderField: "Server-Timing") else { return }
-        for metric in metrics.split(separator: ",") {
-            let fields = metric.trimmingCharacters(in: .whitespaces).components(separatedBy: ";dur=")
-            guard fields.count == 2, let milliseconds = Double(fields[1]), milliseconds.isFinite, milliseconds >= 0 else { continue }
-            let label: String
-            switch fields[0] {
-            case "mldsa65": label = "ML-DSA-65"
-            case "ecdsa": label = "ECDSA"
-            default: continue
-            }
-            trace.record(.backend, "\(label) decode + verify · \(String(format: "%.3f", milliseconds)) ms")
+    func retryStop() {
+        guard closeTask == nil, let owner = retiring else { return }
+        stop = .stopping
+        closeTask = Task { [weak self] in
+            let closed = await owner.close()
+            guard let self, self.retiring === owner else { return }
+            self.closeTask = nil
+            if closed {
+                #if DEBUG || SC_CAPTURE
+                self.off(owner.binding.id)
+                self.recording = nil
+                #endif
+                self.retiring = nil
+                self.stop = nil
+            } else { self.stop = .retry }
         }
     }
 
-    private func recordCallChanges(_ updated: CallState, startedHere: Bool) {
-        let sameCall = updated.callID == state.callID
-        if !sameCall { trace.beginCall() }
-        if !sameCall, updated.callID != nil, !updated.ended {
-            trace.record(.backend, startedHere ? "Created call · waiting for approvals"
-                : "Active call detected · checking approvals", step: .room)
-        }
-        let waitingForLocalApproval = enrollment.map { updated.results[$0.person.rawValue]?.mlDsa == .pending } ?? false
-        for participant in Person.allCases {
-            let result = updated.results[participant.rawValue]
-            let previous = sameCall ? state.results[participant.rawValue] : nil
-            guard let result, result != previous else { continue }
-            let isLocal = participant == enrollment?.person
-            let subject = isLocal ? "Your" : "\(participant.rawValue)’s"
-            let outcome: String
-            switch result.mlDsa {
-            case .verified: outcome = "signature verified"
-            case .expired: outcome = "challenge expired"
-            case .invalid: outcome = "signature rejected"
-            case .missing: outcome = "signature missing"
-            case .pending where previous != nil: outcome = "approval pending"
-            default: continue
-            }
-            let showInActivity = isLocal || (result.mlDsa == .verified && waitingForLocalApproval)
-            trace.record(.backend, "\(subject) ML-DSA-65 \(outcome)", step: showInActivity ? .verification : nil)
-            if result.ecdsa != .pending && result.ecdsa != .notChecked {
-                trace.record(.backend, "\(subject) ECDSA · \(result.ecdsa.title)")
+    private func clearPending(_ pending: LocalCallEnd) {
+        guard localEnd == pending else { return }
+        localEnd = nil
+        submittingEnd = false
+        defaults.removeObject(forKey: Self.localEndKey)
+        endTask?.cancel()
+        endTask = nil
+    }
+
+    private func submitEnd(_ pending: LocalCallEnd) {
+        guard !submittingEnd, pending == localEnd, let service else { return }
+        submittingEnd = true
+        endTask = Task { [weak self] in
+            do {
+                let result = try await service.send(.hangup(callID: pending.callID,
+                                                             action: pending.action == .hungUp ? .hangup : .cancel))
+                guard let self, self.localEnd == pending, !Task.isCancelled else { return }
+                guard case .view(let view) = result.reply, view.state.ended, view.state.callID == pending.callID
+                else { throw V3Error.invalid }
+                self.clearPending(pending)
+                self.revision += 1
+                try self.apply(result)
+            } catch {
+                guard let self, self.localEnd == pending else { return }
+                self.submittingEnd = false
+                self.endTask = nil
+                if case V3Error.response(502, _) = error {
+                    self.message = "Call ended locally. Audio server cleanup is unconfirmed."
+                } else { self.message = "Call ended locally. Waiting for the service to confirm." }
             }
         }
-        if updated.ended && (!sameCall || !state.ended) {
-            trace.revokeApprovals(outcome: endDescription(for: updated))
-        } else if updated.roomAccess && (!sameCall || !state.roomAccess) {
-            trace.record(.backend, "Both verified · room granted", step: .room)
-        } else if state.roomAccess && !updated.roomAccess {
-            trace.record(.backend, "Room access locked")
-        }
-        if updated.callID == nil && state.callID != nil {
-            trace.record(.backend, "No active call reported")
+    }
+
+    #if DEBUG || SC_CAPTURE
+    private func observe(_ kind: RunEventKind, _ cause: Cause, _ id: String,
+                         _ fields: (inout RunEvent) -> Void = { _ in }) {
+        guard let recording, Diagnostics.current === recording.log else { return }
+        recording.log.record(kind, cause, call: id) {
+            $0.op = recording.op
+            fields(&$0)
         }
     }
 
-    private func recordFailure(_ error: Error, action: String, step: CallActivityStep? = nil) {
-        if let identityError = error as? IdentityError {
-            trace.record(.device, identityError.errorDescription ?? "Signing failed", step: step)
-        } else if let serviceError = error as? ServiceError {
-            // Only known values are displayed here. Never copy arbitrary response text into the trace.
-            let detail: String
-            switch serviceError.error {
-            case "Replay rejected": detail = "Rejected a replayed challenge"
-            case "Unknown challenge": detail = "Rejected an unknown challenge"
-            case "Challenge expired": detail = "Rejected an expired challenge"
-            case "ML-DSA-65 signature rejected": detail = "Rejected the required ML-DSA-65 signature"
-            case "Setup code invalid or already used": detail = "Enrollment declined · invalid or used setup code"
-            case "Both approvals required": detail = "Audio access denied · waiting for both approvals"
-            case "Can’t reach the audio service. Try again.": detail = "Couldn’t reach the audio service"
-            case "Call is no longer active": detail = "Call is no longer active"
-            case ServiceError.closureUnconfirmed:
-                detail = "Call ended · audio server did not confirm room closure"
-            case "A call is already active": detail = "A call is already active"
-            case "Enter a valid approval server address.":
-                trace.record(.device, "Invalid approval server address", step: step)
-                return
-            default:
-                trace.record(.device, "\(action) failed · unexpected approval service response", step: step)
-                return
-            }
-            trace.record(.backend, detail, step: step)
-        } else if error is URLError {
-            trace.record(.device, "\(action) failed · approval service unreachable", step: step)
-        } else {
-            trace.record(.device, "\(action) failed", step: step)
+    private func off(_ id: String) {
+        observe(.audioOff, .confirmed, id) { $0.mic = false; $0.running = false; $0.live = false }
+    }
+
+    func recordAudioRender() {
+        Diagnostics.current?.record(.render, call: state.callID) {
+            $0.mic = false
+            $0.live = false
+            $0.fresh = hasCurrentState
         }
     }
     #endif
-
-    private func request<Value: Decodable>(
-        _ route: String, server: URL? = nil, body: [String: String] = [:]
-    ) async throws -> Value {
-        guard let server = server ?? enrollment?.server else {
-            throw ServiceError(error: "This installation is not registered.")
-        }
-        var request = URLRequest(url: server.appending(path: route), timeoutInterval: 8)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let session = enrollment?.session {
-            request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
-        }
-        var payload = body
-        if route == "approve" { payload["audioLease"] = "v2" }
-        if route == "state" { payload["audioSession"] = audioSession }
-        if route == "state", canCheckIn {
-            payload["audioCall"] = state.callID
-            if let id = state.recoveryID {
-                payload["recoveryID"] = id
-                sentRecovery = id
-            }
-        }
-        let encodedBody = try JSONEncoder().encode(payload)
-        request.httpBody = encodedBody
-        let revision = callRevision
-        let background = backgroundRevision
-        let leaseStart = leaseClock.now()
-        let started = ContinuousClock.now
-        #if DEBUG || SC_CAPTURE
-        let log = route == "register" || route == "directory" ? nil : Diagnostics.current
-        let link = log?.link(&request, server: server)
-        let original = body["callID"] ?? (route == "state" ? state.callID : nil)
-        let generation = stateGeneration
-        func stamp(_ kind: RunEventKind, _ reason: Cause? = nil, status: Int? = nil, bytes: Int? = nil,
-                   result: CallState? = nil) {
-            log?.record(kind, reason, call: result == nil ? original : result?.callID) {
-                $0.route = Endpoint(rawValue: route) ?? .other
-                $0.req = link
-                $0.status = status
-                $0.bytes = bytes
-                $0.generation = generation
-                $0.revision = revision
-                if let result { $0.state(result, person: enrollment?.person) }
-            }
-        }
-        stamp(.send, bytes: encodedBody.count)
-        let data: Data, response: URLResponse
-        do { (data, response) = try await requestData(request) }
-        catch {
-            stamp(.transport, Diagnostics.error(error))
-            throw error
-        }
-        stamp(.response, status: (response as? HTTPURLResponse)?.statusCode, bytes: data.count)
-        if Task.isCancelled { stamp(.discarded, .canceled) }
-        else if route != "register" && route != "state" {
-            if revision != callRevision { stamp(.discarded, .revision) }
-            else if (route == "challenge" || route == "approve") && background != backgroundRevision {
-                stamp(.discarded, .background)
-            }
-        }
-        #else
-        let (data, response) = try await requestData(request)
-        #endif
-        try Task.checkCancellation()
-        if route != "register" && route != "state" {
-            guard revision == callRevision else { throw CancellationError() }
-            if route == "challenge" || route == "approve" {
-                guard background == backgroundRevision else { throw CancellationError() }
-            }
-        }
-        #if DEBUG || SC_DEVELOPER_UI
-        if route == "challenge" || route == "approve" {
-            recordApprovalRequest(route, encodedBody.count, response: response as? HTTPURLResponse,
-                                  data.count, started.duration(to: .now))
-        }
-        #endif
-        guard let response = response as? HTTPURLResponse,
-              (200..<300).contains(response.statusCode) else {
-            if route == "state", let status = (response as? HTTPURLResponse)?.statusCode,
-               status == 401 || status == 403 { throw AudioAuthorizationDenied() }
-            throw (try? JSONDecoder().decode(ServiceError.self, from: data))
-                ?? ServiceError(error: "The approval service did not accept the request.")
-        }
-        var value: Value
-        do { value = try JSONDecoder().decode(Value.self, from: data) }
-        catch {
-            #if DEBUG || SC_CAPTURE
-            stamp(.failed, .decode)
-            #endif
-            throw error
-        }
-        if var snapshot = value as? CallState {
-            if let version = response.value(forHTTPHeaderField: "X-SC-Version"), UUID(uuidString: version) != nil {
-                snapshot.changeVersion = version
-            }
-            // A renewal belongs to the call and recovery epoch we sent.
-            if snapshot.audioLeaseRenewed == true,
-               payload["audioCall"] != snapshot.callID || payload["recoveryID"] != snapshot.recoveryID {
-                snapshot.audioLeaseRenewed = false
-            }
-            if let remaining = snapshot.audioLeaseRemainingMs, (0...35_000).contains(remaining) {
-                snapshot.audioDeadline = leaseStart + .milliseconds(remaining)
-            }
-            // Count transit time conservatively and ignore values outside the one-minute window.
-            if let remaining = snapshot.approvalRemainingMs, (0...60_000).contains(remaining) {
-                snapshot.estimatedApprovalExpiry = started + .milliseconds(remaining)
-            }
-            if let updated = snapshot as? Value { value = updated }
-        }
-        #if DEBUG || SC_CAPTURE
-        stamp(.decoded, result: value as? CallState)
-        if let link, var state = value as? CallState {
-            state.observationID = link
-            state.observationEpoch = log?.epoch
-            if let correlated = state as? Value { return correlated }
-        }
-        #endif
-        return value
-    }
-
-    static func allowedServer(_ url: URL) -> Bool {
-        DeploymentPolicy.allowsApproval(url)
-    }
-
-    private func userMessage(_ error: Error) -> String {
-        if error is AudioAuthorizationDenied { return "The approval server denied access." }
-        if let error = error as? ServiceError { return error.localizedDescription }
-        if let error = error as? IdentityError { return error.errorDescription ?? "Signing failed." }
-        if error is URLError {
-            return enrollment == nil ? "Can’t reach the approval server. Check the address and connection."
-                                     : "Can’t reach the approval server. Check your connection."
-        }
-        return "SecureCom couldn’t complete the request."
-    }
 }

@@ -1,4 +1,3 @@
-import LiveKit
 import SwiftUI
 import UIKit
 
@@ -17,13 +16,10 @@ final class SecureComAppDelegate: NSObject, UIApplicationDelegate {
 struct SecureComApp: App {
     @UIApplicationDelegateAdaptor(SecureComAppDelegate.self) private var appDelegate
 
-    // All windows share the installation and LiveKit's process-wide audio engine.
+    // All windows share one installation, state observer and call attempt.
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = CallModel()
     @State private var polling: Task<Void, Never>?
-    @State private var audio: Task<Void, Never>?
-
-    init() { LiveKitSDK.disableLogging() }
 
     var body: some Scene {
         WindowGroup {
@@ -38,10 +34,6 @@ struct SecureComApp: App {
             if polling != nil { Diagnostics.current?.record(.cancel, .poll) }
             #endif
             polling = id.map { id in Task { await model.poll(id) } }
-        }
-        .onChange(of: model.audioAttempt) { _, attempt in
-            audio?.cancel()
-            audio = attempt.map { attempt in Task { await model.runAudio(attempt) } }
         }
     }
 }

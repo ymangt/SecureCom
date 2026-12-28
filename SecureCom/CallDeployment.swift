@@ -43,3 +43,19 @@ nonisolated struct CallDeployment: Equatable, Sendable {
         #endif
     }
 }
+
+extension CallDeployment {
+    /// The two installed simulator pairs share origins. Their separate
+    /// installations and stores, never the display label, determine the pair.
+    /// The isolated lab has a second, explicitly pinned pair of ports.
+    nonisolated static func selected(for server: URL) -> CallDeployment? {
+        #if targetEnvironment(simulator)
+        let installed = [standard, CallDeployment(approvalPort: 18787, mediaPort: 17880)].compactMap { $0 }
+        return installed.first { $0.matches(approval: server.absoluteString, media: $0.media) }
+        #else
+        guard let profile = CallDeployment(),
+              profile.matches(approval: server.absoluteString, media: profile.media) else { return nil }
+        return profile
+        #endif
+    }
+}

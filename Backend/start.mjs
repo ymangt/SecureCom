@@ -35,6 +35,23 @@ let server;
 let shutdown;
 let stopping = false;
 let diagnostics;
+// A local server may miss the first shutdown signal during startup. Only
+// signal the process we spawned, after room cleanup. Keep the total below
+// the controller's 18 s timeout, including a 12 s drain and a 500 ms flush.
+async function stopLocalMedia() {
+    if (!child?.pid || child.exitCode!==null || child.signalCode!==null) return true;
+    const exited = once(child,'exit').then(()=>true,()=>false);
+    const wait = ms => Promise.race([exited,delay(ms,false,{ref:false})]);
+    for (const grace of [2000,750]) {
+        child.kill('SIGTERM');
+        if (await wait(grace)) return true;
+    }
+    // Even a successful forced exit is not evidence of a graceful stop.
+    child.kill('SIGKILL');
+    if (!await wait(750)) child.unref();
+    return false;
+}
+
 async function stop(code) {
     if (stopping) return;
     stopping = true;
@@ -42,13 +59,12 @@ async function stop(code) {
     // Keep local LiveKit available until room cleanup completes or times out.
     const drained = await shutdown?.();
     server?.closeAllConnections();
-    let mediaStopped=true;
-    if (child && child.exitCode===null && child.signalCode===null && child.pid) {
-        const exited = once(child,'exit').then(()=>true,()=>false);
-        child.kill();
-        mediaStopped=await Promise.race([exited,delay(2000,false,{ref:false})]);
+    const mediaStopped = await stopLocalMedia();
+    if (!mediaStopped) {
+        process.exitCode = 1;
+        console.error('Local LiveKit shutdown could not be confirmed.');
     }
-    diagnostics?.emit('drained', { reason: drained ? 'success' : 'unconfirmed' });
+    diagnostics?.emit('drained', { reason: drained && mediaStopped ? 'success' : 'unconfirmed' });
     if (diagnostics && drained !== false) {
         const saved = await Promise.race([diagnostics.close(), delay(500, false, { ref: false })]);
         if (saved === false) console.error('Diagnostic flush incomplete. Check the epoch footer.');

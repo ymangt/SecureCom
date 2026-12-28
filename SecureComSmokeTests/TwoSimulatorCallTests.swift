@@ -181,9 +181,23 @@ final class TwoSimulatorCallTests: XCTestCase {
         expect("Saved on this phone", in: "capture-result", app: app)
         tap("diagnostic-library", in: app)
         let copy = "delete-phone-\(run)"
-        tap(copy, in: app)
+        // The saved copies section starts below the SE viewport. SwiftUI
+        // creates the current run's row only when the list scrolls to it.
+        func selectSavedCopy() {
+            let target = app.buttons[copy]
+            for _ in 0..<4 {
+                if target.exists && target.isHittable { break }
+                let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.75))
+                let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.40))
+                from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.12)
+            }
+            XCTAssertTrue(target.waitForExistence(timeout: 5))
+            XCTAssertTrue(target.isHittable)
+            target.tap()
+        }
+        selectSavedCopy()
         tap("Cancel", in: app)
-        tap(copy, in: app)
+        selectSavedCopy()
         tap("Delete from this phone", in: app)
         XCTAssertTrue(app.buttons[copy].waitForNonExistence(timeout: 5))
         tap("Done", in: app)
@@ -221,82 +235,227 @@ final class TwoSimulatorCallTests: XCTestCase {
 
     private var managed: Bool { ProcessInfo.processInfo.environment["SC_MANAGED"] != nil }
 
-    @MainActor
-    func testJohnStartsAndEndsCall() throws {
-        let original = XCUIDevice.shared.orientation
-        defer { if original.isLandscape { XCUIDevice.shared.orientation = original } }
-        let app = startApp(as: "John")
-        let rounds = managed && ProcessInfo.processInfo.environment["SC_REPEAT"] == "1" ? 2 : 1
-        for round in 0..<rounds {
-            let marker = try markReadyFile().appendingPathExtension(String(round))
-            #if DEBUG
-            let start = app.buttons["start-call"]
-            #else
-            let start = app.buttons["Start call with Mark"]
-            #endif
-            XCTAssertTrue(start.waitForExistence(timeout: 12), "Start with no active call")
-            // Release replaces the idle identity label with the incoming countdown.
-            // Wait for Mark's identity check, even when his runner launches later.
-            let ready = marker.appendingPathExtension("ready")
-            let peerReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                FileManager.default.fileExists(atPath: ready.path)
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [peerReady], timeout: 35), .completed,
-                           "Mark did not confirm his idle installation")
-            start.tap()
-            tap("Approve", in: app)
+    // Device Hub launches the app. Both Release layouts omit the phone
+    // logging controls. DeviceHubTests checks the expected receipts on Mac.
+    private var managedRelease: Bool { ProcessInfo.processInfo.environment["SC_MANAGED"] == "release" }
 
-            expect("Granted", in: "room-access", app: app, timeout: 45)
-            expectIncomingPackets(in: app, role: "John")
-            // Mark may subscribe later. Keep both clients live until he sees progress too.
-            let received = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                FileManager.default.fileExists(atPath: marker.path)
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [received], timeout: 35), .completed,
-                           "Mark did not confirm incoming packet progress")
-            if round == 0 { tap("Hang Up", in: app) }
-            else { try Data().write(to:marker.appendingPathExtension("both"),options:.atomic) }
-            assertRevoked(in: app, final:round==rounds-1)
+    @MainActor
+    func testCompareDisposableInstallations() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let folder = env["SC_FIXTURE"], let role = env["SC_ROLE"] else { throw XCTSkip("Disposable pair only") }
+        continueAfterFailure = false
+        let expected = try Data(contentsOf: URL(fileURLWithPath: folder).appending(path: "comparison"))
+        XCTAssertEqual(expected.count, 32)
+        let app = XCUIApplication()
+        app.launch()
+        expect(role, in: "enrolled-installation", app: app)
+        tap("verify-peer", in: app)
+        XCTAssertTrue(app.buttons["pair-group-1"].waitForExistence(timeout: 8))
+        let confirm = app.buttons["pair-confirm"]
+        XCTAssertFalse(confirm.isEnabled)
+        for i in 1...16 {
+            let button = app.buttons["pair-group-\(i)"]
+            reveal(button, app)
+            let word = expected[(i - 1) * 2 ..< i * 2].map { String(format: "%02X", $0) }.joined()
+            let spoken = word.map(String.init).joined(separator: " ")
+            XCTAssertTrue(button.label == "Group \(i) of 16, \(spoken)", "Local comparison mismatch")
+            button.tap()
+            XCTAssertTrue(button.isSelected)
         }
+        reveal(confirm, app)
+        XCTAssertTrue(confirm.isEnabled)
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["pair-verified"].waitForExistence(timeout: 8))
+        tap("pair-close", in: app)
+        XCTAssertTrue(app.buttons["start-call"].waitForExistence(timeout: 8))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["start-call"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["verify-peer"].exists)
     }
 
     @MainActor
-    func testMarkSeesLockedRoomAndApproves() throws {
+    private func viewport(in app: XCUIApplication) -> CGRect {
+        // Standard can expose the call screen's scroll view behind the sheet.
+        // Only the comparison scroll view defines the buttons' visible area.
+        let comparison = app.scrollViews.containing(.button, identifier: "pair-confirm")
+        XCTAssertEqual(comparison.count, 1)
+        let scroll = comparison.firstMatch.frame.intersection(app.frame)
+        let top = max(scroll.minY, app.navigationBars.firstMatch.frame.maxY)
+        return CGRect(x: scroll.minX, y: top, width: scroll.width, height: scroll.maxY - top)
+    }
+
+    @MainActor
+    private func reveal(_ control: XCUIElement, _ app: XCUIApplication, atTop: Bool = false) {
+        let viewport = viewport(in: app)
+        let center = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: viewport.midX, dy: viewport.midY))
+        for _ in 0..<18 {
+            let frame = control.frame
+            let inset = frame.minY - viewport.minY
+            if viewport.contains(frame), control.isHittable, !atTop || inset <= 8 { break }
+            let delta = atTop ? inset - 4 : frame.midY - viewport.midY
+            // Allow for the initial drag threshold, then hold to avoid coasting.
+            let distance = min(abs(delta) + 10, viewport.height * 0.6)
+            let half = CGVector(dx: 0, dy: delta.sign == .minus ? -distance / 2 : distance / 2)
+            let from = center.withOffset(half)
+            let to = center.withOffset(CGVector(dx: 0, dy: -half.dy))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        checkVisible(control, in: viewport)
+        if atTop { XCTAssertLessThanOrEqual(control.frame.minY - viewport.minY, 8) }
+    }
+
+    @MainActor
+    private func checkVisible(_ control: XCUIElement, in viewport: CGRect) {
+        XCTAssertTrue(control.isHittable)
+        XCTAssertTrue(viewport.contains(control.frame))
+        XCTAssertGreaterThanOrEqual(control.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+    }
+
+    @MainActor
+    func testJohnStartsAndEndsCall() throws { try attempt(as: "John") }
+
+    @MainActor
+    func testMarkSeesLockedRoomAndApproves() throws { try attempt(as: "Mark") }
+
+    @MainActor
+    private func attempt(as name: String) throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["SECURECOM_SMOKE_DIR"], env["SC_ROLE"] == name else {
+            throw XCTSkip("Run both roles with the paired simulator check")
+        }
+        let other = name == "John" ? "Mark" : "John"
         let original = XCUIDevice.shared.orientation
         defer { if original.isLandscape { XCUIDevice.shared.orientation = original } }
-        let app = startApp(as: "Mark")
-        let rounds = managed && ProcessInfo.processInfo.environment["SC_REPEAT"] == "1" ? 2 : 1
+        let app = startApp(as: name)
+        let first = env["SC_INITIATOR"] ?? "John"
+        let approvingFirst = env["SC_FIRST"] ?? first
+        let scenario = env["SC_CALL_CASE"] ?? "end"
+        let rounds = managed && env["SC_REPEAT"] == "1" ? 2 : 1
         for round in 0..<rounds {
-            let marker = try markReadyFile().appendingPathExtension(String(round))
-            #if DEBUG
-            let start = app.buttons["start-call"]
-            #else
-            let start = app.buttons["Start call with John"]
-            #endif
-            XCTAssertTrue(start.waitForExistence(timeout: 12), "Mark must be idle before John calls")
-            try Data().write(to: marker.appendingPathExtension("ready"), options: .atomic)
-            expect("Required ML-DSA-65 · Verified", in: "approval-John", app: app, timeout: 45)
-            expect("Required ML-DSA-65 · Pending", in: "approval-Mark", app: app)
-            expect("Optional ECDSA", in: "approval-Mark", app: app)
-            expect("Microphone off", in: "call-audio-status", app: app)
-            expect("Locked", in: "room-access", app: app)
-
-            tap("Approve", in: app)
-            expect("Granted", in: "room-access", app: app)
-            expectIncomingPackets(in: app, role: "Mark")
-            try Data().write(to: marker, options: .atomic)
-            if round == 1 {
-                let ready = XCTNSPredicateExpectation(predicate:NSPredicate { _,_ in
-                    FileManager.default.fileExists(atPath:marker.appendingPathExtension("both").path)
-                },object:nil)
-                XCTAssertEqual(XCTWaiter.wait(for:[ready],timeout:35),.completed)
-                tap("Hang Up",in:app)
+            func marker(_ role: String, _ stage: String) -> URL {
+                URL(fileURLWithPath: path).appending(path: "\(role)-\(round)-\(stage)")
             }
-            assertRevoked(in: app, timeout: 45, final:round==rounds-1)
+            func ready(_ stage: String) throws {
+                try Data().write(to: marker(name, stage), options: .atomic)
+            }
+            func waitForPeer(_ stage: String) {
+                let url = marker(other, stage)
+                let check = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    FileManager.default.fileExists(atPath: url.path)
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [check], timeout: 24), .completed, "Peer did not reach \(stage)")
+            }
+            reveal(app.buttons["start-call"], in: app)
+            XCTAssertTrue(app.buttons["start-call"].waitForExistence(timeout: 15))
+            try ready("ready")
+            if name == first {
+                waitForPeer("ready")
+                tap("start-call", in: app)
+            }
+            let approve = app.buttons["approve-call"]
+            if scenario == "large-end" {
+                // At AX5 the incoming heading can push the whole actions
+                // row outside the SE's lazy form. Synchronize on leaving
+                // the idle state, then scroll to the new controls.
+                XCTAssertTrue(app.buttons["start-call"].waitForNonExistence(timeout: 12))
+                reveal(approve, in: app)
+            } else {
+                XCTAssertTrue(approve.waitForExistence(timeout: 25))
+            }
+            assertOff(app)
+            reveal(app.buttons["end-call"], in: app)
+            XCTAssertTrue(app.buttons["end-call"].exists)
+            if ["hold-challenge", "hold-submit"].contains(scenario) {
+                // The service has the request but has withheld the response.
+                if name == approvingFirst {
+                    tap("approve-call", in: app)
+                    waitForHold(marker(name, "held"))
+                    XCTAssertTrue(app.buttons["end-call"].isEnabled)
+                    tap("end-call", in: app)
+                }
+                assertRevoked(in: app, timeout: 20)
+                try ready("off")
+                continue
+            }
+            if name != approvingFirst {
+                waitForPeer("approved")
+                if scenario != "pending-end" { tap("approve-call", in: app) }
+            } else {
+                tap("approve-call", in: app)
+                expect("Waiting for", in: "call-heading", app: app)
+                try ready("approved")
+            }
+            if scenario == "pending-end" {
+                if name != approvingFirst { tap("end-call", in: app) }
+            } else {
+                expect("Both approved", in: "room-access", app: app, timeout: 18)
+                if scenario == "hold-relay" {
+                    expect("Securing call", in: "call-heading", app: app)
+                } else if scenario == "withhold" && name != first {
+                    waitForPeer("checked")
+                    expect("Securing call", in: "call-heading", app: app)
+                } else {
+                    expect("Peer acceptance verified", in: "call-heading", app: app, timeout: 16)
+                }
+                assertOff(app)
+                reveal(app.buttons["end-call"], in: app, towardTop: true)
+                XCTAssertTrue(app.buttons["end-call"].isEnabled)
+                let screen = XCTAttachment(screenshot: app.screenshot())
+                screen.name = "Call checkpoint"
+                screen.lifetime = .keepAlways
+                add(screen)
+                try ready("checked")
+                if scenario != "expire", name == (round == 0 ? first : (first == "John" ? "Mark" : "John")) {
+                    waitForPeer("checked")
+                    if scenario == "hold-relay" {
+                        waitForHold(marker(name, "held"))
+                        expect("Securing call", in: "call-heading", app: app)
+                    }
+                    tap("end-call", in: app)
+                    if scenario == "offline-end" {
+                        expect("Retry Ending Call", in: "end-call", app: app)
+                        app.terminate()
+                        app.launch()
+                        expect("Retry Ending Call", in: "end-call", app: app)
+                        XCTAssertFalse(app.buttons["approve-call"].exists)
+                        XCTAssertFalse(app.buttons["start-call"].exists)
+                        assertOff(app)
+                        try ready("restored")
+                    }
+                }
+            }
+            let timeout: TimeInterval = scenario == "expire" ? 46 : scenario == "offline-end" ? 40 : 16
+            assertRevoked(in: app, timeout: timeout, final: round == rounds - 1)
+            try ready("off")
+            if scenario == "collected" {
+                let receipt = URL(fileURLWithPath: path).appending(path: "transferred")
+                let verified = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    FileManager.default.fileExists(atPath: receipt.path)
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [verified], timeout: 24), .completed)
+            }
         }
     }
 
-    // Run independently on an enrolled, idle simulator.
+    @MainActor
+    private func waitForHold(_ flag: URL) {
+        let pending = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: flag.path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [pending], timeout: 6), .completed)
+    }
+
+    @MainActor
+    private func assertOff(_ app: XCUIApplication) {
+        expect("Microphone off", in: "call-audio-status", app: app)
+        XCTAssertFalse(app.buttons["prepare-microphone"].exists)
+        XCTAssertFalse(app.buttons["Join Audio"].exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Live'")).firstMatch.exists)
+        XCTAssertFalse(XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch.exists)
+    }
     @MainActor
     func testLargeTextCallControlsAndTrace() throws {
         continueAfterFailure = false
@@ -354,52 +513,6 @@ final class TwoSimulatorCallTests: XCTestCase {
         }
     }
 
-    private func markReadyFile() throws -> URL {
-        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["SECURECOM_SMOKE_DIR"],
-                                 "Run both roles using scripts/simulator-smoke.sh")
-        return URL(fileURLWithPath: path).appendingPathComponent("mark-receiving")
-    }
-
-    @MainActor
-    private func expectIncomingPackets(in app: XCUIApplication, role: String) {
-        expect("Live", in: "call-audio-status", app: app, timeout: 20)
-        #if !DEBUG
-        XCTAssertFalse(app.buttons["capture-mark"].exists)
-        XCTAssertFalse(app.buttons["diagnostic-library"].exists)
-        XCTAssertFalse(app.buttons["full-trace"].exists)
-        let summary = app.buttons["room-access"]
-        expect("Collapsed", in: "room-access", app: app)
-        for _ in 0..<2 {
-            summary.tap()
-            expect("Expanded", in: "room-access", app: app)
-            XCTAssertTrue(app.staticTexts["ML-DSA-65 · Required"].exists)
-            XCTAssertTrue(app.staticTexts["P-256 ECDSA · Optional"].exists)
-            XCTAssertTrue(app.buttons["Hang Up"].isHittable)
-            summary.tap()
-            expect("Collapsed", in: "room-access", app: app)
-        }
-        expect("Live", in: "call-audio-status", app: app)
-        #else
-        let counter = app.descendants(matching: .any)["incoming-packets"].firstMatch
-        let needsScroll = !counter.exists
-        if needsScroll { app.swipeUp(velocity: .slow) }
-        defer { if needsScroll { app.swipeDown(velocity: .fast) } }
-        XCTAssertTrue(counter.waitForExistence(timeout: 5), "Missing \(role) packet counter")
-        let baseline = packetCount(counter)
-        XCTAssertGreaterThan(baseline, 0, "\(role) reported Live without incoming packets")
-        let increased = XCTNSPredicateExpectation(predicate: NSPredicate { element, _ in
-            guard let element = element as? XCUIElement, element.exists else { return false }
-            return self.packetCount(element) > baseline
-        }, object: counter)
-        XCTAssertEqual(XCTWaiter.wait(for: [increased], timeout: 12), .completed,
-                       "\(role) incoming packets did not advance beyond \(baseline)")
-        #endif
-    }
-
-    private func packetCount(_ element: XCUIElement) -> Int {
-        Int(element.value as? String ?? "") ?? 0
-    }
-
     @MainActor
     private func startApp(as name: String) -> XCUIApplication {
         continueAfterFailure = false
@@ -409,8 +522,19 @@ final class TwoSimulatorCallTests: XCTestCase {
         if managed {
             app.activate()
             expect(name,in:"enrolled-installation",app:app,timeout:15)
-            tap("capture-mark",in:app)
+            if managedRelease {
+                XCTAssertFalse(app.buttons["capture-mark"].exists)
+                XCTAssertFalse(app.buttons["diagnostic-library"].exists)
+            } else {
+                tap("capture-mark", in: app)
+            }
             return app
+        }
+        if let launch = ProcessInfo.processInfo.environment["SC_TICKET_LAUNCH"] {
+            app.launchArguments += ["--sc-managed", launch]
+        }
+        if ProcessInfo.processInfo.environment["SC_CALL_CASE"] == "large-end" {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         }
         if let run = ProcessInfo.processInfo.environment["SECURECOM_SMOKE_RUN"] {
             app.launchArguments += ["--sc-run", run, name == "John" ? "A" : "B"]
@@ -426,19 +550,35 @@ final class TwoSimulatorCallTests: XCTestCase {
     @MainActor
     private func assertRevoked(in app: XCUIApplication, timeout: TimeInterval = 12, final: Bool = true) {
         let revoked = app.descendants(matching: .any)["call-approvals-revoked"].firstMatch
+        reveal(revoked, in: app, towardTop: true, button: false)
         XCTAssertTrue(revoked.waitForExistence(timeout: timeout))
         expect("Locked", in: "room-access", app: app)
-        expect("Ended", in: "call-audio-status", app: app)
+        assertOff(app)
         guard final else { return }
         if managed {
-            tap("capture-mark",in:app)
+            if !managedRelease { tap("capture-mark", in: app) }
             let env = ProcessInfo.processInfo.environment
             let file = URL(fileURLWithPath:env["SECURECOM_SMOKE_DIR"]!).appending(path:env["SC_ROLE"]!+"-ended")
-            try? Data().write(to:file)
-            expect("Verified",in:"capture-result",app:app,timeout:45)
+            XCTAssertNoThrow(try Data().write(to: file, options: .atomic))
+            if managedRelease {
+                XCTAssertFalse(app.staticTexts["capture-result"].exists)
+            } else {
+                expect("Verified", in: "capture-result", app: app, timeout: 45)
+            }
         } else if ProcessInfo.processInfo.environment["SECURECOM_SMOKE_RUN"] != nil {
             tap("capture-mark", in: app)
-            stopPhoneLog(in: app)
+            if ProcessInfo.processInfo.environment["SC_CALL_CASE"] == "large-end" {
+                // The system toolbar exposes the glyph background as its
+                // accessibility frame. Exercise both edges of its tap target.
+                let stop = app.buttons["capture-stop-now"]
+                XCTAssertTrue(stop.isHittable)
+                XCTAssertNoThrow(try app.performAccessibilityAudit(for: [.hitRegion]))
+                let offset: CGFloat = ProcessInfo.processInfo.environment["SC_ROLE"] == "John" ? -21 : 21
+                stop.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    .withOffset(CGVector(dx: 0, dy: offset)).tap()
+            } else {
+                tap("capture-stop-now", in: app)
+            }
             expect("Saved", in: "capture-result", app: app)
         }
     }
@@ -453,8 +593,32 @@ final class TwoSimulatorCallTests: XCTestCase {
     }
 
     @MainActor
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication,
+                        towardTop: Bool = false, button: Bool = true, deadline: TimeInterval = .infinity) {
+        guard ProcessInfo.processInfo.environment["SC_CALL_CASE"] == "large-end" else { return }
+        // The developer form creates distant rows lazily at AX5. Move by
+        // less than a viewport to exercise the real scrolling path.
+        var up = towardTop
+        for step in 0..<12 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+            if element.exists {
+                if !button || element.isHittable { break }
+                up = element.frame.midY < app.frame.midY
+            } else if step == 5 { up.toggle() }
+            let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: up ? 0.30 : 0.75))
+            let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: up ? 0.75 : 0.30))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.12)
+        }
+        if button {
+            XCTAssertTrue(element.isHittable)
+            XCTAssertGreaterThanOrEqual(element.frame.height, 44, element.identifier)
+        }
+    }
+
+    @MainActor
     private func tap(_ title: String, in app: XCUIApplication) {
         let button = app.buttons[title]
+        reveal(button, in: app, towardTop: title == "capture-mark" || title == "end-call")
         XCTAssertTrue(button.waitForExistence(timeout: 12), "Expected the \(title) button")
         button.tap()
     }
@@ -463,8 +627,22 @@ final class TwoSimulatorCallTests: XCTestCase {
     private func expect(_ text: String, in identifier: String, app: XCUIApplication, timeout: TimeInterval = 12) {
         let element = app.descendants(matching: .any)[identifier].firstMatch
         let predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR value CONTAINS %@)", text, text)
-        let observation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [observation], timeout: timeout), .completed,
-                       "Expected \(identifier) to show \(text)")
+        let large = ProcessInfo.processInfo.environment["SC_CALL_CASE"] == "large-end"
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        repeat {
+            // The new heading can grow after approval and move a previously
+            // loaded status row out of the lazy form. Find it again within
+            // the same deadline while waiting for the actual value.
+            if large {
+                reveal(element, in: app, towardTop: identifier != "room-access", button: false, deadline: deadline)
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let observation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+            let result = XCTWaiter.wait(for: [observation], timeout: large ? min(1.5, remaining) : remaining)
+            if result == .completed { return }
+            if result != .timedOut { break }
+        } while large
+        XCTFail("Expected \(identifier) to show \(text)")
     }
 }

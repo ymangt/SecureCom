@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build pinned SDKs first, then trace only first-party Swift compilation.
+# Build the pinned protected SDK first, then trace only first-party Swift compilation.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 case ${1:-} in
@@ -25,46 +25,40 @@ esac
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 triple=arm64-apple-ios26.0
 
-build_sdk() {
-    local base="$work/$1" package="$work/$1/client-sdk-swift"
+base="$work/protected"
+if [[ "$stage" != sources ]]; then
+    package="$base/client-sdk-swift"
     mkdir -p "$package"
     cp -R Vendor/client-sdk-swift/{Package.swift,Sources} "$package/"
-    if [[ "$1" == protected ]]; then
-        patch -s -F0 -p1 -d "$package" < SecureMedia/RTC/livekit.patch
-        # Keep the pinned XCFrameworks for imports. Nothing links or runs here.
-        cp Vendor/client-sdk-swift/Package.swift "$package/"
-    fi
-    local project=SecureCom.xcodeproj
-    if [[ "$1" == protected ]]; then project=Vendor/ProtectedSDK/ProtectedSDK.xcodeproj; fi
-    cp "$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" "$package/"
+    patch -s -F0 -p1 -d "$package" < SecureMedia/RTC/livekit.patch
+    # Use pinned upstream types for analysis. The release check verifies
+    # actual private, patched binaries independently on an iOS 27 build.
+    cp Vendor/client-sdk-swift/Package.swift "$package/"
+    cp Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$package/"
     xcrun swift build --package-path "$package" --scratch-path "$base/build" \
         --build-system swiftbuild --force-resolved-versions --triple "$triple" \
         --sdk "$sdk" -c "$configuration" --target LiveKit
-}
-
-# Re-entering SwiftPM after CodeQL init can rebuild the entire Debug SDK.
-# Import its existing products directly, outside the repository's Xcode 27 project.
-compile_module() {
-    local name=$1 base="$work/$2" products maps
-    shift 2
-    products=$(find "$base/build" -type d -path "*/Products/$product-iphoneos/LiveKit.swiftmodule")
-    [[ -d "$products" ]] || { echo "Missing or ambiguous LiveKit module for $name" >&2; exit 1; }
-    products=${products%/*}
-    maps="${products%/Products/*}/Intermediates.noindex/GeneratedModuleMaps-iphoneos"
-    echo "Compiling $name ($configuration)"
-    xcrun swiftc -parse-as-library -module-name "$name" -target "$triple" -sdk "$sdk" \
-        -whole-module-optimization -I "$products" -F "$products" \
-        -Xcc "-fmodule-map-file=$maps/CLiveKitProto.modulemap" \
-        -Xcc "-fmodule-map-file=$maps/LKObjCHelpers.modulemap" \
-        "$@" -c -o "$base/$name.o"
-}
-
-if [[ "$stage" != sources ]]; then
-    build_sdk stock
-    if [[ "$configuration" == release ]]; then build_sdk protected; fi
     touch "$work/ready"
 fi
 if [[ "$stage" != dependencies ]]; then
+    # Re-entering SwiftPM after CodeQL init can rebuild the entire Debug SDK.
+    products=$(find "$base/build" -type d -path "*/Products/$product-iphoneos/LiveKit.swiftmodule")
+    [[ -d "$products" ]] || { echo "Missing or ambiguous LiveKit module" >&2; exit 1; }
+    products=${products%/*}
+    maps="${products%/Products/*}/Intermediates.noindex/GeneratedModuleMaps-iphoneos"
+    echo "Compiling SecureMedia ($configuration)"
+    xcrun swiftc -parse-as-library -module-name SecureMedia -target "$triple" -sdk "$sdk" \
+        -whole-module-optimization -I "$products" -F "$products" \
+        -Xcc "-fmodule-map-file=$maps/CLiveKitProto.modulemap" \
+        -Xcc "-fmodule-map-file=$maps/LKObjCHelpers.modulemap" \
+        -swift-version 6 -O -I "$PWD/SecureMedia/Native" -enable-library-evolution \
+        -emit-module -emit-module-path "$base/SecureMedia.swiftmodule" \
+        -emit-module-interface-path "$base/SecureMedia.swiftinterface" \
+        "$PWD"/SecureMedia/Approval/*.swift "$PWD"/SecureMedia/Session/*.swift -c -o "$base/SecureMedia.o"
+    # Match the imported public interface. App compilation receives no SDK
+    # module paths, native headers, test doubles or packaged binaries.
+    mkdir -p "$work/api"
+    cp "$base/SecureMedia.swiftinterface" "$work/api/"
     if [[ "$configuration" == debug ]]; then
         flags=(-Onone -D DEBUG -D SC_CONFIG_Debug -D SC_MODE_developer)
     else
@@ -76,10 +70,8 @@ if [[ "$stage" != dependencies ]]; then
         NonisolatedNonsendingByDefault; do
         flags+=(-enable-upcoming-feature "$feature")
     done
-    compile_module SecureCom stock -swift-version 5 -default-isolation MainActor \
-        "${flags[@]}" "$PWD"/SecureCom/*.swift
-    if [[ "$configuration" == release ]]; then
-        compile_module SecureMedia protected -swift-version 6 -O -I "$PWD/SecureMedia/Native" \
-            "$PWD"/SecureMedia/Approval/*.swift "$PWD"/SecureMedia/Session/*.swift
-    fi
+    echo "Compiling SecureCom ($configuration)"
+    xcrun swiftc -parse-as-library -module-name SecureCom -target "$triple" -sdk "$sdk" \
+        -whole-module-optimization -I "$work/api" -swift-version 5 -default-isolation MainActor \
+        "${flags[@]}" "$PWD"/SecureCom/*.swift -c -o "$work/SecureCom.o"
 fi

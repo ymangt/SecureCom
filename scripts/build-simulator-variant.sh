@@ -12,15 +12,12 @@ case "$1" in
   optimizedDeveloper) folder=OptimizedDeveloper ;;
   *) exit 64 ;;
 esac
+/usr/bin/python3 -B scripts/protected-app.py check >&2
 dd="$PWD/build/SimulatorBuild"
 products="$dd/$folder"
 mkdir -p "$products"
-# Share only resolved dependencies. A fresh checkout can fetch locked pins.
-args=(-project SecureCom.xcodeproj -scheme SecureCom -derivedDataPath "$products"
-      -clonedSourcePackagesDirPath "$dd/SourcePackages" -onlyUsePackageVersionsFromResolvedFile)
-if [[ ! -f "$dd/SourcePackages/workspace-state.json" ]]; then
-  /usr/bin/xcodebuild "${args[@]}" -resolvePackageDependencies > "$dd/resolve.log" 2>&1
-fi
+# The app graph is local. Only the separate protected SDK host resolves sources.
+args=(-project SecureCom.xcodeproj -scheme SecureCom -derivedDataPath "$products")
 /usr/bin/xcodebuild "${args[@]}" -configuration "$config" \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -disableAutomaticPackageResolution -skipPackageUpdates ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \

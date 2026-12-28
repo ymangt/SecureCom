@@ -36,6 +36,7 @@ enum IdentityError: LocalizedError, Equatable {
 
 @MainActor
 protocol CallIdentity {
+    func pairingIdentity() throws -> PeerIdentity?
     func checkEligibility() throws
     func enrollment() throws -> Enrollment?
     func save(_ enrollment: Enrollment) throws
@@ -401,10 +402,15 @@ struct DeviceIdentity: CallIdentity {
         let started = ContinuousClock.now
         defer { record("Face ID wait", started.duration(to: .now)) }
         do {
-            let confirmed = try await context.evaluatePolicy(
-                .deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "Approve this SecureCom call."
-            )
+            let confirmed = try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await context.evaluatePolicy(
+                    .deviceOwnerAuthenticationWithBiometrics,
+                    localizedReason: "Approve this SecureCom call."
+                )
+            } onCancel: {
+                context.invalidate()
+            }
             #if DEBUG || SC_CAPTURE
             Diagnostics.current?.record(.face, confirmed ? .success : .canceled)
             #endif

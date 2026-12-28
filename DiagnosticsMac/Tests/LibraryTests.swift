@@ -189,7 +189,17 @@ final class LibraryTests: XCTestCase {
     let historic = try await Evidence.read(URL(fileURLWithPath: old))
     XCTAssertEqual(historic.rows.count, 945)
     XCTAssertEqual(historic.sections.count, 1)
-    let latest = try XCTUnwrap(session.library.runs.first { $0.latest?.calls == 1 })
+    // A newer standard run can have the same call count but only service
+    // events. Select by the capture contract before checking the rows.
+    let calls = session.library.runs.filter { $0.latest?.calls == 1 }
+    if let external = calls.first(where: { $0.latest?.coverage == "external" }) {
+      let revision = try XCTUnwrap(external.latest)
+      let service = try await Evidence.read(
+        external.url.appending(path: revision.out), digest: revision.digest)
+      XCTAssertEqual(Set(service.rows.map(\.source)), Set(["N"]))
+      XCTAssertTrue(service.rows.contains { $0.kind == "approved" })
+    }
+    let latest = try XCTUnwrap(calls.first { $0.latest?.coverage == "complete" })
     let revision = try XCTUnwrap(latest.latest)
     let report = try await Evidence.read(
       latest.url.appending(path: revision.out), digest: revision.digest)

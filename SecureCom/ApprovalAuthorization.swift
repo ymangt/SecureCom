@@ -22,13 +22,13 @@ final class ApprovalAuthorization {
 
     /// Values from the frozen call and the protected owner. Never populate
     /// these from a challenge reply or from the network request being checked.
-    struct Prepared {
+    nonisolated struct Prepared: Sendable {
         let callID: String
         let publicKey: Data
         let payload: String
     }
 
-    struct Submission {
+    nonisolated struct Submission: Sendable {
         let challenge: V3Challenge
         let signatures: ApprovalSignatures
         let envelope: Data

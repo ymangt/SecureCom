@@ -18,6 +18,10 @@ nonisolated final class V3Transport: Sendable {
         let reply: V3Reply
         let started: ContinuousClock.Instant
         let version: String?
+        #if DEBUG || SC_CAPTURE
+        var requestAlias: String?
+        var recordingEpoch: String?
+        #endif
     }
 
     private let profile: CallDeployment
@@ -25,6 +29,10 @@ nonisolated final class V3Transport: Sendable {
     private let control: URLSession
     private let relay: URLSession
     private let bearer: String
+    #if DEBUG || SC_CAPTURE
+    private let person: Person
+    private let enrollmentOrigin: URL
+    #endif
 
     @MainActor init(profile: CallDeployment, enrollment: Enrollment) throws {
         guard profile.matches(approval: enrollment.server.absoluteString, media: profile.media),
@@ -41,6 +49,10 @@ nonisolated final class V3Transport: Sendable {
         self.profile = profile
         self.origin = origin
         bearer = token
+        #if DEBUG || SC_CAPTURE
+        person = enrollment.person
+        enrollmentOrigin = enrollment.server
+        #endif
         // A blocked pull and an in-flight push must leave capacity for
         // state, End, presence and change notifications on the same origin.
         control = Self.session(connections: 6)
@@ -99,19 +111,41 @@ nonisolated final class V3Transport: Sendable {
 
     @concurrent func send(_ route: V3Request) async throws -> Observation {
         try Task.checkCancellation()
-        let request = try request(route)
+        let original = try request(route)
+        #if DEBUG || SC_CAPTURE
+        let (request, evidence) = await ServiceExchange.begin(original, route: route, origin: enrollmentOrigin)
+        #else
+        let request = original
+        #endif
         let session = switch route {
         case .relayPull, .relayPush: relay
         default: control
         }
         let started = ContinuousClock.now
-        let (data, response) = try await receive(request, on: session, status: 200)
-        let reply = try route.decode(data, profile: profile)
-        let version: String?
-        if case .view = reply {
-            version = try response.value(forHTTPHeaderField: "X-SC-Version").map(V3Codec.uuid)
-        } else { version = nil }
-        return Observation(reply: reply, started: started, version: version)
+        do {
+            let (data, response) = try await receive(request, on: session, status: 200)
+            let reply = try route.decode(data, profile: profile)
+            let version: String?
+            if case .view = reply {
+                version = try response.value(forHTTPHeaderField: "X-SC-Version").map(V3Codec.uuid)
+            } else { version = nil }
+            #if DEBUG || SC_CAPTURE
+            var observation = Observation(reply: reply, started: started, version: version)
+            if let evidence {
+                observation.requestAlias = evidence.alias
+                observation.recordingEpoch = evidence.log.epoch
+                await evidence.received(reply, bytes: data.count, person: person)
+            }
+            return observation
+            #else
+            return Observation(reply: reply, started: started, version: version)
+            #endif
+        } catch {
+            #if DEBUG || SC_CAPTURE
+            await evidence?.failed(error)
+            #endif
+            throw error
+        }
     }
 
     @concurrent func wait(_ watch: Watch) async throws {
@@ -162,3 +196,56 @@ nonisolated final class V3Transport: Sendable {
         }
     }
 }
+
+#if DEBUG || SC_CAPTURE
+/// Link only call traffic, never a setup code, bearer, directory or reply
+/// body. Hold the original recorder across the await, even if the run changes.
+@MainActor
+private struct ServiceExchange {
+    let log: Diagnostics
+    let alias: String
+    let endpoint: Endpoint
+    let call: String?
+
+    static func begin(_ original: URLRequest, route: V3Request, origin: URL) -> (URLRequest, Self?) {
+        guard let log = Diagnostics.current, let endpoint = Endpoint(rawValue: route.path),
+              route.path != "directory" else { return (original, nil) }
+        var request = original
+        guard let alias = log.link(&request, server: origin) else { return (original, nil) }
+        let evidence = Self(log: log, alias: alias, endpoint: endpoint, call: route.callID)
+        log.record(.send, call: route.callID) {
+            $0.req = alias
+            $0.route = endpoint
+            $0.bytes = request.httpBody?.count
+        }
+        return (request, evidence)
+    }
+
+    func received(_ reply: V3Reply, bytes: Int, person: Person) {
+        guard Diagnostics.current === log else { return }
+        let view: V3View? = if case .view(let view) = reply { view } else { nil }
+        log.record(.response, .success, call: view?.state.callID ?? call) {
+            $0.req = alias
+            $0.route = endpoint
+            $0.status = 200
+            $0.bytes = bytes
+        }
+        if let view {
+            log.record(.decoded, call: view.state.callID) {
+                $0.req = alias
+                $0.route = endpoint
+                $0.state(view.state, person: person)
+            }
+        }
+    }
+
+    func failed(_ error: Error) {
+        guard Diagnostics.current === log else { return }
+        log.record(.transport, Diagnostics.error(error), call: call) {
+            $0.req = alias
+            $0.route = endpoint
+            if case V3Error.response(let status, _) = error, (100...599).contains(status) { $0.status = status }
+        }
+    }
+}
+#endif

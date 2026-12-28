@@ -13,10 +13,11 @@
   "packages": [
     {
       "kind": "local",
-      "path": "Vendor/client-sdk-swift",
+      "path": "Vendor/ProtectedApp",
     },
   ],
   "files": [
+    { "kind": "folder", "path": "Vendor/ProtectedApp/Distribution/Notices", "target-membership": [ "SecureCom" ] },
     { "kind": "folder", "path": "SecureCom", "target-membership": [ "SecureCom" ] },
     { "kind": "folder", "path": "SecureComTests", "target-membership": [ "SecureComTests" ] },
     { "kind": "folder", "path": "SecureMedia/Approval", "target-membership": [ "PeerTLSInteropTests" ] },
@@ -42,7 +43,7 @@
       "product": "Products/SecureCom.app",
       "product-type": "application",
       "dependencies": [
-        { "kind": "package", "package": "client-sdk-swift", "product-name": "LiveKit" },
+        { "kind": "package", "package": "ProtectedApp", "product-name": "ProtectedApp" },
       ],
       "build-phases": [
         "compile-sources",
@@ -51,8 +52,8 @@
       ],
       "package-product-members": [
         {
-          "package": "client-sdk-swift",
-          "product-name": "LiveKit",
+          "package": "ProtectedApp",
+          "product-name": "ProtectedApp",
           "build-phase": { "build-phase": "frameworks" },
         },
       ],
@@ -79,6 +80,7 @@
         "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad": "UIInterfaceOrientationPortrait",
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone": "UIInterfaceOrientationPortrait",
+        "OTHER_LDFLAGS": "$(inherited) -Wl,-dead_strip_dylibs",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
           "@executable_path/Frameworks",
@@ -241,6 +243,7 @@
     "MTL_FAST_MATH": "YES",
     "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
     "SDKROOT": "iphoneos",
+    "ARCHS[sdk=iphonesimulator*]": "arm64",
     "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG $(inherited)",
     "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
     "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
