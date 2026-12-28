@@ -14,6 +14,7 @@ nonisolated enum RunEventKind: String, Codable {
     case callReady, pauseTrigger, watch, readiness, prepare, roomInit, firstProgress, stopInput, peerPause, peerResume, engineWait, engineSwitch, firstPackets, transmitCutoff
     case audioIntent, permission, connect, input, publish, sample, incoming, outgoing, reconnect, disconnected
     case suspend, worker, disconnect, engine, stopped, routeChange, interruption, path
+    case approvalSubmission, authorityResult, recordVerification, handshake, bilateralAccept, attemptCanceled, audioOff
 }
 
 nonisolated enum Cause: String, Codable {
@@ -27,11 +28,11 @@ nonisolated enum Cause: String, Codable {
 }
 
 nonisolated enum Endpoint: String, Codable {
-    case calibrate, register, call, challenge, approve, token, hangup, state, other
+    case calibrate, register, call, challenge, approve, approvalRecord, relayPush, relayPull, token, hangup, state, other
 }
 
 nonisolated struct RunEvent: Codable, Sendable {
-    var v = 1
+    var v = 2
     let run, source, epoch: String
     let seq, wall: Int
     let ms: Double
@@ -53,7 +54,7 @@ nonisolated struct RunEvent: Codable, Sendable {
 
 extension RunEvent {
     nonisolated var valid: Bool {
-        guard v == 1, seq > 0, seq <= 9007199254740991, wall > 0, wall <= 9007199254740991,
+        guard (v == 1 || v == 2), seq > 0, seq <= 9007199254740991, wall > 0, wall <= 9007199254740991,
               ms.isFinite, ms >= 0, ms <= 9007199254740991, run.scHex(), epoch.scHex(),
               ["A","B"].contains(source), [call,req,challenge,appliedRequest].allSatisfy({ $0?.scHex(24) != false }),
               [op, deadline, status, bytes, count, generation, revision, attempt, drops, mark, track, streams, slot]
@@ -62,6 +63,9 @@ extension RunEvent {
               [sampleUs,durationMs].allSatisfy({ ($0 ?? 0).isFinite && ($0 ?? 0) >= 0 && ($0 ?? 0) <= 9007199254740991 }),
               status.map({ (100...599).contains($0) }) != false, slot.map({ [1,2].contains($0) }) != false
         else { return false }
+        if v == 1, route == .approvalRecord || route == .relayPush || route == .relayPull { return false }
+        if v == 2, route == .register { return false }
+        if let verdict = validAttempt { return verdict }
         if kind == .begin {
             return build?.scHex(64) == true && imageUUID?.scHex() != false
                 && (version == nil || version?.range(of:#"^[0-9]{1,5}(\.[0-9]{1,5}){0,3}$"#, options:.regularExpression) != nil) && ["simulator","phone"].contains(mode ?? "")
@@ -69,6 +73,34 @@ extension RunEvent {
         }
         return imageUUID == nil && version == nil && build == nil && os == nil && mode == nil && (kind != .end || drops != nil)
             && (kind != .send || (req != nil && route != nil)) && (kind != .marker || (mark ?? 0) > 0)
+    }
+
+    // New attempt observations have a narrower vocabulary than the older UI
+    // events. A successful handshake does not imply bilateral acceptance.
+    private nonisolated var validAttempt: Bool? {
+        let permitted: [Cause]
+        switch kind {
+        case .approvalSubmission: permitted = [.submitted, .failure]
+        case .authorityResult: permitted = [.confirmed, .denied, .unknown, .expired]
+        case .recordVerification: permitted = [.success, .failure]
+        case .handshake: permitted = [.started, .confirmed, .failure]
+        case .bilateralAccept: permitted = [.success]
+        case .attemptCanceled: permitted = [.canceled, .expired, .timeout, .failure]
+        case .audioOff: permitted = [.confirmed]
+        default: return nil
+        }
+        guard v == 2, let reason, permitted.contains(reason), (op ?? 0) > 0, call != nil,
+              route == nil, req == nil, challenge == nil, appliedRequest == nil, status == nil,
+              bytes == nil, count == nil, generation == nil, revision == nil, attempt == nil,
+              drops == nil, mark == nil, track == nil, streams == nil, packets == nil, sampleUs == nil,
+              durationMs == nil, granted == nil, ended == nil, removal == nil, closure == nil,
+              fresh == nil, intent == nil, input == nil, local == nil, peer == nil,
+              required == nil, optional == nil, peerRequired == nil, peerOptional == nil, termination == nil,
+              build == nil, os == nil, mode == nil, imageUUID == nil, version == nil,
+              (kind == .recordVerification) == (slot != nil),
+              deadline == nil || kind == .attemptCanceled else { return false }
+        if kind == .audioOff { return mic == false && live == false && running == false }
+        return mic == nil && live == nil && running == nil
     }
 
     mutating func state(_ value: CallState, person: Person?) {
@@ -297,7 +329,8 @@ final class Diagnostics {
     }
 
     func link(_ request: inout URLRequest, server: URL? = nil) -> String? {
-        guard !closing, !finished else { return nil }
+        guard !closing, !finished, let path = request.url?.lastPathComponent,
+              path != "register", path != "directory" else { return nil }
         let observationID = Self.makeDiagnosticID()
         var allowed = approvedServer != nil && approvedServer == server
         #if targetEnvironment(simulator)

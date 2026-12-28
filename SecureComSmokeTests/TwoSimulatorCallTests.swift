@@ -1,12 +1,42 @@
 import XCTest
 
 final class TwoSimulatorCallTests: XCTestCase {
+    private var requiresFreshSetup: Bool {
+        ProcessInfo.processInfo.environment["SC_EXPECT_FRESH_SETUP"] == "1"
+    }
+
     // Disposable fixtures only. The setup code stays in the private fixture and never enters launch arguments.
     @MainActor
     func testEnrollDisposable() throws {
         let env = ProcessInfo.processInfo.environment
         guard let dir = env["SC_FIXTURE"], let role = env["SC_ROLE"] else { throw XCTSkip("Disposable enrollment only") }
         try enroll(directory: dir, role: role, port: 18787)
+    }
+
+    @MainActor
+    func testIncompatibleServiceKeepsAudioOff() throws {
+        #if targetEnvironment(simulator)
+        let env = ProcessInfo.processInfo.environment
+        guard env["SC_EXPECT_UPGRADE"] == "1", let role = env["SC_ROLE"],
+              ["John", "Mark"].contains(role) else { throw XCTSkip("Disposable version mismatch only") }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let warning = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == %@ AND label CONTAINS %@",
+                        "connection-issue", "Update both apps and the approval server.")
+        ).firstMatch
+        XCTAssertTrue(warning.waitForExistence(timeout: 12))
+        // Neither layout shows actions before the first valid state.
+        let peer = role == "John" ? "Mark" : "John"
+        XCTAssertFalse(app.buttons["start-call"].exists)
+        XCTAssertFalse(app.buttons["Start call with \(peer)"].exists)
+        for title in ["Approve", "Join Audio", "Retry Audio", "End call"] {
+            XCTAssertFalse(app.buttons[title].exists)
+        }
+        #else
+        throw XCTSkip("Simulator only")
+        #endif
     }
 
     // Explicit opt-in only. Read the selected simulator profile's setup code
@@ -31,9 +61,12 @@ final class TwoSimulatorCallTests: XCTestCase {
         app.launch()
         let field = app.secureTextFields["setup-code"]
         guard field.waitForExistence(timeout:6) else {
+            XCTAssertFalse(app.textFields["setup-code"].exists)
+            guard !requiresFreshSetup else { return XCTFail("Fresh enrollment needs a secure setup field") }
             expect(role,in:"enrolled-installation",app:app)
             return
         }
+        XCTAssertFalse(app.textFields["setup-code"].exists)
         if role == "Mark" { app.buttons["Mark"].tap() }
         let url = app.textFields["Approval server"]
         let origin = "http://127.0.0.1:\(port)"
@@ -68,7 +101,17 @@ final class TwoSimulatorCallTests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         let field = app.secureTextFields["setup-code"]
-        guard field.waitForExistence(timeout: 5) else { throw XCTSkip("Requires an unenrolled simulator") }
+        guard field.waitForExistence(timeout: 5) else {
+            XCTAssertFalse(app.textFields["setup-code"].exists)
+            let enrolled = app.descendants(matching: .any)["enrolled-installation"].firstMatch
+            if !requiresFreshSetup, enrolled.exists,
+               ["John", "Mark"].contains(where: { enrolled.label.contains($0) }) {
+                throw XCTSkip("Shared simulator already enrolled")
+            }
+            return XCTFail("Expected secure setup input on an unenrolled simulator")
+        }
+        if requiresFreshSetup { print("Running designated fresh setup checks") }
+        XCTAssertFalse(app.textFields["setup-code"].exists)
         XCTAssertTrue(app.buttons["Mark"].exists)
         XCTAssertTrue(app.textFields["Approval server"].exists)
         XCTAssertFalse(app.buttons["Complete Setup"].isEnabled)
@@ -84,15 +127,25 @@ final class TwoSimulatorCallTests: XCTestCase {
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
         XCTAssertTrue(app.staticTexts["signing-requirements"].waitForExistence(timeout: 5))
-        for control in [field, app.buttons["Complete Setup"]] {
+        let complete = app.buttons["Complete Setup"]
+        for control in [app.textFields["Approval server"], field, complete] {
             for _ in 0..<12 {
-                if control.exists && control.isHittable { break }
-                app.swipeUp()
+                if control.exists, app.frame.intersection(control.frame).height >= 44,
+                   !control.isEnabled || control.isHittable { break }
+                let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+                from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.15)
             }
             XCTAssertTrue(control.exists)
-            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            let visible = app.frame.intersection(control.frame)
+            XCTAssertGreaterThanOrEqual(visible.height, 44)
+            XCTAssertGreaterThanOrEqual(visible.width, 44)
+            if control.isEnabled { XCTAssertTrue(control.isHittable) }
         }
-        XCTAssertFalse(app.buttons["Complete Setup"].isEnabled)
+        XCTAssertTrue(field.isEnabled)
+        XCTAssertTrue(app.textFields["Approval server"].isEnabled)
+        XCTAssertFalse(complete.isEnabled)
+        XCTAssertFalse(app.textFields["setup-code"].exists)
         #else
         throw XCTSkip("Debug simulator setup only")
         #endif

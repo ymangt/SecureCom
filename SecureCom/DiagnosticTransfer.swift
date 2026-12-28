@@ -220,7 +220,7 @@
         try Task.checkCancellation()
         let row = try decoder.decode(RunEvent.self, from: line)
         guard row.run == ticket.run, row.epoch == ticket.epoch, row.source == ticket.source,
-          row.seq > (last?.seq ?? 0), row.ms >= (last?.ms ?? 0), last?.kind != .end,
+          row.v == (last?.v ?? row.v), row.seq > (last?.seq ?? 0), row.ms >= (last?.ms ?? 0), last?.kind != .end,
           row.valid, line.count < 2048, !line.contains(92), row.kind != .begin || last == nil,
           let object = try JSONSerialization.jsonObject(with: line) as? NSDictionary,
           object.isEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(row))),

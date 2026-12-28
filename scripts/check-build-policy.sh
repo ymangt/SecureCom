@@ -30,7 +30,11 @@ check "${sim[@]}" reject -D SC_CONFIG_Release -D SC_MODE_instrumented -D SC_CAPT
 check "${sim[@]}" reject -D SC_CONFIG_Release -D SC_MODE_optimizedDeveloper -D SC_CAPTURE
 check "${sim[@]}" reject -D SC_CONFIG_Release -D SC_MODE_unknown
 check "${sim[@]}" reject -D SC_CAPTURE
-if SC_TEST_FLAGS='-D SC_CAPTURE' bash scripts/build-simulator-variant.sh standard; then
-    echo 'Legacy compiler flags were accepted' >&2
+status=0
+SC_TEST_FLAGS='-D SC_CAPTURE' bash scripts/build-simulator-variant.sh standard >"$work/legacy" 2>&1 || status=$?
+if [[ $status != 64 || $(cat "$work/legacy") != 'Expected one variant and no SC_TEST_FLAGS.' ]]; then
+    cat "$work/legacy" >&2
+    echo "Expected the legacy flag preflight rejection (64), got $status" >&2
     exit 1
 fi
+echo "Rejected legacy SC_TEST_FLAGS at preflight (64)"

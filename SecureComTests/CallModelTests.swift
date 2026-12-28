@@ -501,6 +501,52 @@ final class CallModelTests: XCTestCase {
     }
 
     @MainActor
+    func testAttemptEvidenceIsTypedAndSetupIsNotAnExchange() async throws {
+        let id = String(repeating: "a", count: 32)
+        let alias = String(id.prefix(24))
+        func decode(_ fields: [String: Any]) -> Bool {
+            var object: [String: Any] = ["v": 2, "source": "A", "run": id, "epoch": id,
+                "wall": 1, "ms": 1, "seq": 1, "op": 1, "call": alias]
+            object.merge(fields) { _, new in new }
+            guard let data = try? JSONSerialization.data(withJSONObject: object),
+                  let row = try? JSONDecoder().decode(RunEvent.self, from: data) else { return false }
+            return row.valid
+        }
+        let results: [[String: Any]] = [
+            ["kind":"approvalSubmission", "reason":"submitted"],
+            ["kind":"authorityResult", "reason":"confirmed"],
+            ["kind":"recordVerification", "reason":"success", "slot":2],
+            ["kind":"handshake", "reason":"started"],
+            ["kind":"bilateralAccept", "reason":"success"],
+            ["kind":"attemptCanceled", "reason":"expired", "deadline":1000],
+            ["kind":"audioOff", "reason":"confirmed", "mic":false, "live":false, "running":false],
+        ]
+        for row in results {
+            XCTAssertTrue(decode(row))
+            for change: [String:Any] in [["v":1], ["v":3], ["source":"N"], ["op":0], ["call":id],
+                                         ["kind":"relay"], ["kind":"unknownKind"], ["reason":"storage"],
+                                         ["req":alias], ["packets":42], ["mic":true]] {
+                XCTAssertFalse(decode(row.merging(change) { _, new in new }))
+            }
+        }
+        XCTAssertFalse(decode(["kind":"recordVerification", "reason":"success"]))
+        XCTAssertFalse(decode(["kind":"audioOff", "reason":"confirmed"]))
+        XCTAssertTrue(decode(["v":1, "kind":"send", "route":"register", "req":alias]))
+        XCTAssertFalse(decode(["kind":"send", "route":"register", "req":alias]))
+        XCTAssertTrue(decode(["kind":"send", "route":"relayPush", "req":alias]))
+        XCTAssertFalse(decode(["v":1, "kind":"send", "route":"relayPush", "req":alias]))
+        let events = try await captured {
+            let fixture = try CallFixture(enrolled: false)
+            defer { fixture.clear() }
+            fixture.model.serverAddress = "http://127.0.0.1:8787"
+            fixture.model.code = "first"
+            await fixture.model.register()
+            XCTAssertEqual(fixture.backend.registrations.count, 1)
+        }
+        XCTAssertTrue(events.allSatisfy { $0["v"] as? Int == 2 && $0["route"] as? String != "register" })
+    }
+
+    @MainActor
     func testEvidenceSurvivesLostApprovalAndStalePollWithoutChangingTrace() async throws {
         let events = try await captured {
             let fixture = try CallFixture()
@@ -631,8 +677,9 @@ final class CallModelTests: XCTestCase {
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let server = try XCTUnwrap(URL(string: "https://approval.example.test:8788"))
-        let run = String(repeating: "a", count: 32)
+        let run = "00112233445566778899aabbccddeeff"
         let log = try XCTUnwrap(Diagnostics(run: run, source: "A", server: server, directory: directory))
+        XCTAssertEqual(log.alias("ffeeddccbbaa99887766554433221100"), "3c0eac5435221c47278d1c3a")
         var first = URLRequest(url: server)
         first.setValue("Bearer test-only", forHTTPHeaderField: "Authorization")
         var second = URLRequest(url: server)
@@ -1116,9 +1163,11 @@ final class CallModelTests: XCTestCase {
         XCTAssertTrue(model.active)
         XCTAssertEqual(model.state.callID, "next")
         XCTAssertNil(model.message)
+        #if DEBUG || SC_DEVELOPER_UI
         let count = model.trace.entries.count
         fixture.audio.trace?(attempt, "Audio disconnected", .incomingAudio)
         XCTAssertEqual(model.trace.entries.count, count)
+        #endif
     }
 
     @MainActor
@@ -1184,20 +1233,26 @@ final class CallModelTests: XCTestCase {
         backend.localApproved = false
         backend.rejectApproval = true
         await model.refresh()
+        #if DEBUG || SC_DEVELOPER_UI
         var traceCount = 0
+        #endif
         backend.beforeApprovalResponse = {
             backend.callID = "replacement"
             model.sceneChanged(.inactive)
             model.sceneChanged(.active)
             await model.refresh()
+            #if DEBUG || SC_DEVELOPER_UI
             traceCount = model.trace.entries.count
+            #endif
         }
         await model.approve()
         XCTAssertEqual(backend.approvalRequests, 1)
         XCTAssertEqual(model.state.callID, "replacement")
         XCTAssertNil(model.message)
         XCTAssertNil(model.audioAttempt)
+        #if DEBUG || SC_DEVELOPER_UI
         XCTAssertEqual(model.trace.entries.count, traceCount)
+        #endif
     }
 
     @MainActor
@@ -2079,11 +2134,14 @@ final class CallModelTests: XCTestCase {
         backend.rejectionDetail = "ML-DSA-65 signature rejected\nprivate-fixture-value"
         await model.approve()
         XCTAssertEqual(model.message, "The approval service did not accept the request.")
+        #if DEBUG || SC_DEVELOPER_UI
         XCTAssertFalse((model.trace.entries + model.trace.recentEntries).contains {
             $0.detail.contains("private-fixture-value")
         })
+        #endif
     }
 
+    #if DEBUG || SC_DEVELOPER_UI
     @MainActor
     func testTraceHistoryBoundRetryRevocationAndNewCall() async throws {
         let fixture = try CallFixture()
@@ -2117,6 +2175,7 @@ final class CallModelTests: XCTestCase {
         XCTAssertTrue(trace.entries.isEmpty)
         XCTAssertTrue(trace.recentEntries.isEmpty)
     }
+    #endif
 
     @MainActor
     func testUnresolvedApprovalFailureSurvivesPollAndOutageButNotAnotherCall() async throws {
@@ -2281,15 +2340,22 @@ final class CallModelTests: XCTestCase {
         XCTAssertNil(call.liveAttempt)
         await model.refresh()
         XCTAssertNil(fixture.backend.lastStateAudioCall, "A pending restore must not renew the audio lease")
-        let events = try await captured {
+        func resume() async throws {
             room.resume()
             try await waitUntil { model.callConnected }
+            #if DEBUG
             model.recordAudioRender()
+            #endif
         }
+        #if DEBUG
+        let events = try await captured(resume)
         let resumed = try XCTUnwrap(events.firstIndex { $0["kind"] as? String == "peerResume" })
         let afterResume = events.dropFirst(resumed + 1)
         XCTAssertFalse(afterResume.contains { $0["mic"] as? Bool == false })
         XCTAssertTrue(afterResume.contains { $0["kind"] as? String == "render" && $0["mic"] as? Bool == true })
+        #else
+        try await resume()
+        #endif
         await model.refresh()
         XCTAssertEqual(fixture.backend.lastStateAudioCall, attempt.callID)
         XCTAssertEqual(call.microphone, .published)
@@ -2314,7 +2380,7 @@ final class CallModelTests: XCTestCase {
 
     @MainActor
     func testHangupDuringAutomaticRestorationOverridesActivation() async throws {
-        let events = try await captured {
+        func exerciseRestoration() async throws {
             let room = AudioRoomStub()
             let audio = CallAudio { room }
             let fixture = try CallFixture(client: audio)
@@ -2333,14 +2399,18 @@ final class CallModelTests: XCTestCase {
             XCTAssertEqual(call.microphoneAnnouncement, "Starting microphone…")
             XCTAssertEqual(model.audioActionStatus, "Starting…")
             XCTAssertNil(call.liveAttempt)
+            #if DEBUG
             model.recordAudioRender()
+            #endif
             room.resume()
             try await waitUntil { model.currentAudio?.receivedPackets == 10 }
             room.peerPresent = false
             room.signals.wake()
             try await waitUntil { model.currentAudio?.paused == true }
             XCTAssertEqual(call.microphone, .off)
+            #if DEBUG
             model.recordAudioRender()
+            #endif
             room.pauseAt = .publish
             room.peerPresent = true
             room.signals.wake()
@@ -2353,7 +2423,9 @@ final class CallModelTests: XCTestCase {
             try await waitUntil { room.paused }
             XCTAssertTrue(room.capturing)
             XCTAssertEqual(call.microphone, .pending("Restoring microphone…"))
+            #if DEBUG
             model.recordAudioRender()
+            #endif
             await model.endCall()
             try await waitUntil { room.inputBlocked }
             XCTAssertFalse(room.capturing)
@@ -2367,10 +2439,15 @@ final class CallModelTests: XCTestCase {
             XCTAssertEqual(room.publications, 2)
             XCTAssertEqual(fixture.backend.tokenRequests, 1)
         }
+        #if DEBUG
+        let events = try await captured(exerciseRestoration)
         let renders = events.filter { $0["kind"] as? String == "render" }
         XCTAssertEqual(renders.compactMap { $0["reason"] as? String }, ["started", "automatic"])
         XCTAssertEqual(renders.compactMap { $0["mic"] as? Bool }, [false])
         XCTAssertFalse(events.contains { $0["kind"] as? String == "peerResume" })
+        #else
+        try await exerciseRestoration()
+        #endif
     }
 
     @MainActor
@@ -2928,6 +3005,7 @@ private final class ApprovalServiceStub {
                 body = state
             }
         case "register":
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-SC-Observation"))
             let registration = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
             registrations.append(registration)
             let pending = beforeRegistrationResponse

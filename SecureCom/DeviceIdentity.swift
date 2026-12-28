@@ -34,11 +34,6 @@ enum IdentityError: LocalizedError, Equatable {
     }
 }
 
-struct ApprovalSignatures {
-    let mlDsa: Data
-    let ecdsa: Data?
-}
-
 @MainActor
 protocol CallIdentity {
     func checkEligibility() throws
@@ -94,7 +89,7 @@ struct DeviceIdentity: CallIdentity {
         self.service = service
     }
 
-    private func installationID() throws -> String {
+    private func existingInstallationID() throws -> String? {
         if let existing = defaults.string(forKey: "installation.id") {
             guard UUID(uuidString: existing) != nil else { throw IdentityError.invalidBinding }
             return existing
@@ -102,52 +97,95 @@ struct DeviceIdentity: CallIdentity {
         // Never silently adopt or orphan items left by an earlier installation.
         guard defaults.object(forKey: "installation.id") == nil,
               !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
-        let query = [kSecClass as String: kSecClassGenericPassword as String,
-                     kSecAttrService as String: service]
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecUseAuthenticationContext as String: context]
         switch SecItemCopyMatching(query as CFDictionary, nil) {
-        case errSecItemNotFound: break
+        case errSecItemNotFound: return nil
         case errSecSuccess: throw IdentityError.invalidBinding
         default: throw IdentityError.storage
         }
+    }
+
+    private func installationID() throws -> String {
+        if let id = try existingInstallationID() { return id }
         let id = UUID().uuidString
         defaults.set(id, forKey: "installation.id")
         return id
     }
 
     func enrollment() throws -> Enrollment? {
-        guard let data = try read("approval-v2-session") else {
-            guard !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
-            // A pending registration can retry with the original key and session.
-            if let pending = try read("approval-v2-registration") {
-                _ = try registration(pending)
-                try checkRequiredKey()
-            }
-            return nil
-        }
-        guard let stored = try? JSONDecoder().decode(Enrollment.self, from: data),
-              !stored.session.isEmpty, CallModel.allowedServer(stored.server) else {
-            throw IdentityError.invalidBinding
-        }
-        if let pending = try read("approval-v2-registration") {
-            // A completed legacy enrollment already contains the origin and participant.
-            if pending.count == 64 {
-                guard try validatedSession(pending) == stored.session else { throw IdentityError.invalidBinding }
-            } else {
-                try match(pending, stored)
-            }
-        }
-        try checkRequiredKey()
+        guard let (stored, _) = try loadEnrollment(installation: installationID(), readItem: read) else { return nil }
         defaults.set(true, forKey: savedEnrollmentKey)
         return stored
     }
 
-    private func checkRequiredKey() throws {
-        guard let key = try read(mlDsaAccount), !key.isEmpty else { throw IdentityError.keyUnavailable }
+    /// Never provision, prompt, log, or repair markers during peer comparison.
+    /// The registration secret stays inside the enrollment layer.
+    func pairingIdentity() throws -> PeerIdentity? {
+        guard let installation = try existingInstallationID() else { return nil }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        func lookup(_ name: String) throws -> Data? {
+            let attributes = query(name, installation: installation)
+            return try Self.readItem(attributes, context: context)
+        }
+        guard let (stored, key) = try loadEnrollment(installation: installation, readItem: lookup) else { return nil }
+        let raw: Data
+        do {
+            #if targetEnvironment(simulator)
+            raw = try MLDSA65.PrivateKey(seedRepresentation: key, publicKey: nil).publicKey.rawRepresentation
+            #else
+            raw = try SecureEnclave.MLDSA65.PrivateKey(
+                dataRepresentation: key, authenticationContext: context
+            ).publicKey.rawRepresentation
+            #endif
+        } catch is LAError {
+            throw IdentityError.storage
+        } catch {
+            throw IdentityError.keyUnavailable
+        }
+        return PeerIdentity(installation: installation, person: stored.person,
+                            origin: stored.server.absoluteString, publicKey: raw)
+    }
+
+    private func loadEnrollment(installation: String, readItem: (String) throws -> Data?) throws -> (Enrollment, Data)? {
+        guard let data = try readItem("approval-v2-session") else {
+            guard !defaults.bool(forKey: savedEnrollmentKey) else { throw IdentityError.invalidBinding }
+            // A pending registration can retry with the original key and session.
+            if let pending = try readItem("approval-v2-registration") {
+                _ = try registration(pending, installation: installation)
+                _ = try checkRequiredKey(readItem)
+            }
+            return nil
+        }
+        guard let stored = try? JSONDecoder().decode(Enrollment.self, from: data),
+              !stored.session.isEmpty, DeploymentPolicy.allowsApproval(stored.server) else {
+            throw IdentityError.invalidBinding
+        }
+        if let pending = try readItem("approval-v2-registration") {
+            // A completed legacy enrollment already contains the origin and participant.
+            if pending.count == 64 {
+                guard try validatedSession(pending) == stored.session else { throw IdentityError.invalidBinding }
+            } else {
+                try match(pending, stored, installation: installation)
+            }
+        }
+        return (stored, try checkRequiredKey(readItem))
+    }
+
+    private func checkRequiredKey(_ readItem: (String) throws -> Data?) throws -> Data {
+        guard let key = try readItem(mlDsaAccount), !key.isEmpty else { throw IdentityError.keyUnavailable }
         #if targetEnvironment(simulator)
         guard (try? MLDSA65.PrivateKey(seedRepresentation: key, publicKey: nil)) != nil else {
             throw IdentityError.keyUnavailable
         }
         #endif
+        return key
     }
 
     private struct RegistrationBinding: Codable {
@@ -158,28 +196,28 @@ struct DeviceIdentity: CallIdentity {
         let session: String
     }
 
-    private func registration(_ data: Data) throws -> RegistrationBinding {
+    private func registration(_ data: Data, installation: String) throws -> RegistrationBinding {
         if data.count == 64 {
             _ = try validatedSession(data)
             throw IdentityError.legacyPending
         }
         guard let record = try? JSONDecoder().decode(RegistrationBinding.self, from: data),
-              record.version == 1, record.installation == (try installationID()),
-              let server = URL(string: record.origin), CallModel.allowedServer(server),
+              record.version == 1, record.installation == installation,
+              let server = URL(string: record.origin), DeploymentPolicy.allowsApproval(server),
               server.absoluteString == record.origin else { throw IdentityError.invalidBinding }
         _ = try validatedSession(Data(record.session.utf8))
         return record
     }
 
-    private func match(_ data: Data, _ enrollment: Enrollment) throws {
-        let record = try registration(data)
+    private func match(_ data: Data, _ enrollment: Enrollment, installation: String) throws {
+        let record = try registration(data, installation: installation)
         guard record.origin == enrollment.server.absoluteString, record.person == enrollment.person,
               record.session == enrollment.session else { throw IdentityError.invalidBinding }
     }
 
     func save(_ enrollment: Enrollment) throws {
         guard let pending = try read("approval-v2-registration") else { throw IdentityError.invalidBinding }
-        try match(pending, enrollment)
+        try match(pending, enrollment, installation: installationID())
         try write(JSONEncoder().encode(enrollment), as: "approval-v2-session")
         defaults.set(true, forKey: savedEnrollmentKey)
     }
@@ -193,9 +231,9 @@ struct DeviceIdentity: CallIdentity {
     }
 
     func registrationSession(server: URL, person: Person) throws -> String {
-        guard CallModel.allowedServer(server) else { throw IdentityError.invalidBinding }
+        guard DeploymentPolicy.allowsApproval(server) else { throw IdentityError.invalidBinding }
         if let existing = try read("approval-v2-registration") {
-            let record = try registration(existing)
+            let record = try registration(existing, installation: installationID())
             guard record.origin == server.absoluteString, record.person == person else {
                 throw IdentityError.pendingMismatch
             }
@@ -391,9 +429,25 @@ struct DeviceIdentity: CallIdentity {
     #endif
 
     private func query(_ name: String) throws -> [String: Any] {
+        query(name, installation: try installationID())
+    }
+
+    private func query(_ name: String, installation: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
-         kSecAttrAccount as String: "\(try installationID()).\(name)"]
+         kSecAttrAccount as String: "\(installation).\(name)"]
+    }
+
+    static func readItem(_ query: [String: Any], context: LAContext) throws -> Data? {
+        var attributes = query
+        attributes[kSecUseAuthenticationContext as String] = context
+        attributes[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        if status == errSecDecode { throw IdentityError.invalidBinding }
+        guard status == errSecSuccess, let data = value as? Data else { throw IdentityError.storage }
+        return data
     }
 
     private func read(_ name: String) throws -> Data? {
