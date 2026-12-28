@@ -112,7 +112,9 @@ def verify(work):
             public = api.read_text()
             require("public actor ProtectedAudioCall" in public and "public struct CallConsent" in public
                     and "public struct CallDescriptor" in public and public.count("public func approval(") == 1
-                    and "public struct MediaGrant" in public, "consumer interface")
+                    and "public struct MediaGrant" in public
+                    and public.count("public static func microphoneCall()") == 1
+                    and public.count("public let systemInputRunning:") == 1, "consumer interface")
             require(all(x not in public for x in ("LiveKit", "CProtectedMedia", "SCPeer",
                         "sc_install", "SCProtectedGate", "OpenSSL", "sc_sframe")), "private imports")
             exports = sorted(subprocess.check_output(["nm","-gjU",binary]).splitlines())

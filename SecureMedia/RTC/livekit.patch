@@ -926,7 +926,7 @@
      }
  
      func dataChannel(_: DataChannelPair, didFailToDecryptDataPacket _: Livekit_DataPacket, error: LiveKitError) {
-@@ -856,3 +785,150 @@
+@@ -856,3 +785,168 @@
          }
      }
  }
@@ -1071,6 +1071,24 @@
 +
 +extension Track {
 +    public var protectedReceiverInstalled: Bool { _state.rtpReceiver != nil }
++    // Publish returns once negotiation has been scheduled. On a fast
++    // subscription the remote track may arrive before our sender has
++    // its initial SSRC. Inspect the proxy only on the RTC executor.
++    @nonobjc public var protectedSenderReady: Bool {
++        get async throws {
++            guard let tx = _state.rtpSender else { throw LiveKitError(.invalidState) }
++            return try await RTC.run {
++                let encodings = tx.raw.parameters.encodings
++                guard encodings.count == 1, let encoding = encodings.first, encoding.isActive else {
++                    throw LiveKitError(.invalidState)
++                }
++                guard let ssrc = encoding.ssrc else { return false }
++                guard ssrc.uint32Value != 0 else { throw LiveKitError(.invalidState) }
++                return true
++            }
++        }
++    }
++
 +    // The raw proxies remain on LiveKit's RTC executor for the whole call.
 +    @nonobjc public func protectedBind(remote: Track, _ install: @escaping @Sendable (AnyObject, AnyObject) -> Bool) async -> Bool {
 +        guard let tx = _state.rtpSender, let rx = remote._state.rtpReceiver else { return false }

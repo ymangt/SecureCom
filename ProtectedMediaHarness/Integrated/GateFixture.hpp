@@ -19,9 +19,9 @@ static int enc, dec;
 
 struct Pair {
     Gate a,b;
-    Pair(Bytes first=keyA, Bytes second=keyB)
+    Pair(Bytes first=keyA, Bytes second=keyB, RealtimeFence* receiverFence=nullptr)
         : a(first,second,1,clockNow()+30*kSecond,clockNow),
-          b(second,first,2,clockNow()+30*kSecond,clockNow) {
+          b(second,first,2,clockNow()+30*kSecond,clockNow,receiverFence) {
         for (auto* g:{&a,&b}) {
             assert(!g->capture() && !g->render());
             assert(g->attach(&enc,&dec,trailer));

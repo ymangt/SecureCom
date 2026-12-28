@@ -332,6 +332,9 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     return
                 }
                 let result = try await call.advance(event)
+                // The synthetic runner always uses manual rendering, including
+                // after RECEIPT. Real input belongs to the app only.
+                guard !result.systemInputRunning else { throw Stop.engine }
                 #if !SC_PACKAGE
                 if case .release = event {
                     guard result.phase == .released, result.inputAdmitted,
@@ -396,11 +399,13 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 buffer.floatChannelData![0][j] = block < 50 ? Float(pcm[block*960+j])/32768 : 0
             }
             AudioManager.shared.mixer.capture(appAudio:buffer)
-            let consumed = baseline + 2 * (index + 1 == blocks ? blocks : max(0,index-2))
-            while capture.count < consumed {
-                guard ContinuousClock.now < deadline else { throw Stop.delay }
-                try await Task.sleep(for:.milliseconds(4))
-            }
+        }
+        // Queue this finite reference without depending on a producer task
+        // waking between callbacks. Still observe the entire untrimmed input
+        // and receiver streams and enforce the original wall-clock limits.
+        while capture.count < baseline + 2 * blocks {
+            guard ContinuousClock.now < deadline else { throw Stop.delay }
+            try await Task.sleep(for:.milliseconds(4))
         }
         try await Task.sleep(for:.milliseconds(250))
     }

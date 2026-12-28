@@ -6,7 +6,55 @@ static bool account(sc_media::Event event, uint64_t ticket, const void*, uint32_
     return owner->finishEncoded(ticket,event==sc_media::kSubmitted);
 }
 
+// A delayed callback during simulator startup must never extend the time
+// available for the first decoder insertion or keep an old renderer alive.
+static void checkAudioDeadlines() {
+    for (bool alreadyPlaying : {false,true}) {
+        for (bool insertInTime : {false,true}) {
+            RealtimeFence fence;
+            Pair p(keyA,keyB,&fence);
+            p.probes();
+            constexpr uint64_t ticket=11;
+            assert(p.b.setTicket(ticket) && p.a.release() && p.b.release());
+            Buffer plain{};
+            size_t size;
+            auto receive=[&] {
+                auto wire=Pair::seal(p.a,size);
+                assert(p.b.open({wire.data(),size},plain,ticket)==sizeof(opus));
+            };
+            if (alreadyPlaying) {
+                tick+=kSecond;
+                receive();
+                assert(p.b.insert(99,[]{return true;}));
+            }
+            tick+=(alreadyPlaying ? 2 : 4)*kSecond-1;
+            assert(fence.allows(ticket,false,clockNow()) && p.b.capture());
+            assert(fence.allows(ticket,true,clockNow())==alreadyPlaying && p.b.render()==alreadyPlaying);
+
+            // Even an outgoing send and a newly authenticated arrival do
+            // not count as receiver progress until insertion succeeds.
+            Pair::seal(p.b,size,ticket);
+            receive();
+            if (insertInTime) {
+                assert(p.b.insert(99,[]{return true;}));
+                tick+=2*kSecond-1;
+                assert(fence.allows(ticket,true,clockNow()) && p.b.render());
+            }
+            ++tick;
+            // The audio callback sees the exact cutoff even before a
+            // control operation notices the stall and retires the owner.
+            assert(!fence.allows(ticket,false,clockNow()) && !fence.allows(ticket,true,clockNow()));
+            assert(!p.b.insert(99,[]{assert(false);return true;}));
+            const auto state=p.b.snapshot();
+            assert(state.reason==Reason::stalled && state.inserted==uint64_t(alreadyPlaying)+insertInTime);
+            assert(!p.b.capture() && !p.b.render() && p.b.drained() && !p.b.safeToPark());
+        }
+    }
+    std::cout << "Initial 4 s and ongoing 2 s receiver deadlines passed with the real-time fence\n";
+}
+
 int main() {
+    checkAudioDeadlines();
     // An already sealed probe in a queued task has no transport disposition.
     // Activation must not abandon it when it advances the worker ticket.
     {

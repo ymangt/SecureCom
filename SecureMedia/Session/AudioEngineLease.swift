@@ -12,6 +12,10 @@ final class AudioEngineLease: Sendable {
     private static let owner = Mutex<UUID?>(nil)
     private let id = UUID()
     private let gate: SCProtectedGate
+    private let systemInput: Bool
+    private var authorized: Bool {
+        !systemInput || AVAudioApplication.shared.recordPermission == .granted
+    }
     private var current: Bool { Self.owner.withLock { $0 == id } }
     private var quiet: Bool {
         let audio = AudioManager.shared
@@ -19,8 +23,9 @@ final class AudioEngineLease: Sendable {
             && !audio.engineAvailability.isOutputAvailable
     }
 
-    init(_ gate: SCProtectedGate) throws {
+    init(_ gate: SCProtectedGate, systemInput: Bool) throws {
         self.gate = gate
+        self.systemInput = systemInput
         guard Self.owner.withLock({ value in
             guard value == nil else { return false }
             value = id
@@ -31,9 +36,7 @@ final class AudioEngineLease: Sendable {
 
     private func observe() {
         guard current else { return }
-        #if !targetEnvironment(simulator)
-        if AVAudioApplication.shared.recordPermission != .granted { gate.invalidate() }
-        #endif
+        if !authorized { gate.invalidate() }
         if gate.failure != 0 {
             if !quiet { try? AudioManager.shared.setEngineAvailability(.none) }
             if quiet { return }
@@ -73,7 +76,9 @@ final class AudioEngineLease: Sendable {
 
     func configure(manual: Bool) async throws {
         try await perform { [self] audio in
-            guard gate.failure == 0 else { throw ProtectedAudioCall.Refusal.engine }
+            guard authorized, manual || systemInput, gate.failure == 0 else {
+                throw ProtectedAudioCall.Refusal.engine
+            }
             try audio.setEngineAvailability(.none)
             guard quiet else { throw ProtectedAudioCall.Refusal.engine }
             try audio.setManualRenderingMode(manual)
@@ -84,15 +89,26 @@ final class AudioEngineLease: Sendable {
 
     func start(probes: Bool) async throws {
         try await perform { [self] audio in
-            guard quiet, gate.failure == 0, audio.isManualRenderingMode == probes,
+            guard quiet, authorized, probes || systemInput, gate.failure == 0,
+                  audio.isManualRenderingMode == probes,
                   gate.permitsCapture() != probes else { throw ProtectedAudioCall.Refusal.engine }
             try audio.setEngineAvailability(.default)
-            guard gate.failure == 0, audio.isManualRenderingMode == probes,
+            guard authorized, gate.failure == 0, audio.isManualRenderingMode == probes,
+                  probes || systemInputRunning,
                   gate.permitsCapture() != probes else {
                 try audio.setEngineAvailability(.none)
                 throw ProtectedAudioCall.Refusal.engine
             }
         }
+    }
+
+    // Admission alone is also true in a released manual-rendering call.
+    // Confirm the OS path independently of the gate and packet counters.
+    var systemInputRunning: Bool {
+        guard systemInput, current, authorized else { return false }
+        let audio = AudioManager.shared
+        return !audio.isManualRenderingMode && audio.isEngineRunning
+            && audio.engineAvailability.isInputAvailable && audio.engineAvailability.isOutputAvailable
     }
 
     // A failed stop retains ownership. No replacement may reuse that engine.

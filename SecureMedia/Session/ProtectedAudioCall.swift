@@ -32,9 +32,11 @@ public actor ProtectedAudioCall {
         public let encoded, submitted, droppedBeforePacer: UInt64
         public let sealed, sent, received, probes, inserted, discarded: UInt64
         public let inputAdmitted, playoutAdmitted: Bool
+        public let systemInputRunning: Bool
     }
     enum Refusal: Error { case interrupted, busy, stage, room, track, grant, attachment, timeout, engine, progress }
     private let session: CallSecuritySession
+    private let systemInput: Bool
     private struct Admission: Sendable {
         var closed = false
         var gate: SCProtectedGate?
@@ -58,10 +60,35 @@ public actor ProtectedAudioCall {
     private var proof = ReceiverProgress()
     private var launched: ContinuousClock.Instant?
 
+    /// Simulator consumers default to manual rendering. A qualification
+    /// client cannot turn a synthetic call into a microphone call midstream.
     public init() throws {
         let session = try CallSecuritySession()
         self.session = session
         publicKey = session.spki
+        #if targetEnvironment(simulator)
+        systemInput = false
+        #else
+        systemInput = true
+        #endif
+    }
+
+    /// Select the normal OS input path before creating the approval key.
+    /// This does not request permission or start any audio.
+    public static func microphoneCall() throws -> ProtectedAudioCall {
+        try ProtectedAudioCall(microphoneSession: CallSecuritySession())
+    }
+
+    private init(microphoneSession session: CallSecuritySession) {
+        self.session = session
+        systemInput = true
+        publicKey = session.spki
+    }
+
+    private func checkPermission() throws {
+        guard !systemInput || AVAudioApplication.shared.recordPermission == .granted else {
+            throw Refusal.grant
+        }
     }
 
     /// Repeatable only for the identical approval on this attempt. The caller
@@ -178,13 +205,16 @@ public actor ProtectedAudioCall {
     private func report(final: [Data]? = nil, end: End? = nil) throws -> Output {
         let gate = session.media
         let wire = try final ?? session.drain()
+        let running = engine?.systemInputRunning == true
+        guard running == (systemInput && session.stage == .released) else { throw Refusal.engine }
         return Output(end:end, phase:session.stage, generation:session.generation, wire:wire,
                       encoded:gate?.encodedFrames ?? 0, submitted:gate?.submittedFrames ?? 0,
                       droppedBeforePacer:gate?.discardedEncodes ?? 0,
                       sealed:gate?.protectedFrames ?? 0, sent:gate?.sentFrames ?? 0,
                       received:gate?.receivedFrames ?? 0, probes:gate?.acceptedProbes ?? 0,
                       inserted:gate?.decodedFrames ?? 0, discarded:gate?.discardedFrames ?? 0,
-                      inputAdmitted:gate?.permitsCapture() == true, playoutAdmitted:gate?.permitsRender() == true)
+                      inputAdmitted:gate?.permitsCapture() == true, playoutAdmitted:gate?.permitsRender() == true,
+                      systemInputRunning:running)
     }
     private func store(_ token: String) throws {
         guard credential == nil, (1...16384).contains(token.utf8.count),
@@ -205,10 +235,12 @@ public actor ProtectedAudioCall {
         case .poll: break
         case .begin(let grant,let token):
             guard session.stage == .accepted else { throw Refusal.stage }
+            try checkPermission()
             try store(token)
             try session.begin(grant)
         case .activate(let grant):
             guard session.stage == .refreshing, let gate = session.media else { throw Refusal.stage }
+            try checkPermission()
             try session.preflight(grant)
             try await validateBinding()
             try proof.requireFresh()
@@ -222,25 +254,23 @@ public actor ProtectedAudioCall {
             try proof.requireFresh()
             try session.activate(grant)
         case .release(let grant):
-            guard session.stage == .confirmed, let gate = session.media, engine != nil else { throw Refusal.stage }
+            guard session.stage == .confirmed, let gate = session.media, let engine else { throw Refusal.stage }
             try session.preflight(grant)
             try await validateBinding()
             try proof.requireFresh()
-            #if !targetEnvironment(simulator)
-            guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
-            guard let engine else { throw Refusal.engine }
-            try await engine.configure(manual:false)
-            try await validateBinding()
-            guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
-            try proof.requireFresh()
-            #endif
+            if systemInput {
+                try checkPermission()
+                try await engine.configure(manual:false)
+                try await validateBinding()
+                try checkPermission()
+                try proof.requireFresh()
+            }
             try check()
             try session.release(grant)
             guard gate.permitsCapture() else { throw Refusal.engine }
-            #if !targetEnvironment(simulator)
-            try await engine.start(probes:false)
-            #endif
+            if systemInput { try await engine.start(probes:false) }
             try await validateBinding()
+            try checkPermission()
         case .renew(let grant):
             guard session.stage == .released, let gate = session.media, let remote else { throw Refusal.stage }
             try session.preflight(grant)
@@ -306,10 +336,8 @@ public actor ProtectedAudioCall {
               room == nil, let gate = session.media else { throw Refusal.stage }
         credential = nil
         let origin = binding.mediaOrigin
-        #if !targetEnvironment(simulator)
-        guard AVAudioApplication.shared.recordPermission == .granted else { throw Refusal.grant }
-        #endif
-        let engine = try AudioEngineLease(gate)
+        try checkPermission()
+        let engine = try AudioEngineLease(gate, systemInput: systemInput)
         self.engine = engine
         fence.withLock { $0.engine = engine }
         try check()
@@ -371,7 +399,7 @@ public actor ProtectedAudioCall {
                     if let track = pub.track as? RemoteAudioTrack, track.protectedReceiverInstalled {
                         remote = track
                         room.protectedWatchReceiver(track)
-                        try inspectTracks()
+                        try await waitForSender(local, until:until)
                         let trailer = room.protectedTrailer
                         guard await local.protectedBind(remote:track, {
                             gate.attachSender($0,receiver:$1,trailer:trailer)
@@ -382,6 +410,21 @@ public actor ProtectedAudioCall {
                     }
                 }
             }
+            try await Task.sleep(for:.milliseconds(15))
+        }
+        throw Refusal.timeout
+    }
+
+    // Binding is one-shot. Wait only for the initial sender source, with
+    // both track watchers installed and the original subscription deadline.
+    // No encoder, decoder or probe may start during this wait.
+    private func waitForSender(_ local: LocalAudioTrack, until: ContinuousClock.Instant) async throws {
+        while ContinuousClock.now < until {
+            try inspectTracks()
+            let ready = try await local.protectedSenderReady
+            try inspectTracks()
+            guard ContinuousClock.now < until else { break }
+            if ready { return }
             try await Task.sleep(for:.milliseconds(15))
         }
         throw Refusal.timeout
