@@ -126,7 +126,7 @@ struct Library: Decodable {
   var runs = [Run]()
   var available = 0
   var ready = false
-  var serviceBuild, serviceBoot, serviceMode, serviceHost, serviceApproval: String?
+  var serviceBuild, serviceBoot, serviceMode, serviceHost, serviceApproval, serviceMedia: String?
   var pairs: [SimulatorPair]?
   var serviceEnrollment: String?
   var servicePort: Int?
@@ -274,6 +274,8 @@ enum Bridge {
     if let issue = try JSONDecoder().decode(ResultMessage.self, from: bytes).error {
       error =
         switch issue {
+        case "observer-policy":
+          "Rebuild Diagnostics to disable the screen observer or verify its current executable."
         case "backend-build-mismatch":
           "Backend versions differ. Finish any active call, stop the old backend and rebuild Diagnostics."
         case "controller-build-mismatch":
@@ -366,9 +368,10 @@ enum Bridge {
 
   var backendMatches: Bool {
     library.serviceMode == profile
-      && (profile != "phone" || (library.serviceHost == host && library.serviceApproval == approval))
-      && (profile != "simulator" || (library.serviceEnrollment ?? "default") == enrollment)
-      && (library.servicePort == nil || library.servicePort == backendPort)
+      && library.servicePort == backendPort && library.serviceApproval == approval
+      && (profile != "phone" || library.serviceHost == host)
+      && (profile != "simulator" || ((library.serviceEnrollment ?? "default") == enrollment
+        && library.serviceMedia == "ws://127.0.0.1:\(simulatorPorts.media)"))
   }
   private var configuration: [String: Any] {
     [

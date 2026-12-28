@@ -24,6 +24,21 @@ final class LibraryTests: XCTestCase {
   }
 
   @MainActor
+  func testDisposableServerRequiresBothSelectedOrigins() {
+    let s = Session(simulatorPorts: (18787, 17880, 17882))
+    s.library.serviceMode = "simulator"
+    s.library.servicePort = 18787
+    XCTAssertFalse(s.backendMatches)
+    s.library.serviceApproval = s.simulatorAddress
+    s.library.serviceMedia = "ws://127.0.0.1:7880"
+    XCTAssertFalse(s.backendMatches)
+    s.library.serviceMedia = "ws://127.0.0.1:17880"
+    XCTAssertTrue(s.backendMatches)
+    s.library.serviceApproval = "http://127.0.0.1:8787"
+    XCTAssertFalse(s.backendMatches)
+  }
+
+  @MainActor
   func testConfigurationAndComparisonLayout() {
     let session = Session()
     XCTAssertTrue(session.managesBuild)
@@ -142,6 +157,8 @@ final class LibraryTests: XCTestCase {
     XCTAssertEqual([s.first, s.second], ["J17","M17"])
     s.library.serviceMode = "simulator"
     s.library.servicePort = 8787
+    s.library.serviceApproval = s.simulatorAddress
+    s.library.serviceMedia = "ws://127.0.0.1:7880"
     s.library.serviceEnrollment = "default"
     XCTAssertFalse(s.backendMatches)
     s.selectPair("default")

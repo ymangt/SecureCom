@@ -6,7 +6,16 @@ Make a first pass from each source NDJSON file alone. List gaps, process changes
 
 A test number indexes one Mac library. The random run ID identifies one test. A recording epoch identifies one source period, including an attach to an existing process. A revision is a new immutable analysis of the same run. Check its parent digest. App version, build digest, event version and analysis version are independent. A complete inventory can still have uncertain timing. Partial includes late joins, loss and missing inputs. Unusable means there is no validated timeline. A historical export can lack the controller inventory.
 
-## Reading v1
+## Reading v2
+
+The event schema is separate from the call protocol. Expect one schema version per source stream. Old v1 files remain readable. Preserve gaps across versions. A request link needs the same run and schema at both ends.
+
+* Registration and directory lookups have no recorded exchange. A missing setup trace is expected. Never infer that a pair was compared from the directory response.
+* For an approval, follow the same call and request aliases through receipt, authenticated slot, challenge consumption, decision and effect. An approval with `granted` false starts the pair window. The second starts both audio leases. Each event carries the deadline and duration it established. A service grant alone cannot prove that either app verified the peer.
+* `recordServed` identifies the requesting slot. A `relay` event reports bytes and queue depth in bytes for an opaque push or pull. A retry does not enqueue another chunk. Neither event is a state snapshot or proof of delivery to the peer.
+* Check `approvalSubmission`, `authorityResult`, `recordVerification`, `handshake`, `bilateralAccept`, `attemptCanceled` and `audioOff` separately on each endpoint. Missing events are unknown. A single ACCEPT or a service record cannot establish bilateral success. An off sample reports local mic, Live and running flags at that moment. Continuous silence needs independent coverage.
+
+## Reading v1 and shared events
 
 * References use source / first ten epoch digits / sequence. Source time is Unix wall milliseconds and monotonic ms since the recording epoch began. Within one epoch use sequence and monotonic differences. The timeline is one possible order. A question mark means another available event could be next. Across sources require a causal link or disjoint bounds on the same N axis. Never infer order solely from adjacent lines, wall time, or disjoint process epochs.
 * Each process has a random epoch. A and B are operator labels. The authenticated account is determined by Node. Slot 1 and 2 mean the two configured test roles in service order. Link them to A/B via auth and binding, never by assumption. In Node snapshots required/optional describe slot 1, peerRequired/peerOptional slot 2. On phones they mean local and peer. Required is ML-DSA-65. Optional is P-256 ECDSA and cannot grant or block access. Granted means room access, except on signature events where it means local signing succeeded. The first accepted required result starts a paired deadline. Each issued challenge has its own expiry. Deadline values are Unix ms. Token lifetime in the launch profile is separate.

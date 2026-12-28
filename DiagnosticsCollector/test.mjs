@@ -358,9 +358,30 @@ test('managed tests reject a stale backend before preparing installations',async
     const c=new Controller(folder(t));
     const p={mode:'simulator',ports:[8787,7880,7882],port:18444,approval:'http://127.0.0.1:8787',
         host:'127.0.0.1',minutes:1,together:true,deviceHub:true,variant:'standard',A:'first',B:'second'};
-    c.serviceStatus=async()=>({protocol:1,ready:true,phones:false,port:8787,build:'stale'});
+    c.serviceStatus=async()=>({protocol:1,ready:true,phones:false,port:8787,approval:p.approval,media:'ws://127.0.0.1:7880',build:'stale'});
     await assert.rejects(c.start(p),/backend-build-mismatch/);
     assert.equal(c.lib.runs.size,0);
+});
+
+test('managed simulator attachment checks both origins and enrollment independently',async t=>{
+    const c=new Controller(folder(t));
+    t.after(()=>{ for(const {server} of c.listeners.values()) server.close(); });
+    const p={mode:'simulator',host:'127.0.0.1',ports:[22787,22880,22882],port:22444,
+        approval:'http://127.0.0.1:22787',together:true,minutes:1};
+    const active={protocol:1,ready:true,port:22787,phones:false,approval:p.approval,
+        media:'ws://127.0.0.1:22880',enrollment:'default',build:c.build};
+    for(const change of [{port:undefined},{approval:undefined},{approval:'http://127.0.0.1:8787'},
+        {media:undefined},{media:'ws://127.0.0.1:7880'},{media:'wss://remote.example'},{enrollment:'iphone17'}]) {
+        c.serviceStatus=async()=>({...active,...change});
+        await assert.rejects(c.start(p),/different-backend-running/);
+        await assert.rejects(c.start({...p,together:false}),/different-backend-running/);
+        assert.equal(c.lib.runs.size,0);
+    }
+    c.serviceStatus=async()=>active;
+    const run=await c.start({...p,together:false});
+    c.serviceStatus=async()=>({...active,media:'ws://127.0.0.1:23001'});
+    await assert.rejects(c.act({action:'launch',run:run.run,source:'A'}),/different-backend-running/);
+    assert.equal(run.launches.length,0);
 });
 
 test('simulator defaults run the npm start entry point and never override its media ports',()=>{
@@ -407,6 +428,8 @@ test('real simulator backend starts alone, joins a test, survives test stop, and
     const initial=await status();
     assert.equal(initial.ready,true);
     assert.equal(initial.serviceMode,'simulator');
+    assert.equal(initial.serviceApproval,p.approval);
+    assert.equal(initial.serviceMedia,'ws://127.0.0.1:22880');
     assert.equal(initial.serviceRecording,false);
     assert.equal(initial.runs.length,0);
     await assert.rejects(start(),/already-running/);

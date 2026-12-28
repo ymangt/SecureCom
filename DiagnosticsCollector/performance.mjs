@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { digest, requireOK } from './private.mjs';
 import { backendPlan } from './launch.mjs';
@@ -46,16 +45,44 @@ export async function prepare(adapter,profile,ensureIdle) {
     return build;
 }
 
-function observer() {
-    const config=fileURLToPath(new URL('../observer.json',import.meta.url));
-    if (existsSync(config)) {
+// Source runs may discover a local AXe. A packaged helper can use only its
+// explicit policy, even if an environment override or PATH points elsewhere.
+export function observer(root=join(import.meta.dirname,'..'), candidate=process.env.SC_AXE_BIN) {
+    const config=join(root,'observer.json');
+    const invalid=()=>requireOK(false,'observer-policy');
+    let path, sha;
+    try {
+        if (existsSync(config)) {
+            const file=lstatSync(config);
+            if (!file.isFile() || file.size>8192) invalid();
+            const policy=JSON.parse(readFileSync(config));
+            if (policy.disabled===true && Object.keys(policy).length===1) return;
+            ({path,sha}=policy);
+            if (Object.keys(policy).length!==2 || !isAbsolute(path) || !/^[a-f0-9]{64}$/.test(sha)) invalid();
+        } else {
+            if (root.endsWith('/Contents/Resources') || existsSync(join(root,'project-backend.txt')) ||
+                !existsSync(join(root,'.node-version')) || !existsSync(join(root,'DiagnosticsMac/Package.swift'))) invalid();
+            path=[candidate,'/opt/homebrew/bin/axe','/usr/local/bin/axe'].find(x=>x && existsSync(x));
+            if (!path) return;
+            path=realpathSync(path);
+        }
+    } catch { invalid(); }
+    // Check identity again before each invocation. Avoid re-reading a large
+    // executable on every screen sample when its inode and metadata agree.
+    let last;
+    function executable() {
         try {
-            const {path,sha}=JSON.parse(readFileSync(config));
-            if (digest(readFileSync(path))===sha) return path;
-        } catch {}
-        return;
+            const stat=lstatSync(path,{bigint:true});
+            if (!stat.isFile() || path!==realpathSync(path)) invalid();
+            accessSync(path,constants.X_OK);
+            const identity=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.mode].join(':');
+            if (identity!==last && sha && digest(readFileSync(path))!==sha) invalid();
+            last=identity;
+            return path;
+        } catch { invalid(); }
     }
-    return [process.env.SC_AXE_BIN,'/opt/homebrew/bin/axe','/usr/local/bin/axe'].find(x=>x && existsSync(x));
+    executable();
+    return {path,sha,executable};
 }
 
 // Never persist an accessibility tree, user-provided text, PID, screenshot or device ID.
@@ -183,7 +210,7 @@ export class Monitor {
         sample.request=Date.now();
         const start=performance.now();
         try {
-            const {stdout}=await execute(this.axe,['describe-ui','--udid',key],{timeout:4200,killSignal:'SIGKILL',maxBuffer:2097152});
+            const {stdout}=await execute(this.axe.executable(),['describe-ui','--udid',key],{timeout:4200,killSignal:'SIGKILL',maxBuffer:2097152});
             if (!active()) return;
             const controls=new Set();
             sample.states=classify(JSON.parse(stdout),pid,controls);
