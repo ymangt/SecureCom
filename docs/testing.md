@@ -1,6 +1,6 @@
 # Verify SecureCom
 
-> **v0.5 · Phase 3.1.** The [app check](#two-simulator-smoke-test) exercises the public controls through peer acceptance with audio off. A separate [hosted check](#initial-protected-audio) continues the same attempt into protected audio. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the isolated SDK consumer, Mac packaging and both enrollment profiles. Live UI, recovery and release campaign instructions still describe v0.4.
+> **v0.5 · Phase 3.2.** The [app check](#two-simulator-smoke-test) exercises the public controls through peer acceptance with audio off. A separate [hosted check](#initial-protected-audio) continues the same attempt into protected audio. [Sustained calls](#sustained-protected-audio) check monitoring, expiry and shutdown with synthetic input. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the isolated SDK consumer, Mac packaging and both enrollment profiles. Live UI, recovery and release campaign instructions still describe v0.4.
 
 [SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Diagnostics runbook](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
 
@@ -110,6 +110,7 @@ With permission denied, the preflight and Join must leave both phones off. No to
 
 ```bash
 bash scripts/test-initial-audio.sh --microphone
+bash scripts/test-initial-audio.sh --microphone-reversed
 ```
 
 The [runner](../scripts/test-initial-audio.sh) verifies the signed Developer app before adding XCTest, then compares its code, metadata and all three framework binaries to the hosted copy. It first checks denial and an unexpected session replacement. The first normal attempt after restarting both simulators is separate from the next attempt on the already running pair. The runner adds no audio warm-up, startup sleep or retry. Boot completion to test launch and launch to the call request are separate measurements.
@@ -124,6 +125,36 @@ bash scripts/node.sh scripts/verify-initial-audio.mjs "$run"/{denied,replacement
 ```
 
 Keep failed attempts and their conditions alongside later results. Incomplete evidence cannot demonstrate success. The script removes the pair and disposable enrollment material. Keep local XCTest logs private.
+
+## Sustained protected audio
+
+Use the [same prerequisites](#initial-protected-audio). Each run starts with the real denial check. The [test bundle](../SecureComTests/SimulatorMonitoring.swift) then selects the packaged manual engine in an isolated foreground model. It supplies the two permission and system-input predicates needed to exercise the model while the OS denies microphone access. It rejects actual system input. Session checks, grants, packet progress, decoder insertions, timing, shutdown and room operations all run on the ordinary implementations. No synthetic controls ship in the app.
+
+```bash
+bash scripts/test-initial-audio.sh --monitor-smoke
+bash scripts/test-initial-audio.sh --monitor-startup
+bash scripts/test-initial-audio.sh --monitor-faults
+bash scripts/test-initial-audio.sh --sustained
+```
+
+| Run | Required observations in both caller orders |
+| --- | --- |
+| Smoke | Five seconds of two-way progress, followed by End and confirmed retirement. |
+| Startup | An immediate call after restarting the pair, then a warm attempt. Delay the caller’s setup flight and remove that participant on the local provider when the caller reaches binding and the other side reaches arming. Neither side may start input or playout. Verify [actual publication delays](protected-audio.md#exercise-the-boundaries) separately. |
+| Faults | Deny the renewal, replace a session, suspend only the local media server for 2.55 seconds, then withhold confirmation beyond the original lease in separate calls. Both endpoints must stop autonomously. |
+| Sustained | One minute, five minutes with service faults and ten minutes. Track the same two participants and publications independently on the local provider. Suppress Live eligibility during stale service state. Require both authenticated directions and multiple rotations and renewals without a second token. |
+
+The five-minute run changes the responses to separate renewal requests on **each phone**. It supplies 429, 500, 502, 503 and 504 with and without a one-second retry floor, drops a response and delays another past the freshness window. The service may already have committed its decision. The app must still keep its old bound until both sides of the [local renewal check](approval-service.md#established-audio) succeed. The test counts unsuccessful checks and fresh read confirmations separately from the expected presence rotations. A stalled stream must stop near its last proof deadline. A refused extension must keep delivering protected frames through the earlier lease and stop near its expiry. Both phones wait separately for local retirement, End acknowledgment and confirmed server cleanup.
+
+Use the printed private directory to recheck the evidence. Supply the actual scenario paths for that command. For example, after a full sustained run use the following commands.
+
+```bash
+run=build/AudioSetup.XXXXXXXX
+bash scripts/node.sh scripts/verify-initial-audio.mjs "$run"/denied-*
+bash scripts/node.sh scripts/monitor-audio.mjs "$run"/{minute,faults,soak}-*
+```
+
+Keep retirement counts separate from acoustic evidence. A render callback measures engine activity. It cannot establish that someone heard a particular frame. These hosted runs make no claim about user-interface presentation, physical devices or network switching.
 
 ## Release build checks
 
