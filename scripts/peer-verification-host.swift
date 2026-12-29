@@ -1,4 +1,4 @@
-// Synthetic simulator entry point compiled only by test-pairing-ui.sh.
+// Synthetic simulator entry point for the isolated pairing UI tests.
 #if !targetEnvironment(simulator)
 #error("Pairing fixtures require the simulator")
 #endif

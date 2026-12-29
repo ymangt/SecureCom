@@ -1,0 +1,50 @@
+name: Public Apple tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Same-repository heads already run on push. Forks get public inputs only.
+# Never coalesce a manual verification or cancel an in-flight main check.
+concurrency:
+  group: public-apple-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && github.run_id || 'automatic' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  public:
+    if: github.event.repository.visibility == 'public' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+    name: Public Apple / ${{ matrix.suite }}
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        suite: [mac, app, native]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      SC_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Node and native test tools
+        if: matrix.suite == 'native'
+        run: |
+          if ! command -v python3.13 >/dev/null; then
+            for bin in "$RUNNER_TOOL_CACHE"/Python/3.13.*/arm64/bin; do
+              if [[ -x "$bin/python3.13" ]]; then echo "$bin" >> "$GITHUB_PATH"; break; fi
+            done
+          fi
+          bash scripts/install-node.sh
+          bash scripts/node.sh npm ci --prefix Backend --ignore-scripts --no-audit --no-fund
+      - name: Run selected public checks
+        run: bash scripts/test-public-apple.sh ${{ matrix.suite }}
+      - name: Measure paired simulator capacity after single-device tests
+        if: matrix.suite == 'app'
+        run: bash scripts/test-public-apple.sh capacity

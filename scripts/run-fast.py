@@ -4,6 +4,7 @@ import runpy
 import sys
 import unittest
 
+import test_apple_checks
 import test_audio_build_cache
 import test_release_regression
 
@@ -47,6 +48,7 @@ def run(group, count):
 
 
 if __name__ == "__main__":
+    run(test_apple_checks, 4)
     run(test_audio_build_cache, 8)
     run(test_release_regression, 16)
     run(sys.modules[__name__], 4)

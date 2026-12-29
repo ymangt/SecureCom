@@ -9,6 +9,7 @@ Run commands from the repository root after [installing the prerequisites](simul
 | Question | Check |
 | --- | --- |
 | Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
+| Which checks can run on GitHub? | See [public Apple tests](#public-apple-tests) and [local build options](#local-build-options). |
 | Do both apps handle approval, cancellation and failure? | Run the [disposable pair](#two-simulator-smoke-test). Keep the [v0.4 campaign](expanded-campaign.md) for comparison. |
 | Can both simulator apps start protected audio and stop? | [Initial protected audio](#initial-protected-audio) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
@@ -19,7 +20,47 @@ Run commands from the repository root after [installing the prerequisites](simul
 
 Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [functional workflow](../.github/workflows/fast.yml) runs the same command on branch pushes and pull requests. It also supports a manual run. All service fixtures use disposable local data. No private SDK, enrollment store, simulator or microphone is required.
 
-The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs and initial audio entry points. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
+The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs, public test selection and local build reuse. This job uses the standard Intel Mac runner with the pinned x64 Node archive. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
+
+The Phase 3.2 selection accounts for 284 executions. Node runs 223 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 32. The groups intentionally overlap. Count the live backend and collector checks separately.
+
+## Public Apple tests
+
+The [Apple workflow](../.github/workflows/apple.yml) uses standard [GitHub-hosted Macs](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) and the [Xcode 27 image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). It checks Xcode 27.3 build 27C47, reports machine capacity and creates only the iOS 27.2 simulators needed for that job. Branch pushes cover same-repository PR heads. Fork PRs use public inputs. Manual runs are available. The existing fast, dependency and CodeQL checks remain separate.
+
+Reproduce the jobs on an Apple silicon Mac in a clean checkout. Install the pinned Node runtime and locked backend dependencies before the native job. It also needs Python 3.13, GnuPG and CMake. The native scripts use fixed output paths, so run them in a separate checkout from any ongoing packaging or calls.
+
+| Command | Required result |
+| --- | --- |
+| `bash scripts/test-public-apple.sh mac` | Check 23 build configurations and two rejected invocations. Compile Mac Diagnostics in Release. Account for all 30 default XCTest results, including six [explicit opt-ins](../scripts/apple_checks.py) for private reports, Device Hub and local services. |
+| `bash scripts/test-public-apple.sh app` | Run 42 unchanged unit tests covering pairing, approval, verification, relay and service behavior plus three comparison UI tests in **each** of Debug and Release. The disposable host uses synthetic identities. It exercises contrast, hit regions, clipping, large type, cancellation and correction. |
+| `bash scripts/test-public-apple.sh capacity` | After the single simulator succeeds, boot one iPhone 17 and one SE, verify both respond and confirm cleanup. This measures capacity only. |
+| `bash scripts/test-public-apple.sh native` | Rebuild pinned public dependencies. Run both TLS profiles and their reference comparisons, the frame fixture, SFrame vectors, native controls, shutdown races, sanitizers and the 26 peer and seven frame XCTest cases. |
+
+The [selection checker](../scripts/apple_checks.py) builds a temporary project from the original target settings and an explicit source list. It checks every test name and outcome. Missing, duplicated or unexpectedly skipped cases fail. Public jobs have read-only repository access. They do not take private inputs or upload raw logs, screenshots, results or caches.
+
+The full app imports a private SecureMedia package. The paired call also requires the verified server. Keep the real app, lifecycle and monitoring suites, all three signed variants, fresh enrollment, permission denial, paired calls, fault injection, full media matrix and performance checks on the development Mac. A responsive simulator pair gives no evidence of encrypted audio. Do not place the archive, server configuration, certificates or enrollment material in a public job.
+
+## Local build options
+
+For ordinary changes run the focused regression and its positive control first. Aim for 30 seconds to three minutes of feedback. A change to an evidence reader can use a retained run before scheduling another call.
+
+Use `SC_BUILD_JOBS=3` before the build or test command to reduce compiler concurrency. The supported values are 2, 3 and 4. Unset it for the original defaults, including ten WebRTC and eight OpenSSL workers. This option can lengthen builds. Keep compilation separate from timing measurements and run paired checks serially.
+
+On one development Mac the three-worker build reduced average host CPU use from 66% to 49% for WebRTC and from 69% to 44% for OpenSSL. Elapsed times increased from 311 to 727 seconds and from 46 to 80 seconds respectively. The libraries matched byte for byte. These limits apply to compilation. Simulator provisioning can still use all available CPU.
+
+For local iteration, reuse both verified Developer test products across runs.
+
+```bash
+SC_BUILD_JOBS=3 SC_REUSE_AUDIO_BUILD=1 bash scripts/test-initial-audio.sh --monitor-smoke
+SC_BUILD_JOBS=3 SC_REUSE_AUDIO_BUILD=1 bash scripts/test-initial-audio.sh --monitor-startup
+```
+
+The first matching run saves two signed product trees in the ignored `build/AudioProducts` directory. The [cache](../scripts/audio_build_cache.py) checks inputs, toolchain, SDK, build settings, test plans, file permissions and contents. A changed key requires a fresh build. A mismatched or damaged entry fails. Omit the reuse flag for a clean build, or move the affected cache entry aside while no tests are running. Reuse is disabled on CI. The runner always verifies the installed package and embedded slices, creates its own pair, enrolls it, compares identities and checks shutdown. No device, enrollment, approval or earlier call outcome is cached.
+
+In a three-worker comparison, the fresh and reused smoke checks each included a permission denial and both caller orders. Reuse reduced CPU time in the test processes from 82 to 28 seconds and build preparation from 41 to 7 seconds. Total time fell from 180 to 172 seconds. Simulator boot and enrollment varied between runs, and host CPU usage still peaked at 100% in both.
+
+Keep independent builds, package acceptance and release checks clean. Reuse verified dependency slices only when the matching inputs and tools are unchanged. Rebuild the affected slice and all consumers after a dependency, SDK or patch change. Repeat the [full sustained calls](#sustained-protected-audio) for a candidate. Their 32 minutes of call time exclude provisioning, enrollment and shutdown.
 
 ## Swift security checks
 
@@ -153,6 +194,12 @@ run=build/AudioSetup.XXXXXXXX
 bash scripts/node.sh scripts/verify-initial-audio.mjs "$run"/denied-*
 bash scripts/node.sh scripts/monitor-audio.mjs "$run"/{minute,faults,soak}-*
 ```
+
+Each monitored endpoint reports when its test loop left the call, when it first saw a retired local engine, when the service reported the call ended and when cleanup was clear. The test samples all three conditions every 10 ms under one ten-second limit. The local engine can finish before or after the service reply. These observations include scheduling delay. They cannot establish the precise instant the hardware stopped. Each call still requires the provider's independent closure check.
+
+Measure the call from the first observed progress, even if writing its record was delayed. The offline reader requires closure in under eight seconds for a stall, 16 seconds for denial or replacement and 40 seconds for expiry. These limits include test and service overhead. The engine enforces its own earlier cutoffs.
+
+Use `--legacy-combined-stop` after `scripts/monitor-audio.mjs` only when replaying earlier combined shutdown evidence. It cannot distinguish the local and remote delays. New runs always require separate observations.
 
 Keep retirement counts separate from acoustic evidence. A render callback measures engine activity. It cannot establish that someone heard a particular frame. These hosted runs make no claim about user-interface presentation, physical devices or network switching.
 

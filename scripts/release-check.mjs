@@ -142,6 +142,8 @@ function checkSources() {
         'scripts/release-regression.py','scripts/release-results.mjs','scripts/performance.mjs',
         'scripts/release-acceptance.mjs','scripts/release-acceptance.test.mjs','scripts/test_release_regression.py',
         '.github/workflows/fast.yml','scripts/test-fast.sh','scripts/run-fast.mjs','scripts/run-fast.py',
+        '.github/workflows/apple.yml','scripts/test-public-apple.sh',
+        'scripts/apple_checks.py','scripts/test_apple_checks.py',
         'scripts/campaign-evidence.mjs','scripts/campaign-limits.mjs',
         'scripts/assertions-v3.mjs','scripts/synthetic-audio.mjs','scripts/synthetic-audio.test.mjs',
         'docs/call-test-strategy.md','docs/expanded-campaign.md','docs/e2ee-acceptance.md',
