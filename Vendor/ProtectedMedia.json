@@ -25,6 +25,7 @@
     "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
     "Vendor/ProtectedSDK/Sources/Host.swift",
     "Vendor/dependencies.json",
+    "scripts/build-workers.sh",
     "scripts/build-peer-tls.sh",
     "scripts/build-protected-call.sh",
     "scripts/build-protected-crypto.sh",
@@ -37,7 +38,7 @@
     "scripts/verify-protected-abi.py",
     "scripts/verify-protected-source.py"
   ],
-  "inputSHA256": "317e923213835013245ffe7449040544ae3583ff49466c1345c0f2cea2db3377",
+  "inputSHA256": "e0dc7e2186d3d085f0999accc482ffdeeb401123861a8c6e3ae845021316e532",
   "exports": 166,
   "exportSHA256": "95fc5f141535f84ea692ed5cedd21c7cb645d5aaa59a95e455f2716e57b053e1",
   "binaries": {
@@ -46,9 +47,9 @@
       "iphonesimulator": "32091b6097ce8e8d98db6d3356ddce89cd8c0089498a7fd8ea3cf103f29aae76"
     },
     "SecureMedia": {
-      "iphoneos": "ff5cddf20fa591c064c5e0c5b215cc3990cc94cc41430d8ce02088c6dcea58eb",
-      "iphonesimulator": "353da7ee6b02ae7bfa7c311d2b70e456534d6aa6dd292fb7809775d80c246974"
+      "iphoneos": "e8a5503840792357f1bd877bb25a3040e71ffd4aca71fab13fca41bd004daf99",
+      "iphonesimulator": "4bf9b6a98990050508c29cd34acb3d791abb728db3a8cfc130a55022dca1ca57"
     }
   },
-  "distributionSHA256": "ebf86c87a605c42c6f02be05c780b183d37d467e5e72edbbd69db6204ffba93a"
+  "distributionSHA256": "9422d84958e113afdd0792012d3b95952a169d871ce06f82f3b8a2dcc6d77de4"
 }

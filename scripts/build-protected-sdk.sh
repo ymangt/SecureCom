@@ -4,6 +4,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 work=$1
 [[ $work = /* ]] || exit 2
 root=$PWD
@@ -46,7 +47,7 @@ for platform in iphonesimulator iphoneos; do
         iphoneos) destination='generic/platform=iOS' ;;
         iphonesimulator) destination='generic/platform=iOS Simulator' ;;
     esac
-    xcodebuild -project "$dest/$host/$project" -scheme ProtectedSDK -configuration Release \
+    sc_xcodebuild -project "$dest/$host/$project" -scheme ProtectedSDK -configuration Release \
         -destination "$destination" -derivedDataPath "$dest/DD" -disableAutomaticPackageResolution \
         -skipPackageUpdates ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build >"$dest/$platform.log" 2>&1 || {
         grep -m 12 -E 'failed|error:' "$dest/$platform.log" | cut -c1-350

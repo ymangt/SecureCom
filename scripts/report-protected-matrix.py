@@ -21,11 +21,18 @@ BARRIERS = {a+"-"+b for a in ("withhold", "tamper", "delay") for b in
              "activating receipt pausing parking replacing replaced available").split()}
 EVENTS = {p+e for p in ("", "paused-") for e in
           ("quick-reconnect full-reconnect republish none-track gcm-track participant new-track "
-           "new-owner second-track wrong-source lost-track token-change permission-denial wrong-removal").split()}
+           "new-owner second-track wrong-source lost-track token-change token-grant-change "
+           "token-kind-change token-room-change token-shortened token-invalid-time token-extra-claim "
+           "token-identity-change token-join-change token-extra-attribute token-issuer-change "
+           "token-source-change token-missing-expiry token-rollback "
+           "token-malformed permission-denial wrong-removal room-moved").split()}
+REFRESH = {p+e for p in ("", "paused-") for e in ("token-refresh token-refresh-repeated").split()}
 BASE = {"smoke", "recover", "fragment", "defer", "renew"}
 CASES = {"direct": SHARED | BARRIERS | {"markers", "pause", "drop", "interrupt", "block",
                                        "block-main-lease", "block-main-progress"},
-         "package": SHARED | BARRIERS, "sdk": EVENTS | {"close", "recover", "tamper-available", "shorter-preflight"},
+         "package": SHARED | BARRIERS,
+         "sdk": EVENTS | REFRESH | {"token-before-watch", "token-refresh-expiry", "close",
+                                    "recover", "tamper-available", "shorter-preflight"},
          "observed": BASE | {"markers"}, "external": BASE}
 
 
@@ -141,6 +148,11 @@ def verdict(mode, entries, lead):
             take("duplex")
         else:
             refuse("2" if sender == "1" else "1", "stage" if action == "withhold" else "channel")
+    elif mode == "token-before-watch":
+        take("sdk-event", other)
+        refuse(other, "room")
+    elif mode in REFRESH:
+        take("sdk-refresh", lead)
     elif mode in EVENTS:
         take("sdk-event", lead)
         refuse(lead, "media", "track", "room")
@@ -156,7 +168,7 @@ def verdict(mode, entries, lead):
         for slot in "12":
             refuse(slot, "media", "track", "room")
         take("stopped")
-    elif mode in {"block-main-lease", "block-main-progress", "shorter-preflight"}:
+    elif mode in {"block-main-lease", "block-main-progress", "shorter-preflight", "token-refresh-expiry"}:
         for slot in "12":
             refuse(slot, *(["media","expired"] if mode!="block-main-progress" else ["media"]))
         take("stopped")
@@ -229,7 +241,7 @@ def read_trials(report, group, pair, lines, cases):
         words = line.split()
         require(len(words) >= 2, "log framing")
         tag, mode = words[:2]
-        if tag in ("refusal", "stopped", "barrier", "sdk-event", "termination", "duplex", "owner", "interrupted"):
+        if tag in ("refusal", "stopped", "barrier", "sdk-event", "sdk-refresh", "termination", "duplex", "owner", "interrupted"):
             if tag == "owner":
                 require(line == "owner disposal dropped true", "owner disposal")
                 mode = "drop"

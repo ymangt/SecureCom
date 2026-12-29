@@ -128,6 +128,16 @@ def tests(source, group):
             change("missing preflight timer", "stopped shorter-preflight", lambda s:"")
             change("missing refusal", "refusal quick-reconnect ", lambda s:"")
             change("wrong SDK actor", "sdk-event paused-new-track ", lambda s:s[:-1]+"2")
+            change("missing refresh", "sdk-refresh token-refresh ", lambda s:"")
+            change("missing refreshed lease limit", "stopped token-refresh-expiry", lambda s:"")
+            change("missing room move", "sdk-event paused-room-moved ", lambda s:"")
+            change("missing early retirement", "sdk-event token-before-watch ", lambda s:"")
+            change("unrelated early refusal", "refusal token-before-watch ",
+                   lambda s:s.replace("refused-room", "refused-track"))
+            change("refused refresh", "sdk-refresh paused-token-refresh-repeated ",
+                   lambda s:s.replace("sdk-refresh", "sdk-event"))
+            change("survived changed kind", "sdk-event token-kind-change ",
+                   lambda s:s.replace("sdk-event", "sdk-refresh"))
         if group == "direct":
             change("missing stop after interruption", "stopped interrupt", lambda s:"")
             change("missing main actor stop", "stopped block-main-progress", lambda s:"")

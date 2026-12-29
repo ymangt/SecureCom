@@ -69,8 +69,12 @@ def check_boot(source):
         reject(read, failure+"startup results", root/"warm.log", "")
         reject(read, failure+"startup files", root/"cold.log", None)
         reject(read, failure+"startup inputs", root/"inputs.sha256", "", refresh)
-        for old in ("Booting device...", "Finished", "SecureCom-"+root.name):
+        for old in ("Booting device...", "SecureCom-"+root.name):
             reject(read, failure+"fresh boot", log, altered(log.read_text(), old, "missing"), refresh)
+        # A migration can log "Finished plugin ..." before boot completes.
+        # Corrupt the final status line and leave migration messages intact.
+        missing = re.sub(r"(?m)^([ \t]*)Finished(?=\s*\Z)", r"\1missing", log.read_text())
+        reject(read, failure+"fresh boot", log, missing, refresh)
         runs = root/"runs.json"
         for key, value, reason in (("arm", "warm", "startup order"), ("exit", 1, "startup trials cold"),
                                    ("endNs", 0, "startup timing")):

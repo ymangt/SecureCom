@@ -57,6 +57,8 @@ The [driver](../SecureCom/CallAttemptDriver.swift) obtains a new scoped decision
 
 ### Established audio
 
+The media server may issue [provider refresh notifications](protected-audio.md#provider-refresh-during-a-call) during setup and at five-minute intervals. A matching update leaves the original room and audio deadline in place. A changed grant, malformed update or attempted room move ends the attempt. Only the approval service can authorize a lease extension, subject to fresh media proof at each endpoint.
+
 An established call monitors local sends and authenticated progress on the same incoming stream. The service normally completes each held presence request after 24 seconds. Only a monitored call may open another wait on the same session. Both listeners must be present again for a scoped read to confirm readiness. The token alone and the grace period after a socket closes confer no renewal rights.
 
 The [scheduler](../SecureCom/AudioMonitoring.swift) normally checks in every ten seconds, sooner near the earlier expiry. It takes the remaining time from the start of the request. A read may shorten that deadline. Extending it requires an explicit, current renewal response and fresh progress confirmed by the protected actor before the old limit. The service cannot inspect the local media proof. Each phone checks its own proof independently.

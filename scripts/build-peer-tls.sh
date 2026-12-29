@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 root="$PWD/build/PeerTLS"
 output="$root"
 production=0
@@ -62,7 +63,7 @@ for sdk in "$@"; do
         cd "$dest"
         perl "../$src/Configure" "$target" no-shared no-module no-dso no-engine no-autoload-config \
             no-legacy no-comp no-zlib no-dtls no-ssl3 no-tls1 no-tls1_1 --prefix="$prefix" ${flags[@]+"${flags[@]}"}
-        make -j8 build_libs
+        make -j"${SC_BUILD_JOBS:-8}" build_libs
         mkdir -p public/openssl
         cp -L ../"$src"/include/openssl/*.h public/openssl/
         cp -L include/openssl/*.h public/openssl/

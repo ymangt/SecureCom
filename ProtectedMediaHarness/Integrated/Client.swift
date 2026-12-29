@@ -9,7 +9,10 @@ import LiveKit
 import Synchronization
 #endif
 
-private enum Stop: Error { case input, phase, engine, probe, delay, retainedCall, noEngine, stillRunning, stillEnabled }
+private enum Stop: Error {
+    case input, phase, engine, delay, retainedCall, noEngine, stillRunning, stillEnabled
+    case missingEvidence, preRelease, noCapture, noRender, earlyCapture, earlyRender, admission
+}
 
 #if !SC_PACKAGE
 // Only the no-device fixture can observe synthetic mixed PCM. No real audio,
@@ -22,7 +25,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var times: [UInt64] = []
         var recording = false
     }
-    let state = Mutex(Reading())
+    private let state = Mutex(Reading())
     func audioProcessingInitialize(sampleRate: Int, channels: Int) {}
     func audioProcessingRelease() {}
     func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
@@ -37,8 +40,12 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
             }
         }
     }
-    func measure() {
-        state.withLock { value in
+    var early: Int { state.withLock { $0.early } }
+    func measure(refusing violation: Stop) throws {
+        try state.withLock { value in
+            // A callback can arrive while release is in flight. Check the
+            // silent interval and start measuring under the same lock.
+            guard value.early == 0 else { throw violation }
             value.times.reserveCapacity(1500)
             value.samples.reserveCapacity(480 * 1500)
             value.count = 0
@@ -92,7 +99,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     static func send(_ output: ProtectedAudioCall.Output, retired: [StopSample]? = nil) throws {
         #if SC_OBSERVER
         let records = output.phase == .closed ? finishEvidence() : nil
-        if output.phase == .closed && records == nil { throw Stop.probe }
+        if output.phase == .closed && records == nil { throw Stop.missingEvidence }
         #else
         let records: Data? = nil
         #endif
@@ -174,7 +181,19 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         guard audio.isManualRenderingMode else { throw Stop.engine }
         audio.capturePostProcessingDelegate = capture
         audio.renderPreProcessingDelegate = render
+        func checkSilence() throws {
+            guard capture.early == 0 else { throw Stop.earlyCapture }
+            guard render.early == 0 else { throw Stop.earlyRender }
+        }
         #endif
+        // A peer can leave before release without rejecting a command.
+        // Its clean exit must still account for the silent interval.
+        func confirmExit() throws {
+            try confirmStop()
+            #if !SC_PACKAGE
+            try checkSilence()
+            #endif
+        }
         var generation: UInt32 = 1
         var revision: UInt64 = 0
         var session = UUID().uuidString.lowercased()
@@ -184,10 +203,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         #if SC_OBSERVER
         var retired = [StopSample]()
         func sampleStop() async throws -> StopSample {
-            try confirmStop()
+            try confirmExit()
             let counts = (capture.count, render.count)
             try await Task.sleep(for:.milliseconds(60))
-            try confirmStop()
+            try confirmExit()
             guard counts == (capture.count, render.count), counts.0 > 0, counts.1 > 0
             else { throw Stop.stillRunning }
             return StopSample(generation:generation, captureCallbacks:counts.0, renderCallbacks:counts.1)
@@ -213,6 +232,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 let stopped = (capture.count,render.count)
                 try await Task.sleep(for:.milliseconds(60))
                 guard stopped == (capture.count,render.count) else { throw Stop.stillRunning }
+                try checkSilence()
                 try emit(Reply(phase:"dropped",capture:active))
                 return
             }
@@ -242,10 +262,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     #if !SC_PACKAGE
                     // Validate the complete silent interval again after release returns.
                     guard state == .confirmed, previous?.inputAdmitted == false,
-                          previous?.playoutAdmitted == false,
-                          capture.count > 0, render.count > 0,
-                          capture.state.withLock({ $0.early }) == 0,
-                          render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
+                          previous?.playoutAdmitted == false else { throw Stop.preRelease }
+                    guard capture.count > 0 else { throw Stop.noCapture }
+                    guard render.count > 0 else { throw Stop.noRender }
+                    try checkSilence()
                     #endif
                     event = .release(grant())
                 case "poll": event = .poll
@@ -254,15 +274,20 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 case "eof": event = .endOfStream
                 #if !SC_PACKAGE
                 #if SC_SDK_PROBES
-                case "shorter-preflight":
+                case "shorter-preflight", "token-refresh-expiry":
                     guard state == .released else { throw Stop.phase }
-                    try await call.fixturePreflight(grant())
+                    try await call.fixturePreflight(grant(), refresh:request.cmd == "token-refresh-expiry")
                     try emit(Reply(phase:"expired"))
+                    continue
+                case "sdk-before-watch":
+                    guard state == .tracking else { throw Stop.phase }
+                    try await call.fixtureBeforeWatch()
+                    try emit(Reply(phase:"retired"))
                     continue
                 case "sdk-event":
                     guard let fault=request.race, state == .released || state == .pausing else { throw Stop.phase }
-                    try await call.fixtureSDKEvent(fault)
-                    try emit(Reply(phase:"retired"))
+                    let survived = try await call.fixtureSDKEvent(fault)
+                    try emit(Reply(phase: survived ? "alive" : "retired"))
                     continue
                 #endif
                 case "interrupt":
@@ -303,6 +328,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     guard next != session, request.session == nil else { throw Stop.input }
                     session = next
                     #if !SC_PACKAGE
+                    try checkSilence()
                     capture.reset()
                     render.reset()
                     #endif
@@ -321,14 +347,13 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     guard state == .released, previous?.inputAdmitted == true else { throw Stop.phase }
                     guard audio.isManualRenderingMode else { throw Stop.engine }
                     guard let sample = request.data, sample.count == 96000 else { throw Stop.input }
-                    let early = capture.state.withLock { $0.early } + render.state.withLock { $0.early }
-                    guard early == 0 else { throw Stop.probe }
+                    try checkSilence()
                     let blocks = request.blocks ?? 362
                     try await feed(sample,blocks:blocks,capture:capture,call:call)
                     let readings = [("input",capture.finish()), ("samples",render.finish())]
                     for (side,reading) in readings {
                         let bytes = reading.samples.withUnsafeBytes { Data($0) }
-                        try emit(Reply(phase:side,early:early,width:reading.width,
+                        try emit(Reply(phase:side,early:reading.early,width:reading.width,
                                        blocks:reading.count,frames:reading.samples.count,times:reading.times))
                         for i in stride(from:0,to:bytes.count,by:8192) {
                             ApprovalFixture.send(bytes.subdata(in:i..<min(i+8192,bytes.count)).base64EncodedString())
@@ -339,7 +364,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 case "revoke": call.revoke(); event = .poll
                 case "close":
                     guard await call.close() else { throw Stop.engine }
-                    try confirmStop()
+                    try confirmExit()
                     try emit(Reply(phase:"closed"))
                     return
                 default: throw Stop.input
@@ -359,7 +384,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     default: throw Stop.input
                     }
                     guard (try? await task.value) == nil, await call.close() else { throw Stop.engine }
-                    try confirmStop()
+                    try confirmExit()
                     let d=start.duration(to:.now).components
                     try emit(Reply(phase:"interrupted",blocks:Int(d.seconds*1000+d.attoseconds/1_000_000_000_000_000)))
                     return
@@ -370,11 +395,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 guard !result.systemInputRunning else { throw Stop.engine }
                 #if !SC_PACKAGE
                 if case .release = event {
-                    guard result.phase == .released, result.inputAdmitted,
-                          capture.state.withLock({ $0.early }) == 0,
-                          render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
-                    capture.measure()
-                    render.measure()
+                    guard result.phase == .released, result.inputAdmitted else { throw Stop.admission }
+                    try checkSilence()
+                    try capture.measure(refusing: .earlyCapture)
+                    try render.measure(refusing: .earlyRender)
                 }
                 #endif
                 previous = result
@@ -386,7 +410,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                           stop.sealed == result.sealed, stop.sent == result.sent,
                           stop.received == result.received, stop.inserted == result.inserted
                     else { throw Stop.engine }
-                    try confirmStop()
+                    try confirmExit()
                     #if SC_OBSERVER
                     guard stop.released else { throw Stop.phase }
                     retired.append(try await sampleStop())
@@ -399,11 +423,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 try send(result)
             } catch {
                 guard await call.close() else { throw Stop.engine }
-                try confirmStop()
-                #if !SC_PACKAGE
-                guard capture.state.withLock({ $0.early }) == 0,
-                      render.state.withLock({ $0.early }) == 0 else { throw Stop.probe }
-                #endif
+                try confirmExit()
                 if error is Stop { throw error }
                 let label = String(describing:error)
                 let safe = label.utf8.count <= 18 && label.allSatisfy(\.isLetter) ? label : "sdk"

@@ -540,7 +540,7 @@
                  $0.apply(roomInfo: joinResponse.room)
                  $0.serverInfo = joinResponse.serverInfo.owned()
  
-@@ -130,10 +140,13 @@
+@@ -130,32 +140,14 @@
      }
  
      func signalClient(_: SignalClient, didUpdateRoom room: Livekit_Room) async {
@@ -549,12 +549,36 @@
          _state.mutate { $0.apply(roomInfo: room) }
      }
  
-     func signalClient(_: SignalClient, didReceiveRoomMoved response: Livekit_RoomMovedResponse) async {
-+        retireProtected()
-         log("didReceiveRoomMoved to room: \(response.hasRoom ? response.room.name : "unknown")")
+-    func signalClient(_: SignalClient, didReceiveRoomMoved response: Livekit_RoomMovedResponse) async {
+-        log("didReceiveRoomMoved to room: \(response.hasRoom ? response.room.name : "unknown")")
+-
+-        _updateState(for: response)
+-        await _disconnectAllParticipants()
+-
+-        if response.hasRoom {
+-            _notifyRoomMoved(name: response.room.name)
+-        }
+-
+-        if response.hasParticipant {
+-            localParticipant.set(info: response.participant, connectionState: _state.connectionState)
+-        }
+-
+-        _republishLocalTracks()
+-
+-        let newParticipants = _addNewParticipants(from: response.otherParticipants)
+-        _notifyNewParticipants(newParticipants)
+-
+-        // Republish local data tracks into the new room and surface its existing publications.
+-        if let identity = localParticipant.identity?.stringValue {
+-            dataTracks?.handleRoomMoved(response.otherParticipants, localIdentity: identity)
+-        }
++    func signalClient(_: SignalClient, didReceiveRoomMoved _: Livekit_RoomMovedResponse) async {
++        // This room cannot move, replace its token or republish.
++        retireProtected("moved")
+     }
  
-         _updateState(for: response)
-@@ -208,6 +221,7 @@
+     func signalClient(_: SignalClient, didUpdateSpeakers speakers: [Livekit_SpeakerInfo]) async {
+@@ -208,6 +200,7 @@
      }
  
      func signalClient(_: SignalClient, didUpdateRemoteMute trackSid: Track.Sid, muted: Bool) async {
@@ -562,7 +586,7 @@
          log("trackSid: \(trackSid) isMuted: \(muted)")
  
          guard let publication = localParticipant._state.trackPublications[trackSid] as? LocalTrackPublication else {
-@@ -227,6 +241,10 @@
+@@ -227,6 +220,10 @@
      }
  
      func signalClient(_: SignalClient, didUpdateSubscriptionPermission subscriptionPermission: Livekit_SubscriptionPermissionUpdate) async {
@@ -573,7 +597,7 @@
          log("did update subscriptionPermission: \(subscriptionPermission)")
  
          let participantSid = Participant.Sid(from: subscriptionPermission.participantSid)
-@@ -242,6 +260,7 @@
+@@ -242,6 +239,7 @@
      }
  
      func signalClient(_: SignalClient, didUpdateTrackStreamStates trackStates: [Livekit_StreamStateInfo]) async {
@@ -581,7 +605,7 @@
          log("did update trackStates: \(trackStates.map { "(\($0.trackSid): \(String(describing: $0.state)))" }.joined(separator: ", "))")
  
          for update in trackStates {
-@@ -260,6 +279,13 @@
+@@ -260,6 +258,13 @@
      func signalClient(_: SignalClient, didUpdateParticipants participants: [Livekit_ParticipantInfo]) async {
          log("participants: \(participants)")
  
@@ -595,7 +619,7 @@
          var disconnectedParticipantIdentities = [Participant.Identity]()
          var newParticipants = [RemoteParticipant]()
  
-@@ -312,6 +338,7 @@
+@@ -312,6 +317,7 @@
      }
  
      func signalClient(_: SignalClient, didUnpublishLocalTrack localTrack: Livekit_TrackUnpublishedResponse) async {
@@ -603,25 +627,88 @@
          log()
  
          let trackSid = Track.Sid(from: localTrack.trackSid)
-@@ -390,8 +417,7 @@
+@@ -390,8 +396,7 @@
      }
  
      func signalClient(_: SignalClient, didUpdateToken token: String) async {
 -        // update token
 -        _state.mutate { $0.token = token }
-+        protectedTokenChanged()
++        protectedTokenChanged(token)
      }
  
      func signalClient(_: SignalClient, didSubscribeTrack trackSid: Track.Sid) async {
-@@ -461,7 +487,7 @@
-         // Update room info if available
-         guard response.hasRoom else { return }
- 
--        _state.mutate { $0.apply(roomInfo: response.room) }
-+        retireProtected()
+@@ -450,71 +455,3 @@
+         }
      }
- 
-     func _disconnectAllParticipants() async {
+ }
+-
+-private extension Room {
+-    func _updateState(for response: Livekit_RoomMovedResponse) {
+-        // Update token
+-        if !response.token.isEmpty {
+-            _state.mutate { $0.token = response.token }
+-        }
+-
+-        // Update room info if available
+-        guard response.hasRoom else { return }
+-
+-        _state.mutate { $0.apply(roomInfo: response.room) }
+-    }
+-
+-    func _disconnectAllParticipants() async {
+-        // Disconnect all remote participants
+-        let participantsToDisconnect = _state.read { Array($0.remoteParticipants.keys) }
+-        for identity in participantsToDisconnect {
+-            do {
+-                try await _onParticipantDidDisconnect(identity: identity)
+-            } catch {
+-                log("Failed to disconnect participant \(identity) with error: \(error)", .error)
+-            }
+-        }
+-    }
+-
+-    func _notifyRoomMoved(name: String) {
+-        // Emit room moved event with new room name (on both Room and LocalParticipant delegates)
+-        delegates.notify(label: { "room.didMoveToRoomNamed \(name)" }) {
+-            $0.room?(self, didMoveToRoomNamed: name)
+-        }
+-        localParticipant.delegates.notify(label: { "participant.didMoveToRoomNamed \(name)" }) {
+-            $0.participant?(self.localParticipant, didMoveToRoomNamed: name)
+-        }
+-    }
+-
+-    func _republishLocalTracks() {
+-        // Republish all local tracks to the new room
+-        log("Re-publishing local tracks after room move...")
+-        Task.detached { [weak self] in
+-            guard let self else { return }
+-            do {
+-                try await localParticipant.republishAllTracks()
+-                log("Successfully re-published local tracks after room move")
+-            } catch {
+-                log("Failed to re-publish local tracks after room move, error: \(error)", .error)
+-            }
+-        }
+-    }
+-
+-    func _addNewParticipants(from infos: [Livekit_ParticipantInfo]) -> [RemoteParticipant] {
+-        // Re-add participants
+-        var newParticipants: [RemoteParticipant] = []
+-        for info in infos {
+-            let participant = _state.mutate { $0.updateRemoteParticipant(info: info, room: self) }
+-            newParticipants.append(participant)
+-        }
+-        return newParticipants
+-    }
+-
+-    func _notifyNewParticipants(_ participants: [RemoteParticipant]) {
+-        for participant in participants {
+-            delegates.notify(label: { "room.remoteParticipantDidConnect: \(participant)" }) {
+-                $0.room?(self, participantDidConnect: participant)
+-            }
+-        }
+-    }
+-}
 --- a/Sources/LiveKit/Core/Room+TransportDelegate.swift
 +++ b/Sources/LiveKit/Core/Room+TransportDelegate.swift
 @@ -31,6 +31,11 @@
@@ -694,7 +781,7 @@
      func transportShouldNegotiate(_: Transport) {}
 --- a/Sources/LiveKit/Core/Room.swift
 +++ b/Sources/LiveKit/Core/Room.swift
-@@ -40,6 +40,21 @@
+@@ -40,6 +40,22 @@
  
      /// Server assigned id of the Room.
      public var sid: Sid? { _state.sid }
@@ -707,6 +794,7 @@
 +    let protectedSeen = StateSync<[String: (String, String?)]>([:])
 +    let protectedPermission = StateSync<(@Sendable (Livekit_SubscriptionPermissionUpdate) -> Bool)?>(nil)
 +    let protectedCause = StateSync<String?>(nil)
++    let protectedRefresh = StateSync<(stamp: Int64?, expiry: Int64)?>(nil)
 +    // A voluntary pause has already revoked the media gate. Continue
 +    // recording terminal SDK events until intentional local teardown.
 +    private let protectedRetirement = StateSync((attached:false, failed:false))
@@ -716,7 +804,7 @@
  
      /// Server assigned id of the Room. *async* version of ``Room/sid``.
      public func sid() async throws -> Sid {
-@@ -100,7 +115,7 @@
+@@ -100,7 +116,7 @@
      /// exists, and lasts until that connection ends.
      public var e2eeManager: E2EEManager? {
          get { _state.stage.connection?.e2ee.copy() }
@@ -725,7 +813,7 @@
      }
  
      /// Enables or disables end-to-end encryption on this Room.
-@@ -116,7 +131,7 @@
+@@ -116,7 +132,7 @@
      ///
      /// - Parameter enabled: Whether to enable encryption.
      public func setE2EEEnabled(_ enabled: Bool) {
@@ -734,7 +822,7 @@
      }
  
      public lazy var localParticipant: LocalParticipant = .init(room: self)
-@@ -167,6 +182,7 @@
+@@ -167,6 +183,7 @@
          var connectOptions: ConnectOptions
          var roomOptions: RoomOptions
  
@@ -742,7 +830,7 @@
          var sid: Sid?
          var name: String?
          var metadata: String?
-@@ -277,9 +293,8 @@
+@@ -277,9 +294,8 @@
                  connectOptions: ConnectOptions? = nil,
                  roomOptions: RoomOptions? = nil)
      {
@@ -753,7 +841,7 @@
          AudioManager.prepare()
          #endif
  
-@@ -381,7 +396,7 @@
+@@ -381,7 +397,7 @@
      }
  
      // swiftlint:disable:next cyclomatic_complexity function_body_length
@@ -762,7 +850,7 @@
                          token: String,
                          connectOptions: ConnectOptions? = nil,
                          roomOptions: RoomOptions? = nil) async throws
-@@ -391,26 +406,18 @@
+@@ -391,26 +407,18 @@
              throw LiveKitError(.failedToParseUrl)
          }
  
@@ -799,7 +887,7 @@
  
          try Task.checkCancellation()
  
-@@ -430,64 +437,10 @@
+@@ -430,64 +438,10 @@
              $0.connectionState = .connecting
          }
  
@@ -867,7 +955,7 @@
  
              // Connect sequence successful
              log("Connect sequence completed")
-@@ -503,20 +456,7 @@
+@@ -503,20 +457,7 @@
  
              connectSpan?.end()
  
@@ -888,7 +976,7 @@
              await cleanUp(withError: error)
              throw error // Re-throw the original error
          }
-@@ -525,6 +465,7 @@
+@@ -525,6 +466,7 @@
      }
  
      public func disconnect() async {
@@ -896,7 +984,7 @@
          let shouldDisconnect = _state.mutate {
              switch $0.connectionState {
              case .disconnecting, .disconnected:
-@@ -598,6 +539,7 @@
+@@ -598,6 +540,7 @@
      @nonobjc func cleanUp(withError disconnectError: Error? = nil,
                            isFullReconnect: Bool = false) async
      {
@@ -904,7 +992,7 @@
          log("withError: \(String(describing: disconnectError)), isFullReconnect: \(isFullReconnect)")
  
          // Reap all in-flight RPCs with `recipientDisconnected` (1503). Runs before the
-@@ -826,20 +768,7 @@
+@@ -826,20 +769,7 @@
  
  extension Room: DataChannelDelegate {
      func dataChannel(_: DataChannelPair, didReceiveDataPacket dataPacket: Livekit_DataPacket, serialized: Data?, encryptionType: EncryptionType) {
@@ -926,14 +1014,88 @@
      }
  
      func dataChannel(_: DataChannelPair, didFailToDecryptDataPacket _: Livekit_DataPacket, error: LiveKitError) {
-@@ -856,3 +785,188 @@
+@@ -856,3 +786,262 @@
          }
      }
  }
 +
 +extension Room {
-+    func protectedTokenChanged() {
-+        if protectedStop.read({ $0 }) != nil { retireProtected("token") }
++    private static let protectedJoinKey = "lk.rtc.joinRequestTime"
++
++    // A provider refresh is advisory. Never install it, enable reconnect or
++    // extend the independent media lease. A changed scope still closes audio.
++    func protectedTokenChanged(_ offered: String) {
++        // LiveKit filters lk.rtc.* from participant updates. Remember only
++        // the join stamp and expiry of the first matching server refresh.
++        // This room connects once and cannot reconnect or change owners.
++        guard let baseline = _state.read({ $0.token }),
++              let original = Self.protectedScope(baseline),
++              let refresh = Self.protectedScope(offered),
++              refresh.claims == original.claims, refresh.expiry >= original.expiry,
++              original.stamp == nil || original.stamp == refresh.stamp,
++              protectedRefresh.mutate({ previous in
++                  if let previous {
++                      guard previous.stamp == refresh.stamp, previous.expiry <= refresh.expiry else { return false }
++                  }
++                  previous = (refresh.stamp, refresh.expiry)
++                  return true
++              }) else {
++            // Latch the failure even before subscription installs the stop
++            // callback. The owner checks it after each suspension.
++            retireProtected("token")
++            return
++        }
++    }
++
++    // Classify only the pinned issuers' message shape. This does not
++    // authenticate a JWT. No decoded value can authorize any operation.
++    private static func protectedScope(_ token: String) -> (claims: Data, expiry: Int64, stamp: Int64?)? {
++        guard (1...16384).contains(token.utf8.count) else { return nil }
++        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
++        guard parts.count == 3,
++              let header = protectedSegment(parts[0]),
++              let fields = try? JSONSerialization.jsonObject(with: header) as? [String: String],
++              fields == ["alg": "HS256"] || fields == ["alg": "HS256", "typ": "JWT"],
++              let payload = protectedSegment(parts[1]), protectedSegment(parts[2])?.count == 32,
++              var claims = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
++              let issuer = claims["iss"] as? String, !issuer.isEmpty,
++              let subject = claims["sub"] as? String, !subject.isEmpty,
++              claims["video"] is [String: Any],
++              let expiry = protectedTime(claims.removeValue(forKey: "exp")),
++              let start = protectedTime(claims.removeValue(forKey: "nbf")), start < expiry else { return nil }
++        // The Go server repeats sub, spells out the default participant
++        // kind and stamps the original join. No other attributes may
++        // appear in place of this server-generated field.
++        var stamp: Int64?
++        if claims["identity"] != nil || claims["kind"] != nil || claims["attributes"] != nil {
++            guard let id = claims.removeValue(forKey: "identity") as? String,
++                  id.utf8.elementsEqual(subject.utf8),
++                  claims.removeValue(forKey: "kind") as? String == "standard",
++                  let attrs = claims.removeValue(forKey: "attributes") as? [String: String],
++                  attrs.count == 1, let text = attrs[protectedJoinKey],
++                  let joined = Int64(text), joined > 0, String(joined) == text,
++                  let time = protectedTime(claims.removeValue(forKey: "iat")), time < expiry else { return nil }
++            stamp = joined
++        } else if let issued = claims.removeValue(forKey: "iat") {
++            guard let time = protectedTime(issued), time < expiry else { return nil }
++        }
++        guard let data = try? JSONSerialization.data(withJSONObject: claims, options: .sortedKeys) else { return nil }
++        return (data, expiry, stamp)
++    }
++
++    private static func protectedTime(_ value: Any?) -> Int64? {
++        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
++              let time = Int64(number.stringValue), time > 0 else { return nil }
++        return time
++    }
++
++    private static func protectedSegment(_ part: Substring) -> Data? {
++        guard !part.isEmpty, part.utf8.allSatisfy({
++            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
++        }) else { return nil }
++        var text = part.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
++        while text.utf8.count % 4 != 0 { text += "=" }
++        return Data(base64Encoded: text)
 +    }
 +    public var protectedTrailer: Data { _state.protectedTrailer }
 +    public func protectedBegin(me: String, other: String) throws {

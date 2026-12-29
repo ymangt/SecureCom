@@ -28,6 +28,14 @@ The private SDK starts audio without LiveKit’s camera discovery observers. Cam
 
 WebRTC creates and destroys its encoder and decoder adapters inside its own binary. The bridge passes borrowed byte buffers, lengths and scalar values synchronously. [The build check](../scripts/verify-protected-abi.py) checks for the expected native methods and rejects WebRTC C++ types on the application side. This keeps the two C++ standard library implementations separate.
 
+### Provider refresh during a call
+
+The pinned [LiveKit server](https://github.com/livekit/livekit/blob/v1.14.1/pkg/service/roommanager.go) issues a join refresh and periodic updates. The Go issuer repeats the participant identity, names the standard participant kind and includes the [server's join timestamp](https://github.com/livekit/livekit/blob/v1.14.1/pkg/service/rtcservice.go). That timestamp is [filtered from participant updates](https://github.com/livekit/livekit/blob/v1.14.1/pkg/rtc/participant_signal.go).
+
+The [single-use SDK room](../SecureMedia/RTC/livekit.patch) treats a matching refresh as a notification. It keeps the original token. It never installs the offer, extends the lease, reconnects or starts a new publication. The first matching notification records the join stamp and expiry. Later notifications must keep the stamp and cannot shorten the expiry. Compare the remaining scope, including issuer, subject, room, permissions and sources, with the original. This comparison classifies a callback and grants no authority.
+
+A malformed notification, a change in scope or an attempted room move retires the room. This also applies during setup, before the track watcher is installed, and while pausing. A valid refresh during a pause leaves the gate closed. The app still needs an independent [service decision and fresh authenticated media progress](approval-service.md#established-audio) to renew. The feature remains limited to a single owner and generation in the app.
+
 ## Driving one call
 
 The [app adapter](../SecureCom/CallHandshake.swift) verifies zero media counters and closed input and playout through peer acceptance. In the [opt-in hosted check](testing.md#initial-protected-audio) it continues the same call through setup, activation and release, reporting media progress without exposing keys. The [attempt driver](../SecureCom/CallAttemptDriver.swift) owns relay order, cancellation and closure. The separate harness also exercises renewal and recovery.
@@ -135,7 +143,7 @@ done
 | --- | --- |
 | direct | Optimized library, SDK and RTC objects with a separately linked manual audio harness. Tests both legitimate media and refusal across setup, activation, recovery, cancellation and shutdown. |
 | package | Consumer of only the public framework API. The suite excludes private engine inspection and sample injection. A separate unprivileged client exercises replacement under the same identity. |
-| sdk | A separately compiled, testable copy of the SDK with [internal callback probes](../ProtectedMediaHarness/Integrated/SDKProbes.swift). Exercise reconnect, republish, track, participant, permission and token changes both during playback and while waiting for peer PAUSE. Separately shorten the lease while a check-in is waiting for evidence. The pending response must not move the newly shortened native cutoff. |
+| sdk | A separately compiled SDK with [internal callback probes](../ProtectedMediaHarness/Integrated/SDKProbes.swift). Exercise setup refusal, reconnect, republish, room moves, track, participant, permission and token changes. Require fresh two-way progress after matching updates and silence while waiting for peer PAUSE. Check the earlier native lease cutoff during pending renewal with and without a matching update. |
 | observed | Independent simulator-only CryptoKit verifier and ephemeral per-frame ledger joined to the local server and socket receipts. Includes first and last synthetic markers across recovery. After finite input, hold further synthetic silence outside the gate and wait for a stable, matched boundary. |
 | external | The unchanged packaged client and a separate keyless server. Match final encoder dispositions, counters, header shape, ingress, writes and receiver counts. The test waits for a bidirectional progress checkpoint and counts any subsequent traffic through close. A missing observation fails this run. The server cannot authenticate SFrame or prove playout. |
 
@@ -183,6 +191,8 @@ Each test checks which endpoint actually ran the scheduling action. It records t
 
 ### First boot and next call
 
+The instrumented simulator clients check the input and output independently. Both must have callbacks before release. Each probe checks for early non-silent samples under the same lock that starts measurement. It also checks for early samples before discarding a generation or acknowledging a clean exit. A peer can close without reaching release, so a successful close alone does not establish that it had callbacks. The packaged consumer has no PCM probes.
+
 Use a private SDK probe build with the iOS 27.2 runtime. The [startup check](../scripts/test-protected-startup.py) creates its own iPhone SE simulator, runs the two-process recovery case immediately after boot completion and runs it once more on the same simulator. Neither call requests microphone access. Leave the Mac free of unrelated builds and simulator runs while measuring.
 
 ```bash
@@ -226,11 +236,21 @@ A pass requires the command to succeed and end with `trials 1 2 2`. Look for the
 
 ## Simulator measurements for the selected build
 
-**Current SecureMedia distribution** `ebf86c87a605`
+**Current SecureMedia distribution** `9422d84958e1`
 
 The fast suite checks this identifier and the [archive name](../Vendor/ProtectedApp/archive.sha256) against the [distribution manifest](../Vendor/ProtectedMedia.json). Local preparation checks the ZIP against its separate full SHA-256 and verifies the extracted inventory. Release checks compare the embedded frameworks with that distribution.
 
 This Phase 3.2 distribution supersedes the Phase 3.1 build `deecbf4ed964` and the initial microphone build `b2e7dbb52433`. The Phase 2 package was `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
+
+### Phase 3.2 package and startup
+
+Two independent builds matched on 268 files, six framework slices and the archive. Only the simulator and device SecureMedia binaries changed from the earlier Phase 3.2 checkpoint. The public interface stayed the same. The package verifier rejected all 26 altered inputs.
+
+In a separate instrumented startup comparison, four calls immediately after restarting the same SE simulator missed playback deadlines. The independent observer matched all 6,691 sends in those calls to server writes and receives. The first call on that new simulator and all five warm calls passed. These results show why the reader evaluates frame delivery and on-time playout separately. The comparison used a temporary timing observer, with no changes to app scheduling, marker limits or audio settings.
+
+With the selected SDK client, all eight immediate and warm trials on four fresh SE simulators passed. A fifth SE passed its first two calls and every warm control, but two of three calls immediately after restarting it missed playback requirements. One stretched a marker. The other identified only 198 of 200 receiver labels and exceeded the duration and latency limits. A settled 17 Pro control passed, giving 15 of 17 overall. A separate timing run also stopped once during attachment before playback measurement. Twelve shorter setup checks subsequently passed without identifying the failed binding condition.
+
+A simulator-only experiment limited the rate at which the manual renderer caught up after a scheduling delay. It eliminated rapid callback bursts but still failed three of four immediate restart trials. The original loop failed four of four in that comparison. All eight warm controls passed. The experiment is excluded from this build. Keep the original timing requirements and record fresh boot, restart and warm outcomes separately.
 
 ### Original Phase 1B baseline
 

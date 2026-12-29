@@ -28,8 +28,14 @@ const receipts=observed||external;
 const stopChecks=process.env.SC_STOP_CHECKS==='1';
 check(!stopChecks || receipts,'stop observer required');
 const probes=process.env.SC_SDK_PROBES==='1';
-const sdkEvents='quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner second-track wrong-source lost-track token-change permission-denial wrong-removal'.split(' ');
-const sdkCases=[...sdkEvents,...sdkEvents.map(m=>'paused-'+m)];
+const sdkEvents=('quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner '+
+    'second-track wrong-source lost-track token-change token-grant-change token-kind-change token-room-change '+
+    'token-identity-change token-join-change token-extra-attribute token-issuer-change token-source-change '+
+    'token-missing-expiry token-rollback token-shortened token-invalid-time token-extra-claim token-malformed '+
+    'permission-denial wrong-removal room-moved').split(' ');
+const sdkRefresh='token-refresh token-refresh-repeated'.split(' ');
+const sdkRefreshCases=[...sdkRefresh,...sdkRefresh.map(m=>'paused-'+m)];
+const sdkCases=[...sdkEvents,...sdkEvents.map(m=>'paused-'+m),...sdkRefreshCases];
 check(!probes || (!packaged && !receipts),'sdk test scope');
 check(!packaged || !observed,'product scope');
 const barriers='confirming accepting accepted matching tracking binding arming probes ready activating receipt pausing parking replacing replaced available'.split(' ');
@@ -43,7 +49,8 @@ const standard=[
     'missing-receipt','hold-receipt','wrong-recovery','cancel','busy-close','overlap','redirect',
     'wrong-identity','cut','mute','delete','takeover','replacement','stall','duplicate-receipt','pause-close','paused-replacement'
 ];
-const allowed=probes ? [...sdkCases,'close','recover','tamper-available','shorter-preflight'] : receipts ? ['smoke','recover','fragment','defer','renew',...observed?['markers']:[]] :
+const allowed=probes ? [...sdkCases,'token-before-watch','token-refresh-expiry','close','recover','tamper-available','shorter-preflight'] :
+    receipts ? ['smoke','recover','fragment','defer','renew',...observed?['markers']:[]] :
     [...standard,...disturbances,...packaged?[]:['markers','pause','drop','interrupt','block',
         'block-main-lease','block-main-progress']];
 if(stopChecks) {
@@ -173,7 +180,7 @@ function endpoint(slot,initiator,target) {
         let result=JSON.parse(await read());
         const measurements={};
         if(cmd==='feed') for (const side of ['input','samples']) {
-            check(result.phase===side && !result.early && result.frames<=480*1500 && result.width===480 &&
+            check(result.phase===side && result.early===0 && result.frames<=480*1500 && result.width===480 &&
                 result.blocks===result.times?.length && result.frames===result.blocks*480,'manual rendering');
             const pcm=Buffer.alloc(result.frames*4);
             for (let i=0;i<pcm.length;i+=8192) (await bytes(Math.min(8192,pcm.length-i))).copy(pcm,i);
@@ -361,6 +368,19 @@ async function trial(mode,initiator,first) {
         const credentials=()=>Promise.all(identities.map(identity=>media.issue(call,identity)));
         step='admission';
         const tokens=await credentials();
+        if(probes && mode==='token-before-watch') {
+            step='pre-subscription notification';
+            await both('grant',i=>({token:tokens[i].token}));
+            const start=await lanes[lead].pull(call,cursors[lead]);
+            await send(other,'wire',{data:start.data});
+            check(state[other]==='tracking' && !output[other].sent,'unexpected publication stage');
+            const r=await peers[other].command('sdk-before-watch');
+            check(r.phase==='retired','unconfirmed stop');
+            await refuse(other,'poll',{},['room']);
+            await exitPeer(lead);
+            console.log('sdk-event',mode,other+1);
+            return;
+        }
         if(['cancel','busy-close','overlap','redirect','wrong-identity'].includes(mode)) {
             if(mode==='wrong-identity') tokens[other]=await media.issue(call,randomUUID());
             await both('grant',i=>({token:tokens[i].token}));
@@ -502,6 +522,31 @@ async function trial(mode,initiator,first) {
             console.log('termination',mode,output[other].end);
             return;
         }
+        if(probes && sdkRefreshCases.includes(mode)) {
+            step='sdk '+mode;
+            if(mode.startsWith('paused-')) {
+                await send(lead,'pause');
+                check(state[lead]==='pausing' && output[lead].wire.length===1,'local close');
+            }
+            const r=await peers[lead].command('sdk-event',{race:mode.replace(/^paused-/,'')});
+            check(r.phase==='alive','refresh retired the call');
+            if(mode.startsWith('paused-')) {
+                await quiet([lead]);
+                await waitFor('parked');
+                await quiet();
+            } else {
+                await both('poll');
+                const before=output.map(o=>({sent:o.sent,inserted:o.inserted}));
+                await sleep(320);
+                await both('poll');
+                check(output.every((o,i)=>o.phase==='released' && o.capture && o.render &&
+                    o.sent>before[i].sent && o.inserted>before[i].inserted),'no decoder progress');
+            }
+            await exitPeer(lead);
+            await exitPeer(other);
+            console.log('sdk-refresh',mode,lead+1);
+            return;
+        }
         if(probes && sdkCases.includes(mode)) {
             step='sdk '+mode;
             if(mode.startsWith('paused-')) {
@@ -584,7 +629,7 @@ async function trial(mode,initiator,first) {
             console.log('stopped',mode);
             return;
         }
-        if(mode==='shorter-preflight') {
+        if(mode==='shorter-preflight' || mode==='token-refresh-expiry') {
             step='renewal preflight';
             const results=await Promise.all(peers.map(peer=>peer.command(mode,{lifetime:1450})));
             check(results.every(r=>r.phase==='expired'),'early expiry');
@@ -779,7 +824,8 @@ async function trial(mode,initiator,first) {
             'endpoint EOF','oversized response','fixture bytes','token order','state','lane closed',
             'replacement session','replacement identity','slow cancellation','no pending connection','redirect followed','signaling count','reconnect attempt',
             'ledger mismatch','downstream gap','missing ledger','terminal','unexpected refusal','unclean refusal','unconfirmed stop','unclean stop','peer close',
-            'local close','terminal lane','close exit','start before grant','premature active','early expiry','reused token'];
+            'local close','terminal lane','close exit','start before grant','premature active','early expiry','reused token',
+            'refresh retired the call'];
         throw Error(safe.includes(error.message)?error.message:'room verification');
     } finally {
         window.close();

@@ -14,7 +14,8 @@ ATTACH = b"scBindReceiver:ticket:trailer:"
 FORBIDDEN = (b"scSetAudioFixture:", b"SCNativeGate", b"takeReceipts", b"ObservedGate",
              b"sc_fixture_observe", b"SC_LOOPBACK_RECEIPTS", b"SC_PEER_TEST",
              b"EXPERIMENTAL-SecureCom-v3-M1-", b"SC_M1_FIXTURE", b"ApprovalFixture",
-             b"SC_INSTALL_TEST", b"fixtureRejectObsoleteTrack", b"fixtureSDKEvent", b"fixtureStatus")
+             b"SC_INSTALL_TEST", b"fixtureRejectObsoleteTrack", b"fixtureSDKEvent", b"fixtureStatus",
+             b"fixtureBeforeWatch", b"fixturePreflight")
 NOTICES = {"LiveKit-FFI.txt", "LiveKit-Swift-NOTICE.txt", "LiveKit-Swift.txt",
            "OpenSSL.txt", "SFrame.txt", "WebRTC-PATENTS.txt", "WebRTC.md"}
 

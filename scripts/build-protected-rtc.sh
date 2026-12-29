@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 base="$PWD/SecureMedia/RTC"
 work=${1:?pass a private, synced WebRTC work directory}
 [[ $work = /* && -d $work/_source/webrtc/src ]] || exit 2
@@ -25,7 +26,7 @@ for platform in simulator device; do
     mkdir -p "$dest"
     cp "$base/$platform.gn" "$dest/args.gn"
     buildtools/mac/gn gen "$dest" > "$log/$platform.gn" 2>&1 || { tail -20 "$log/$platform.gn"; exit 1; }
-    third_party/ninja/ninja -j 10 -C "$dest" ios_framework_bundle >"$log/$platform.log" 2>&1 || {
+    third_party/ninja/ninja -j "${SC_BUILD_JOBS:-10}" -C "$dest" ios_framework_bundle >"$log/$platform.log" 2>&1 || {
         grep -m 10 -E 'error:|FAILED|ninja:|Error' "$log/$platform.log" | cut -c1-250
         exit 1
     }

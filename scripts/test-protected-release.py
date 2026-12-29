@@ -88,6 +88,8 @@ def test(work, archive, tmp):
     binary.chmod(0o700)
     corrupt(binary, b"changed", "SecureMedia binary")
     corrupt(binary, b"fixtureSDKEvent", "fixture isolation")
+    corrupt(binary, b"fixtureBeforeWatch", "fixture isolation")
+    corrupt(binary, b"fixturePreflight", "fixture isolation")
     corrupt(binary, b"supportedMultiCamDeviceSets", "camera discovery isolation")
     simulated = out/"SecureMedia.xcframework/ios-arm64-simulator/SecureMedia.framework/SecureMedia"
     original = binary.read_bytes()
