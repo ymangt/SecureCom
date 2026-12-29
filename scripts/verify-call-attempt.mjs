@@ -53,6 +53,26 @@ export function verifyResponses(action, requests, statuses) {
         assert.fail('Unexpected service response '+status+' for '+route+'. Check for other lab apps.');
     }
     assert.deepEqual(counts,statuses);
+    if (action==='overlap') {
+        const dropped=requests.filter(row=>row.disconnected);
+        assert.equal(dropped.length,1);
+        const [lost]=dropped;
+        assert(lost.route==='relayPull' && ['A','B'].includes(lost.source) && lost.status===undefined);
+        assert(Number.isFinite(lost.waitMs) && lost.waitMs>=5999);
+        const pulls=requests.filter(row=>row.route==='relayPull' && row.source===lost.source);
+        const pending=requests.filter(row=>row.pending);
+        assert.equal(pulls[0],lost);
+        assert(pending.length>0 && pending.length<=6);
+        for (const [i,row] of pending.entries()) {
+            assert.equal(pulls[i+1],row);
+            assert.equal(row.status,409);
+            assert(pulls[i+2]?.time-row.time>=1000, 'Reader retried before Retry-After');
+        }
+        const recovered=pulls[pending.length+1];
+        assert.equal(recovered.status,200);
+        assert(recovered.time>=lost.time+lost.waitMs);
+        assert(requests.some(row=>row.route==='relayPush' && row.status===200));
+    }
 }
 
 // A cold launch may restore a previous end marker. No action on that ID
@@ -159,7 +179,7 @@ export function verifyCallAttempt(root) {
     const pending=action==='pending-end', held=action==='withhold', expires=action==='expire';
     const challenge=action==='hold-challenge', submit=action==='hold-submit', relay=action==='hold-relay';
     const early=challenge || submit, lost=action==='lost-approval', offline=action==='offline-end';
-    assert(pending || held || expires || early || relay || lost || offline || ['end','large-end','collected'].includes(action));
+    assert(pending || held || expires || early || relay || lost || offline || ['end','large-end','collected','overlap'].includes(action));
     const attempts=pending || early ? 1 : 2;
     const approvalsExpected=challenge?0:attempts;
     const negotiating=!early && !pending;

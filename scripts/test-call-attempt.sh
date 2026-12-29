@@ -89,6 +89,7 @@ if [[ -n "$pair_only" ]]; then
     run "$pair_only" enroll
     run "$pair_only" compare
     run "$pair_only" end revoke John Mark
+    if [[ "$pair_only" == developer ]]; then run developer overlap revoke Mark John; fi
     echo "Pair smoke passed for $pair_only."
     exit 0
 fi
@@ -115,6 +116,7 @@ run developer end reset John Mark
 run developer expire grant Mark Mark
 run developer withhold grant John John
 run developer lost-approval revoke Mark Mark
+run developer overlap revoke Mark John
 run developer logs
 run standard end grant John Mark
 run instrumented end revoke Mark John

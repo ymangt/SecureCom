@@ -238,6 +238,27 @@ test('paired checks reject other installations polling the lab and unexpected se
     assert.throws(()=>verifyResponses('end',[],{401:1}),assert.AssertionError);
 });
 
+test('overlap evidence requires a full wait, a typed conflict and recovery by the same side',()=>{
+    const sample=[
+        {route:'relayPull',source:'A',disconnected:true,waitMs:6001,time:40},
+        {route:'relayPush',source:'B',status:200,time:60},
+        {route:'relayPull',source:'A',pending:true,status:409,time:5100},
+        {route:'relayPull',source:'A',status:200,time:6150}
+    ];
+    const check=rows=>verifyResponses('overlap',rows,{200:2,409:1});
+    check(sample);
+    for (const change of [
+        rows=>delete rows[0].disconnected, rows=>delete rows[0].waitMs, rows=>rows[0].waitMs=4000,
+        rows=>delete rows[2].pending, rows=>rows[2].source='B', rows=>rows[3].source='B',
+        rows=>rows[1].route='state', rows=>rows[2].route='hangup', rows=>rows.push(rows.shift()),
+        rows=>rows[3].time=6099, rows=>{ rows[2].time=4800; rows[3].time=6000; }
+    ]) {
+        const rows=structuredClone(sample);
+        change(rows);
+        assert.throws(()=>check(rows),assert.AssertionError);
+    }
+});
+
 test('the disposable privacy check rejects unaliased values without echoing the match',()=>{
     const fields=['callID','challengeID','nonce','payload','spki','mlDsaSignature','data','mlDsaPublicKey'];
     const samples=Object.fromEntries(fields.map(name=>[name,'Raw/'+name+'-Fixture'+'P'.repeat(40)]));

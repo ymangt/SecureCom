@@ -25,10 +25,11 @@ assert(realpathSync(work) === work && (audioSetup || /^Phase23\.[A-Za-z0-9]{8}$/
 assert(['developer','standard','instrumented'].includes(variant) ||
     (variant==='legacy' && action==='enroll'));
 const calls=['end','collected','large-end','pending-end','expire','withhold','lost-approval',
-    'hold-challenge','hold-submit','hold-relay','offline-end'];
+    'hold-challenge','hold-submit','hold-relay','overlap','offline-end'];
 assert(['fresh','enroll','compare','accessibility','logs','upgrade',...calls].includes(action));
 if (action==='offline-end') assert.equal(variant,'standard');
 if (action==='withhold') assert(variant==='developer');
+if (action==='overlap') assert(variant==='developer');
 assert(['grant','revoke','reset'].includes(permission));
 const people = ['John','Mark'];
 assert(people.includes(first) && people.includes(approval));
@@ -109,6 +110,7 @@ const users = () => JSON.parse(readFileSync(join(directory,'state.json'))).users
 const routeCounts = {};
 const statuses = {};
 const traffic = {renew:0, links:0, withheld:0, lost:0, offline:0, session:0, setupLinks:0, peak:0, requests:[]};
+const overlap = action==='overlap' ? Promise.withResolvers() : undefined;
 let endDigest;
 const tcc = ({root}) => execute('/usr/bin/sqlite3','-readonly',join(root,'data/Library/TCC/TCC.db'),
     `select auth_value from access where service='kTCCServiceMicrophone' and client='${bundle}'`) || 'absent';
@@ -157,8 +159,37 @@ server.server.on('request',(req,res)=>{
     const log = {route, time: performance.now()};
     if (link && /^[a-f0-9]{32}\.[AB]\.[a-f0-9]{32}$/.test(link)) log.source = link.split('.')[1];
     traffic.requests.push(log);
+    if (overlap && route==='relayPull' && routeCounts.relayPull===1) {
+        // Disconnect the app only. The real service keeps its original
+        // reader without the client socket's abort signal. No credentials,
+        // call IDs or relay bytes are retained in the test evidence.
+        const chunks=[];
+        req.on('data',chunk=>chunks.push(chunk));
+        req.once('end',()=>{
+            const body=JSON.parse(Buffer.concat(chunks));
+            assert.equal(body.after,0);
+            const started=performance.now();
+            const pending=server.handle('/relayPull',body,req.headers.authorization);
+            assert.equal(activity().pulls,1);
+            log.disconnected=true;
+            res.destroy();
+            pending.then(reply=>{
+                if (reply.idle) log.waitMs=performance.now()-started;
+                overlap.resolve(reply.idle===true);
+            },()=>overlap.resolve(false));
+        });
+        return;
+    }
     const end = res.end.bind(res);
     res.end = (bytes,...options)=>{
+        if (overlap && route==='relayPull' && res.statusCode===409) {
+            const reply=JSON.parse(bytes);
+            if (reply.code==='RELAY_PULL_PENDING') {
+                assert.equal(reply.after,0);
+                assert.equal(res.getHeader('Retry-After'),'1');
+                log.pending=true;
+            }
+        }
         if (res.statusCode===200) {
             if (privacy && ['challenge','approvalRecord','relayPull'].includes(route)) {
                 privacy.observe(JSON.parse(bytes));
@@ -217,6 +248,11 @@ server.server.on('request',(req,res)=>{
             res.end();
             return;
         }
+    }
+    // Hold peer bytes until the real six-second wait completes. Install
+    // the status observer first so delayed writes also enter the evidence.
+    if (overlap && route==='relayPush') {
+        return overlap.promise.then(idle=>idle && !res.destroyed ? handled(req,res) : res.destroy());
     }
     return handled(req,res);
 });
