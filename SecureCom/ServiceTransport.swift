@@ -123,7 +123,7 @@ nonisolated final class V3Transport: Sendable {
         }
         let started = ContinuousClock.now
         do {
-            let (data, response) = try await receive(request, on: session, status: 200)
+            let (data, response) = try await receive(request, on: session, status: 200, route: route)
             let reply = try route.decode(data, profile: profile)
             let version: String?
             if case .view = reply {
@@ -155,12 +155,16 @@ nonisolated final class V3Transport: Sendable {
     // Consume the stream off the UI actor. A missing Content-Length never
     // permits buffering the entire response. Cancel on the first excess byte.
     private func receive(_ request: URLRequest, on session: URLSession,
-                         status: Int) async throws -> (Data, HTTPURLResponse) {
+                         status: Int, route: V3Request? = nil) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let (stream, response) = try await session.bytes(for: request)
+        var conflict: V3Request?
         do {
             guard let http = response as? HTTPURLResponse, http.url == request.url else { throw V3Error.destination }
-            guard http.statusCode == status else {
+            if case .relayPull = route, http.statusCode == 409,
+               http.value(forHTTPHeaderField: "Retry-After") == "1" {
+                conflict = route
+            } else if http.statusCode != status {
                 // The local service uses canonical delay seconds. Never turn
                 // an invalid delay into an immediate or automatically retried POST.
                 if [429, 503].contains(http.statusCode),
@@ -176,8 +180,17 @@ nonisolated final class V3Transport: Sendable {
                 .split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespaces) == "no-store" }) == true
             else { throw V3Error.encoding }
             let limit = status == 204 ? 0 : WireJSON.limit
+            var declaredLength: Int?
             if let length = http.value(forHTTPHeaderField: "Content-Length") {
                 guard let n = Int(length), n >= 0, String(n) == length, n <= limit else { throw V3Error.size }
+                declaredLength = n
+            }
+            if conflict != nil {
+                // URLSession can finish the byte stream on an early EOF,
+                // even without a terminal HTTP chunk. Require a verifiable
+                // length for the one response that can reopen a failed read.
+                guard declaredLength != nil, http.value(forHTTPHeaderField: "Transfer-Encoding") == nil
+                else { throw V3Error.response(409) }
             }
             if status == 200 {
                 guard http.mimeType?.lowercased() == "application/json",
@@ -189,9 +202,20 @@ nonisolated final class V3Transport: Sendable {
                 data.append(byte)
             }
             try Task.checkCancellation()
+            if let declaredLength, data.count != declaredLength { throw V3Error.size }
+            if let conflict {
+                try conflict.checkPendingPull(data)
+                throw V3Error.relayPullPending
+            }
             return (data, http)
         } catch {
             stream.task.cancel()
+            if conflict != nil {
+                // An incomplete or malformed 409 must stay terminal even if
+                // reading its body failed with a transient network error.
+                try Task.checkCancellation()
+                guard case V3Error.relayPullPending = error else { throw V3Error.response(409) }
+            }
             throw error
         }
     }
@@ -245,6 +269,7 @@ private struct ServiceExchange {
             $0.req = alias
             $0.route = endpoint
             if case V3Error.response(let status, _) = error, (100...599).contains(status) { $0.status = status }
+            if case V3Error.relayPullPending = error { $0.status = 409 }
         }
     }
 }

@@ -1,4 +1,13 @@
-import { fail } from './approval-v3.mjs';
+import { fail, ServiceFailure } from './approval-v3.mjs';
+
+// Only a second read of the exact outstanding cursor is retryable. The
+// original reader retains its timer, signal and exclusive claim on the lane.
+export class RelayPullPending extends ServiceFailure {
+    constructor() {
+        super(409,'Pull already pending');
+        this.code = 'RELAY_PULL_PENDING';
+    }
+}
 
 // One writer (the authenticated sender) and one reader (the other slot).
 // The service owns expiry. A waiter never snapshots or extends a lease.
@@ -38,8 +47,11 @@ export class RelayLane {
 
     async pull(after, check, signal) {
         if (this.#closed || signal?.aborted) fail(409,'Relay closed');
-        if (this.#reading) fail(409,'Pull already pending');
         if (after !== this.#ack && after !== this.#offered) fail(409,'Relay cursor conflict');
+        if (this.#reading) {
+            if (after !== this.#ack) fail(409,'Relay cursor conflict');
+            throw new RelayPullPending();
+        }
         this.#reading = true;
         try {
             if (after !== this.#ack) {

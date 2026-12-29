@@ -95,6 +95,58 @@ final class CallLifecycleTests: XCTestCase {
         try await until { model.state.ended && model.stop == nil }
     }
 
+    func testOverlappingPullRetriesTheSameCursorAndFeedsTheOwnerOnce() async throws {
+        let f = try AttemptFixture()
+        defer { f.clean() }
+        let model = f.model()
+        f.lostPull = true
+        f.pendingPulls = 2
+        await model.refresh()
+        model.approveIntent(f.id)
+        try await until { model.stage == .accepted || model.state.ended }
+        XCTAssertEqual(model.stage, .accepted)
+        XCTAssertEqual(Array(f.pulls.prefix(4)), [0, 0, 0, 0])
+        XCTAssertEqual(f.hits[.wire], 1)
+        XCTAssertEqual(f.hits[.approve], 1)
+        XCTAssertEqual(f.owners.count, 1)
+        model.endCall(f.id)
+        try await until { model.state.ended && model.stop == nil }
+    }
+
+    func testEndCancelsPendingPullWithoutPermittingAnotherAttempt() async throws {
+        let f = try AttemptFixture()
+        defer { f.clean() }
+        let model = f.model()
+        f.pendingPulls = 6
+        await model.refresh()
+        model.approveIntent(f.id)
+        try await until { f.pulls == [0] }
+        model.endCall(f.id)
+        try await until { model.state.ended && model.stop == nil }
+        XCTAssertEqual(f.pulls, [0])
+        XCTAssertNil(f.hits[.wire])
+        XCTAssertTrue(f.owners.allSatisfy(\.isRevoked))
+    }
+
+    func testLeaseExpiryWhileWaitingToRetryStopsTheOldReader() async throws {
+        let f = try AttemptFixture()
+        defer { f.clean() }
+        let timer = ManualLeaseClock()
+        let model = f.model(clock: timer.clock)
+        f.clockStart = timer.clock.now()
+        f.pendingPulls = 6
+        await model.refresh()
+        model.approveIntent(f.id)
+        try await until { f.pulls == [0] }
+        XCTAssertEqual(model.state.audioDeadline, timer.clock.now() + .seconds(35))
+        timer.advance(35_000)
+        try await until { model.state.ended && model.stop == nil }
+        XCTAssertEqual(f.pulls, [0])
+        XCTAssertNil(f.hits[.wire])
+        XCTAssertTrue(f.owners[0].isRevoked)
+        XCTAssertEqual(f.ends, [f.id])
+    }
+
     func testNoBilateralClaimWhileFinalPushOrPeerAcceptIsMissing() async throws {
         for missing in [false, true] {
             let f = try AttemptFixture()

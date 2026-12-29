@@ -132,6 +132,20 @@ nonisolated enum V3Request {
         return body
     }
 
+    /// This conflict permits only a retry of the same unconsumed cursor.
+    /// It is never a successful read, an acknowledgement or a lease grant.
+    func checkPendingPull(_ data: Data) throws {
+        guard case .relayPull(let id, let after) = self else { throw V3Error.invalid }
+        var fields = try WireFields(WireJSON.parse(data))
+        guard try fields.take("protocol").text() == "sc3",
+              try fields.take("suite").text() == "0002",
+              try fields.take("code").text() == "RELAY_PULL_PENDING",
+              try fields.take("callID").text() == id,
+              try fields.take("after").uint(0...UInt64(UInt32.max)) == UInt64(after)
+        else { throw V3Error.invalid }
+        try fields.finish()
+    }
+
     func decode(_ data: Data, profile: CallDeployment) throws -> V3Reply {
         var fields = try WireFields(WireJSON.parse(data))
         guard try fields.optional("protocol")?.text() == "sc3", try fields.optional("suite")?.text() == "0002"

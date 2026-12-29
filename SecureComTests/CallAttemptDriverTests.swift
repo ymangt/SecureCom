@@ -72,4 +72,37 @@ final class CallAttemptDriverTests: XCTestCase {
         XCTAssertNil(delay(V3Error.response(409), 0))
         XCTAssertNil(delay(V3Error.encoding, 0))
     }
+
+    func testPendingBudgetCoversOneSixSecondWaitWithoutResettingTransportOrLease() throws {
+        let id = UUID().uuidString.lowercased()
+        let pull = V3Request.relayPull(callID: id, after: 8)
+        let start = ContinuousClock.now, lease = start + .seconds(35)
+        var retries = OrderedRelay.Retries()
+        XCTAssertNil(retries.delay(for: V3Error.relayPullPending,
+                                  route: .relayPush(callID: id, seq: 1, data: Data([1])), now: start, limit: lease))
+        XCTAssertNil(retries.delay(for: V3Error.response(409), route: pull, now: start, limit: lease))
+        XCTAssertNil(retries.retryUntil)
+        var now = start
+        for _ in 0..<6 {
+            let delay = try XCTUnwrap(retries.delay(for: V3Error.relayPullPending, route: pull, now: now, limit: lease))
+            XCTAssertGreaterThan(delay, .seconds(1))
+            XCTAssertLessThanOrEqual(delay, .milliseconds(1078))
+            XCTAssertEqual(retries.retryUntil, start + .seconds(8))
+            now += delay
+        }
+        XCTAssertGreaterThan(now, start + .seconds(6))
+        XCTAssertNil(retries.delay(for: V3Error.relayPullPending, route: pull, now: now, limit: lease))
+
+        var short = OrderedRelay.Retries()
+        XCTAssertNil(short.delay(for: V3Error.relayPullPending, route: pull, now: start, limit: start + .seconds(1)))
+        XCTAssertNil(short.delay(for: URLError(.timedOut), route: pull, now: start + .seconds(1), limit: lease))
+        var mixed = OrderedRelay.Retries()
+        for _ in 0..<4 {
+            XCTAssertNotNil(mixed.delay(for: URLError(.networkConnectionLost), route: pull, now: start, limit: lease))
+            XCTAssertNotNil(mixed.delay(for: V3Error.relayPullPending, route: pull, now: start, limit: lease))
+        }
+        XCTAssertNil(mixed.delay(for: URLError(.networkConnectionLost), route: pull, now: start, limit: lease))
+        XCTAssertNil(mixed.delay(for: V3Error.relayPullPending, route: pull, now: start + .seconds(7), limit: lease))
+        XCTAssertNil(mixed.delay(for: V3Error.response(429, retryAfterSeconds: 10), route: pull, now: start, limit: lease))
+    }
 }

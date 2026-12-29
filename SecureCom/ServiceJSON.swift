@@ -2,6 +2,7 @@ import Foundation
 
 nonisolated enum V3Error: Error, Equatable {
     case invalid, incompatible, destination, size, encoding
+    case relayPullPending
     case response(Int, retryAfterSeconds: UInt32? = nil)
 }
 

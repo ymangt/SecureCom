@@ -266,16 +266,17 @@ extension CallAttemptDriver {
     // At most one request in each direction. A retry has the same immutable
     // route, including its bytes, sequence or acknowledgement cursor.
     private func exchange(_ route: V3Request) async throws -> V3Reply {
-        var retry = 0
+        var retries = OrderedRelay.Retries()
         while true {
             try check()
             guard let model else { throw CancellationError() }
             let state = try await model.permission(for: self)
+            try check()
+            if let limit = retries.retryUntil, .now >= limit { throw V3Error.relayPullPending }
             guard case .active(let deadline?) = state else {
                 try await Task.sleep(for: .milliseconds(100))
                 continue
             }
-            try check()
             do {
                 let response = try await service.send(route)
                 try check()
@@ -290,9 +291,8 @@ extension CallAttemptDriver {
                 return response.reply
             } catch {
                 try check()
-                guard let delay = OrderedRelay.delay(for: error, retry: retry, now: .now, limit: deadline)
+                guard let delay = retries.delay(for: error, route: route, now: .now, limit: deadline)
                 else { throw error }
-                retry += 1
                 try await Task.sleep(for: delay)
             }
         }

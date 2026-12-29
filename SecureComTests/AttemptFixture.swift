@@ -33,6 +33,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     var rejectDirectory: V3Error?
     var rejectApproval: V3Error?
     var conflictAfterAccept: Bool?
+    var pendingPulls = 0
     enum ChangedRecord: CaseIterable { case challenge, time, nonce, spki, signature }
     var replaced: ChangedRecord?
     var missingRecord = 0
@@ -254,6 +255,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             pulls.append(after)
             await suspend(.pull)
             if lostPull { lostPull = false; throw URLError(.networkConnectionLost) }
+            if pendingPulls > 0 { pendingPulls -= 1; throw V3Error.relayPullPending }
             if after == 1, let conflictAfterAccept {
                 ended = conflictAfterAccept
                 throw V3Error.response(409)

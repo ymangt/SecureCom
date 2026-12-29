@@ -1,7 +1,7 @@
 import { phoneAdmission, phoneTransport, serviceProfile } from './phone-policy.mjs';
 import { acceptedRecord, bodyLimit, contextFor, decodeBody, decodeChunk, encodedReply, fail, issue,
     mlDsaKey, ServiceFailure, validateRequest, verifyApproval, version } from './approval-v3.mjs';
-import { RelayLane } from './call-relay.mjs';
+import { RelayLane, RelayPullPending } from './call-relay.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID, createPublicKey, createHash } from 'node:crypto';
@@ -739,22 +739,32 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         const controller = new AbortController();
         res.once('close',()=>{ if (!res.writableFinished) controller.abort(); });
         const timings = [];
-        let result, encoded;
+        // Recheck the same principal and live call after the asynchronous
+        // work, including before returning any retry hint to the reader.
+        function requireCurrentReply(callID) {
+            if (call?.id !== callID || authenticate(req.headers.authorization) !== user)
+                fail(409,'Call is no longer active');
+            requireLive(call,event);
+        }
+        let body, result, encoded;
         try {
             if (req.method !== 'POST') fail(405, 'POST required');
             if (!user && route !== '/register') fail(401, 'Installation not registered');
-            const body = await readRequest(req);
+            body = await readRequest(req);
             if (controller.signal.aborted) return;
             result = await authorizedRequest(route, body, user, timings, event, controller.signal);
             if (isRelay || route === '/token') {
-                if (call?.id !== result.callID) fail(409,'Call is no longer active');
-                requireLive(call,event);
+                requireCurrentReply(result.callID);
                 if (route === '/token' && (call.uncertain.size || presence.get(user)?.id !== result.presenceID ||
                     result.recoveryID !== call.recovery?.id)) fail(409,'Token request conflict');
             }
             encoded = encodedReply(result);
         } catch (error) {
             if (!req.complete) res.setHeader('Connection','close');
+            if (error instanceof RelayPullPending) {
+                try { requireCurrentReply(body.callID); }
+                catch (inactive) { error = inactive; }
+            }
             const known = error instanceof ServiceFailure;
             res.statusCode = known ? error.status : 500;
             if (res.statusCode === 429) res.setHeader('Retry-After','1');
@@ -768,7 +778,12 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             }[message];
             event?.('reject', { status: res.statusCode, reason: reason ?? 'rejection' });
             result = route === '/register' ? {error:message} : {...version,error:message};
+            if (error instanceof RelayPullPending) {
+                res.setHeader('Retry-After','1');
+                result = {...version,callID:body.callID,after:body.after,code:error.code};
+            }
             encoded = encodedReply(result);
+            if (error instanceof RelayPullPending) res.setHeader('Content-Length',Buffer.byteLength(encoded));
         }
         if (controller.signal.aborted || res.destroyed) return;
         if (timings.length) res.setHeader('Server-Timing', timings.join(', '));

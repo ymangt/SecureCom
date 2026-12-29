@@ -37,7 +37,13 @@ Use POST, UTF-8 JSON, an Authorization bearer header and no redirects. The [requ
 
 A challenge lasts 60 seconds. The first acceptance starts a separate 60-second window for the second approval. Check both deadlines again after signature verification. A result at either boundary is late. The second acceptance starts two 35-second leases. Either expiry closes the call. Room tokens are valid for 60 seconds, identify one participant and one two-person room, and permit microphone publication and subscription with data publication disabled. Issuance does not extend either lease.
 
-Each [relay direction](../Backend/call-relay.mjs) holds up to eight unacknowledged chunks of at most 8,192 bytes. Only the last identical push is retryable. A pull repeats the next chunk until acknowledged and can wait up to six seconds when empty. Relay traffic has its own per-slot quota and Swift connection pool. The [transport](../SecureCom/ServiceTransport.swift) exposes valid retry delays in seconds for 429 and 503. The app driver must keep any retry within the original lease.
+### Interrupted relay reads
+
+Each [relay direction](../Backend/call-relay.mjs) holds up to eight unacknowledged chunks of at most 8,192 bytes. Only the last identical push is retryable. A pull repeats the next chunk until acknowledged and can wait up to six seconds when empty. Relay traffic has its own per-slot quota and Swift connection pool.
+
+After a lost connection, the original reader may still be waiting. A second authenticated pull for the same live call, participant and `after` position gets HTTP 409 with `Retry-After: 1` and a closed JSON response containing `protocol`, `suite`, `callID`, `after` and `code` set to `RELAY_PULL_PENDING`. The service sends a fixed `Content-Length`. A missing or mismatched length or a chunked conflict response makes the conflict terminal. The first reader keeps its original deadline. The retry cannot displace it, advance the cursor or renew a lease.
+
+The [client](../SecureCom/OrderedRelay.swift) checks the exact response and waits at least a second plus jitter. It schedules at most six such retries per read and stops starting retries eight seconds after the first pending response or at the earlier lease deadline. Ordinary connection failures and eligible 429 or 503 replies share a separate four-retry limit. Neither budget resets the other. All other 409 responses remain terminal for that exchange. End and expiry take precedence over a waiting retry.
 
 ## Initial audio authorization
 

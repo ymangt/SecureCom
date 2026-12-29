@@ -87,7 +87,44 @@ final class ServiceTransportTests: XCTestCase {
         }
     }
 
+    func testOnlyAnExactPendingPullCanMakeAConflictRetryable() async throws {
+        let body = #"{"protocol":"sc3","suite":"0002","callID":"\#(id)","after":2,"code":"RELAY_PULL_PENDING"}"#
+        let pull = V3Request.relayPull(callID: id, after: 2)
+        let hint = "Retry-After: 1\r\n"
+        for chunked in [true, false] {
+            try await exercise(Data(body.utf8), route: pull, chunked: chunked, extra: hint,
+                               status: "409 Conflict", expected: chunked ? .response(409) : .relayPullPending)
+            // Valid JSON alone cannot authorize a retry if the HTTP
+            // response ends before its framing is complete.
+            try await exercise(Data(body.utf8), route: pull, chunked: chunked, extra: hint,
+                               status: "409 Conflict", interrupted: true, expected: .response(409))
+        }
+        for route: V3Request in [.state(), .approvalRecord(callID: id, slot: 1),
+            .relayPush(callID: id, seq: 1, data: Data([1])), .relayPull(callID: id, after: 1),
+            .relayPull(callID: UUID().uuidString.lowercased(), after: 2)] {
+            try await exercise(Data(body.utf8), route: route, extra: hint,
+                               status: "409 Conflict", expected: .response(409))
+        }
+        for (key, value) in [("sc3","sc2"), ("0002","0001"), ("PENDING","INVALID"),
+                             (#""after":2"#, #""after":2,"after":2"#),
+                             (#""after":2"#, #""after":"2""#), ("}", #","idle":true}"#)] {
+            let bad = body.replacingOccurrences(of: key, with: value)
+            try await exercise(Data(bad.utf8), route: pull, extra: hint,
+                               status: "409 Conflict", expected: .response(409))
+        }
+        for header in ["", "Retry-After: 0\r\n", "Retry-After: 01\r\n", "Retry-After: 10\r\n", hint + hint] {
+            try await exercise(Data(body.utf8), route: pull, extra: header,
+                               status: "409 Conflict", expected: .response(409))
+        }
+        try await exercise(Data(body.utf8), route: pull, extra: hint, status: "409 Conflict",
+                           cache: "no-cache", expected: .response(409))
+        try await exercise(Data(body.utf8), route: pull, extra: hint, status: "403 Forbidden",
+                           expected: .response(403))
+        try await exercise(Data(body.utf8), route: pull, extra: hint, expected: .invalid)
+    }
+
     func testStreamLimitsOverLoopbackAndUntrustedHeaders() async throws {
+        try await exercise(idle, interrupted: true, expected: .size)
         for count in [16383,16384,16385] {
             let body = idle + Data(repeating: 32, count: count - idle.count)
             for chunked in [true, false] {
@@ -158,10 +195,12 @@ final class ServiceTransportTests: XCTestCase {
         return try V3Transport(profile: profile, enrollment: enrollment)
     }
 
-    private func exercise(_ data: Data, chunked: Bool = false, extra: String = "",
+    private func exercise(_ data: Data, route: V3Request = .state(), chunked: Bool = false, extra: String = "",
                           status: String = "200 OK", cache: String = "no-store",
-                          type mime: String = "application/json; charset=utf-8", expected: V3Error? = nil) async throws {
-        let framing = chunked ? "Transfer-Encoding: chunked" : "Content-Length: \(data.count)"
+                          type mime: String = "application/json; charset=utf-8", interrupted: Bool = false,
+                          expected: V3Error? = nil) async throws {
+        let length = data.count + (interrupted ? 1 : 0)
+        let framing = chunked ? "Transfer-Encoding: chunked" : "Content-Length: \(length)"
         var wire = Data("HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nCache-Control: \(cache)\r\n\(extra)\(framing)\r\nConnection: close\r\n\r\n".utf8)
         if chunked {
             for offset in stride(from: 0, to: data.count, by: 311) {
@@ -169,17 +208,21 @@ final class ServiceTransportTests: XCTestCase {
                 wire += Data((String(end - offset, radix: 16) + "\r\n").utf8)
                 wire += data[offset..<end] + Data("\r\n".utf8)
             }
-            wire += Data("0\r\n\r\n".utf8)
+            if !interrupted { wire += Data("0\r\n\r\n".utf8) }
         } else { wire += data }
         let server = try LoopbackReply(wire)
         defer { server.listener.cancel() }
         let client = try await connect(server)
         do {
-            let result = try await client.send(.state())
+            let result = try await client.send(route)
             guard case .view(let view) = result.reply else { return XCTFail() }
             XCTAssertNil(view.state.callID)
             XCTAssertNil(expected)
             XCTAssertLessThanOrEqual(result.started, ContinuousClock.now)
+        } catch let network as URLError where interrupted && status == "200 OK" {
+            // For a broken success response URLSession can report the lost
+            // connection itself. A 409 must always retain its terminal status.
+            XCTAssertEqual(network.code, .networkConnectionLost)
         } catch {
             let context = "bytes \(data.count), chunked \(chunked), error \(type(of: error))"
             XCTAssertNotNil(expected, context)

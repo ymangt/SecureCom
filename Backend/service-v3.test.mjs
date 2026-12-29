@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createService } from './server.mjs';
@@ -622,6 +622,163 @@ test('two simultaneous approvals are ordered once in the captured service',async
     }
     assert.equal(events.filter(e=>e.kind==='consumed').length,2);
     assert.equal(events.filter(e=>e.kind==='reject' && e.reason==='replay').length,2);
+});
+
+test('half-open relay pull keeps its reader, distinguishes conflicts and preserves an unacknowledged chunk', async t=>{
+    const s=await service(t);
+    await s.both();
+    const origin=await s.listen(), callID=await s.pair();
+    const body={callID,after:0}, route='relayPull';
+    // Lose only the client leg. The server still owns the original pull.
+    const upstream=Promise.withResolvers();
+    const proxy=createServer(req=>{
+        const forwarded=httpRequest(origin+'/'+route,{method:'POST',headers:req.headers},reply=>{
+            const chunks=[];
+            reply.on('data',chunk=>chunks.push(chunk));
+            reply.once('end',()=>upstream.resolve(Buffer.concat(chunks)));
+        });
+        forwarded.on('error',upstream.resolve);
+        req.pipe(forwarded);
+    });
+    t.after(()=>{ proxy.closeAllConnections(); proxy.close(); });
+    proxy.listen(0,'127.0.0.1');
+    await once(proxy,'listening');
+    const client=new AbortController();
+    const lost=assert.rejects(fetch('http://127.0.0.1:'+proxy.address().port+'/'+route,{
+        method:'POST',signal:client.signal,body:encode({...version,...body}),
+        headers:{authorization:s.auth(1),'content-type':'application/json'},
+    }),{name:'AbortError'});
+    await observe(()=>s.activity().pulls===1);
+    client.abort();
+    await lost;
+    const overlaps=await Promise.all(Array.from({length:4},()=>s.post(1,route,body)));
+    for (const response of overlaps) {
+        assert.equal(response.status,409);
+        assert.equal(response.headers.get('retry-after'),'1');
+        assert.equal(response.headers.get('cache-control'),'no-store');
+        const data=await response.bytes();
+        assert.equal(response.headers.get('content-length'),String(data.length));
+        assert.equal(response.headers.get('transfer-encoding'),null);
+        assert.deepEqual(JSON.parse(Buffer.from(data)),{...version,...body,code:'RELAY_PULL_PENDING'});
+    }
+    assert.equal(s.activity().pulls,1);
+    for (const [i,change,status] of [[null,{},401],[1,{callID:randomUUID()},409],[1,{after:1},409]]) {
+        const rejected=await s.post(i,route,{...body,...change});
+        assert.equal(rejected.status,status);
+        assert.equal(rejected.headers.get('retry-after'),null);
+        assert.equal((await rejected.json()).code,undefined);
+    }
+    const unknown=await s.post(1,route,body,{headers:{authorization:'Bearer '+randomID()}});
+    assert.equal(unknown.status,401);
+    assert.equal((await unknown.json()).code,undefined);
+    // The other authenticated participant has an independent direction,
+    // even with a byte-identical request and the same cursor.
+    const reverse=s.post(0,route,body);
+    await observe(()=>s.activity().pulls===2);
+    const opposite={callID,seq:1,data:'AQ=='};
+    await s.submit(1,'relayPush',opposite);
+    assert.deepEqual(await (await reverse).json(),{...version,...opposite});
+    assert.equal(s.activity().pulls,1);
+    const first={callID,seq:1,data:'Ag=='};
+    await s.submit(0,'relayPush',first);
+    const repeated=await (await s.post(1,route,body)).json();
+    assert.deepEqual(repeated,{...version,...first});
+    const next=s.post(1,route,{callID,after:1});
+    await observe(()=>s.activity().pulls===1);
+    // A late response to the original cursor cannot consume the next chunk.
+    assert.deepEqual(JSON.parse(await upstream.promise),repeated);
+    const stale=await s.post(1,route,body);
+    assert.equal(stale.status,409);
+    assert.equal((await stale.json()).error,'Relay cursor conflict');
+    await s.submit(0,'relayPush',{callID,seq:2,data:'Aw=='});
+    assert.deepEqual(await (await next).json(),{...version,callID,seq:2,data:'Aw=='});
+});
+
+test('pending retries never reset six seconds, renew either lease or survive End or replacement', async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    let now=1800000000000;
+    const tick=ms=>{ now+=ms; t.mock.timers.tick(ms); };
+    const s=await service(t,{now:()=>now});
+    await s.both();
+    const callID=await s.pair();
+    const pull=(after=0)=>s.submit(0,'relayPull',{callID,after});
+    const original=pull().catch(error=>error);
+    for (const ms of [120,220,420,840,1000,1000,1000,1399]) {
+        tick(ms);
+        await assert.rejects(pull(),{status:409,code:'RELAY_PULL_PENDING'});
+        await assert.rejects(pull(1),{status:409,message:'Relay cursor conflict'});
+        assert.equal(s.activity().pulls,1);
+    }
+    tick(1);
+    assert.deepEqual(await original,{...version,callID,idle:true});
+    assert.equal((await s.submit(0,'state')).audioLeaseRemainingMs,29000);
+    const waiting=assert.rejects(pull(),{status:409,message:'Call is no longer active'});
+    const send=s.submit(1,'relayPush',{callID,seq:1,data:'Ag=='});
+    const end=s.submit(1,'hangup',{callID,action:'cancel'});
+    const fresh=s.submit(1,'call');
+    await Promise.all([waiting,send,end]);
+    assert.notEqual((await fresh).callID,callID);
+    await assert.rejects(pull(),{status:409,message:'Call is no longer active'});
+    assert.equal(s.activity().queuedBytes,0);
+    assert.equal(s.activity().pulls,0);
+});
+
+test('expiry between admission and the HTTP reply suppresses the pending hint',async t=>{
+    let now=1800000000000, expireAfterAdmission=false;
+    const s=await service(t,{now:()=>{
+        if (expireAfterAdmission) {
+            expireAfterAdmission=false;
+            queueMicrotask(()=>now++);
+        }
+        return now;
+    }});
+    await s.both();
+    await s.listen();
+    const callID=await s.pair(), request={callID,after:0};
+    const held=s.post(1,'relayPull',request);
+    await observe(()=>s.activity().pulls===1);
+    now+=34999;
+    expireAfterAdmission=true;
+    const retry=await s.post(1,'relayPull',request);
+    for (const response of [retry,await held]) {
+        assert.equal(response.status,409);
+        assert.equal(response.headers.get('retry-after'),null);
+        assert.deepEqual(await response.json(),{...version,error:'Call is no longer active'});
+    }
+    assert.equal((await s.submit(0,'state')).termination.reason,'reconnectExpired');
+    assert.equal(s.activity().pulls,0);
+});
+
+test('overlap consumes the relay quota but cannot delay hangup or send bytes after expiry',async t=>{
+    let now=1800000000000;
+    const s=await service(t,{now:()=>now});
+    await s.both();
+    await s.listen();
+    const callID=await s.pair(), request={callID,after:0};
+    const held=s.post(1,'relayPull',request);
+    await observe(()=>s.activity().pulls===1);
+    for (let i=1;i<80;i++) {
+        const pending=await s.post(1,'relayPull',request);
+        assert.equal(pending.status,409);
+        assert.equal((await pending.json()).code,'RELAY_PULL_PENDING');
+    }
+    const denied=await s.post(1,'relayPull',request);
+    assert.equal(denied.status,429);
+    assert.equal(denied.headers.get('retry-after'),'10');
+    assert.equal((await s.post(1,'hangup',{callID})).status,200);
+    const closed=await held;
+    assert.equal(closed.status,409);
+    assert.equal((await closed.json()).code,undefined);
+
+    const next=await s.pair();
+    const late=assert.rejects(s.submit(0,'relayPull',{callID:next,after:0}),{status:409,message:'Call is no longer active'});
+    now+=34999;
+    await assert.rejects(s.submit(0,'relayPull',{callID:next,after:0}),{code:'RELAY_PULL_PENDING'});
+    const write=s.submit(1,'relayPush',{callID:next,seq:1,data:'AQ=='});
+    now++;
+    await Promise.all([late,write]);
+    assert.equal(s.activity().queuedBytes,0);
+    assert.equal((await s.submit(1,'state')).termination.reason,'reconnectExpired');
 });
 
 test('aborted HTTP pull frees its lane, retries deliver unchanged, traffic cannot starve control',async t=>{
