@@ -408,8 +408,12 @@ final class TwoSimulatorCallTests: XCTestCase {
                 screen.lifetime = .keepAlways
                 add(screen)
                 try ready("checked")
-                if scenario != "expire", name == (round == 0 ? first : (first == "John" ? "Mark" : "John")) {
-                    waitForPeer("checked")
+                let endingRole = round == 0 ? first : (first == "John" ? "Mark" : "John")
+                let shouldEnd = scenario != "expire" && name == endingRole
+                // At AX5 one phone can still be scrolling to End while its
+                // peer searches for a revocation that cannot exist yet.
+                if shouldEnd || scenario == "large-end" { waitForPeer("checked") }
+                if shouldEnd {
                     if scenario == "hold-relay" {
                         waitForHold(marker(name, "held"))
                         expect("Securing call", in: "call-heading", app: app)
@@ -549,9 +553,8 @@ final class TwoSimulatorCallTests: XCTestCase {
 
     @MainActor
     private func assertRevoked(in app: XCUIApplication, timeout: TimeInterval = 12, final: Bool = true) {
-        let revoked = app.descendants(matching: .any)["call-approvals-revoked"].firstMatch
-        reveal(revoked, in: app, towardTop: true, button: false)
-        XCTAssertTrue(revoked.waitForExistence(timeout: timeout))
+        // Reacquire the lazy row if the layout changes as the call ends.
+        expect("Approvals revoked", in: "call-approvals-revoked", app: app, timeout: timeout)
         expect("Locked", in: "room-access", app: app)
         assertOff(app)
         guard final else { return }
