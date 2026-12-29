@@ -125,10 +125,13 @@ def tests(source, group):
             change("generation", "markerLatencyUs 2 1 ", field(1, 1), "marker generations")
             change("callback gap", "callbackGapUs ", field(3, -1), "callback samples")
         if group == "sdk":
+            change("missing preflight timer", "stopped shorter-preflight", lambda s:"")
             change("missing refusal", "refusal quick-reconnect ", lambda s:"")
             change("wrong SDK actor", "sdk-event paused-new-track ", lambda s:s[:-1]+"2")
         if group == "direct":
             change("missing stop after interruption", "stopped interrupt", lambda s:"")
+            change("missing main actor stop", "stopped block-main-progress", lambda s:"")
+            change("missing main actor expiry", "refusal block-main-lease 1 ", lambda s:"")
             change("missing owner verdict", "owner disposal ", lambda s:"")
         if group in {"package","direct"}:
             change("wrong order cause", "refusal out-of-order ", lambda s:s.replace("-recovery","-grant"),
@@ -156,13 +159,17 @@ def tests(source, group):
             _, _, raw = original.splitlines()[0].split(" ",2)
             fields = ["encoded", "received", "inserted", "slot", "g"]
             if group == "observed":
-                fields += ["queueDrops", "unreceived", "irregular", "serverWrites", "sealAttempts"]
+                fields += ["queueDrops", "unreceived", "irregular", "serverWrites", "sealAttempts",
+                           "captureCallbacks", "renderCallbacks"]
                 reject("inconsistent tail", original.replace('"tailOnly":true','"tailOnly":false',1))
             else:
                 fields += ["unobservedAtClose", "ingress", "checkpoint"]
             for field in fields:
                 result = json.loads(raw)
-                result["totals"][0][field] += 1
+                if field in ("captureCallbacks", "renderCallbacks"):
+                    result["totals"][0][field] = 0
+                else:
+                    result["totals"][0][field] += 1
                 reject(field, original.replace(raw, json.dumps(result),1))
             result = json.loads(raw)
             result["blanks"]["failed"] = -1

@@ -119,9 +119,12 @@ bash scripts/test-protected-packets.sh "$second" "$FIXTURE_SIMULATOR_ID"
 bash scripts/build-protected-probes.sh "$w"
 bash scripts/build-observed-client.sh "$w"
 python3.13 -B scripts/test-protected-offer.py "$w" "$FIXTURE_SIMULATOR_ID"
+python3.13 -B scripts/test-protected-offer.py "$w" "$FIXTURE_SIMULATOR_ID" --publication
+python3.13 -B scripts/test-protected-offer.py "$w" "$FIXTURE_SIMULATOR_ID" --transport
 bash scripts/build-frame-peer.sh Forwarding
 bash scripts/build-frame-receipts.sh
 bash scripts/build-frame-receipts.sh --integrated "$w"
+python3.13 -B scripts/test-protected-stops.py "$w" "$FIXTURE_SIMULATOR_ID"
 bash scripts/node.sh scripts/test-protected-classifier.mjs "$w"
 for group in direct package sdk observed external; do
     bash scripts/test-protected-matrix.sh "$w" "$FIXTURE_SIMULATOR_ID" "$group"
@@ -132,7 +135,7 @@ done
 | --- | --- |
 | direct | Optimized library, SDK and RTC objects with a separately linked manual audio harness. Tests both legitimate media and refusal across setup, activation, recovery, cancellation and shutdown. |
 | package | Consumer of only the public framework API. The suite excludes private engine inspection and sample injection. A separate unprivileged client exercises replacement under the same identity. |
-| sdk | A separately compiled, testable copy of the SDK with [internal callback probes](../ProtectedMediaHarness/Integrated/SDKProbes.swift). Exercise reconnect, republish, track, participant, permission and token changes both during playback and while waiting for peer PAUSE. |
+| sdk | A separately compiled, testable copy of the SDK with [internal callback probes](../ProtectedMediaHarness/Integrated/SDKProbes.swift). Exercise reconnect, republish, track, participant, permission and token changes both during playback and while waiting for peer PAUSE. Separately shorten the lease while a check-in is waiting for evidence. The pending response must not move the newly shortened native cutoff. |
 | observed | Independent simulator-only CryptoKit verifier and ephemeral per-frame ledger joined to the local server and socket receipts. Includes first and last synthetic markers across recovery. After finite input, hold further synthetic silence outside the gate and wait for a stable, matched boundary. |
 | external | The unchanged packaged client and a separate keyless server. Match final encoder dispositions, counters, header shape, ingress, writes and receiver counts. The test waits for a bidirectional progress checkpoint and counts any subsequent traffic through close. A missing observation fails this run. The server cannot authenticate SFrame or prove playout. |
 
@@ -166,7 +169,9 @@ The [shutdown fixture](../ProtectedMediaHarness/ProtectedShutdown.cpp) first ins
 
 ### Initial sender negotiation
 
-A local publication can finish before its sender has a synchronization source identifier (SSRC). If the remote track arrives first, the session waits for that one missing value inside the original subscription deadline. Both track watchers remain installed. Binding is attempted once. A changed binding, invalid encoding or timeout closes the attempt before input.
+Publication can finish before the sender has a synchronization source identifier (SSRC) or both connections report readiness. The session watches the exact track and transport pair before waiting. The original six-second subscription budget covers the initial sender source and both initial connections together. Only a single active encoding awaiting its first SSRC or the original connections reporting new or connecting may wait. Failure, disconnect, retirement, an invalid binding or expiry closes the attempt. Recheck before the one native bind. After binding, both connections must stay connected.
+
+Use `--publication` to delay each endpoint independently just before and just after its real audio publication by 125 or 4,639 ms. With `--transport`, a disposable SDK reports an already connected initial publisher or subscriber as new or connecting for 350 ms. The call must still complete. A persistent wait must time out and a failed state must stop on the first check, both before probes. Each group runs 32 cases across the caller and approval orders. No test delay or readiness override enters the distributed SDK.
 
 The [publisher ordering check](../scripts/test-protected-offer.py) above copies the test SDK into a new private directory. It holds the responder’s first publisher offer until that endpoint observes the missing SSRC. Run these three cases with each caller and both approval orders.
 
@@ -190,10 +195,10 @@ The runner deletes only the temporary simulator. It keeps the boot log, both tri
 
 ### Replay startup checks offline
 
-After a successful first-boot comparison and all 12 publisher cases on the same build, keep the two result directories printed by the runners. Set `offer` to the publisher test directory.
+Keep the successful startup pair and the three setup directories from the same build. Set `offer`, `publication` and `transport` to the result directories printed by the corresponding commands.
 
 ```bash
-python3.13 -B scripts/test-protected-startup-evidence.py "$startup" "$offer"
+python3.13 -B scripts/test-protected-startup-evidence.py "$startup" "$offer" "$publication" "$transport"
 ```
 
 The [replay test](../scripts/test-protected-startup-evidence.py) rechecks the originals before and after changing temporary copies. It checks for a failed first call hidden by a successful next call, altered timing or roles, missing receipts, conflicting shutdown results and progress attributed to the wrong phone. It needs no simulator, microphone or service. Use a new publisher run if your old records lack exit codes.

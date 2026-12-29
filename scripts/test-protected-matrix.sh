@@ -8,7 +8,7 @@ work=$1
 device=$2
 group=$3
 [[ $work = /* && -d $work && $device =~ ^[a-fA-F0-9-]{36}$ ]] || exit 2
-unset SC_PACKAGE SC_EXTERNAL SC_AUDIT SC_ABRUPT SC_SDK_PROBES SC_TRACE
+unset SC_PACKAGE SC_EXTERNAL SC_AUDIT SC_ABRUPT SC_SDK_PROBES SC_TRACE SC_STOP_CHECKS
 export SC_TEST_SUITE=0002
 server=Backend/private/bin/livekit-server
 client="$work/protected-client"

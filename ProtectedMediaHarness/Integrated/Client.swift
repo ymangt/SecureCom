@@ -80,11 +80,16 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var times: [UInt64]?
         var end: String?
         var evidence: Int?
+        var retired: [StopSample]?
+    }
+    struct StopSample: Encodable {
+        let generation: UInt32
+        let captureCallbacks, renderCallbacks: Int
     }
     static func emit(_ reply: Reply) throws {
         ApprovalFixture.send(String(decoding:try JSONEncoder().encode(reply),as:UTF8.self))
     }
-    static func send(_ output: ProtectedAudioCall.Output) throws {
+    static func send(_ output: ProtectedAudioCall.Output, retired: [StopSample]? = nil) throws {
         #if SC_OBSERVER
         let records = output.phase == .closed ? finishEvidence() : nil
         if output.phase == .closed && records == nil { throw Stop.probe }
@@ -95,7 +100,8 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                        encoded:output.encoded, submitted:output.submitted, droppedBeforePacer:output.droppedBeforePacer,
                        sealed:output.sealed, sent:output.sent, received:output.received,
                        probes:output.probes, inserted:output.inserted, ignored:output.discarded,
-                       capture:output.inputAdmitted, render:output.playoutAdmitted,end:output.end?.rawValue,evidence:records?.count))
+                       capture:output.inputAdmitted, render:output.playoutAdmitted,end:output.end?.rawValue,
+                       evidence:records?.count,retired:retired))
         if let records {
             for i in stride(from:0,to:records.count,by:8192) {
                 ApprovalFixture.send(records.subdata(in:i..<min(i+8192,records.count)).base64EncodedString())
@@ -175,6 +181,18 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var recovery: String?
         var state = ProtectedStage.fresh
         var previous: ProtectedAudioCall.Output?
+        #if SC_OBSERVER
+        var retired = [StopSample]()
+        func sampleStop() async throws -> StopSample {
+            try confirmStop()
+            let counts = (capture.count, render.count)
+            try await Task.sleep(for:.milliseconds(60))
+            try confirmStop()
+            guard counts == (capture.count, render.count), counts.0 > 0, counts.1 > 0
+            else { throw Stop.stillRunning }
+            return StopSample(generation:generation, captureCallbacks:counts.0, renderCallbacks:counts.1)
+        }
+        #endif
         for _ in 0..<3000 {
             guard let line = readLine(), line.utf8.count <= 145000 else { throw Stop.input }
             let request = try JSONDecoder().decode(Request.self,from:Data(line.utf8))
@@ -236,6 +254,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 case "eof": event = .endOfStream
                 #if !SC_PACKAGE
                 #if SC_SDK_PROBES
+                case "shorter-preflight":
+                    guard state == .released else { throw Stop.phase }
+                    try await call.fixturePreflight(grant())
+                    try emit(Reply(phase:"expired"))
+                    continue
                 case "sdk-event":
                     guard let fault=request.race, state == .released || state == .pausing else { throw Stop.phase }
                     try await call.fixtureSDKEvent(fault)
@@ -252,6 +275,12 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     try audio.setEngineAvailability(.none)
                     try emit(Reply(phase:"blocked"))
                     continue
+                case "block-main-lease", "block-main-progress":
+                    guard state == .released, let progress = previous?.duplexProgress?.at else { throw Stop.phase }
+                    try await blockMain(lease:request.cmd == "block-main-lease", progress:progress,
+                                        capture:capture, render:render)
+                    try emit(Reply(phase:"quiet"))
+                    continue
                 case "quiet":
                     // Observe the engine before re-entering the call actor.
                     guard !audio.isEngineRunning, !audio.engineAvailability.isInputAvailable,
@@ -265,6 +294,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 case "pause": event = .pause
                 case "replace":
                     guard let token = request.token else { throw Stop.input }
+                    #if SC_OBSERVER
+                    guard state == (slot == initiator ? .parked : .replacing) else { throw Stop.phase }
+                    retired.append(try await sampleStop())
+                    #endif
                     generation += 1
                     let next = UUID().uuidString.lowercased()
                     guard next != session, request.session == nil else { throw Stop.input }
@@ -291,7 +324,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     let early = capture.state.withLock { $0.early } + render.state.withLock { $0.early }
                     guard early == 0 else { throw Stop.probe }
                     let blocks = request.blocks ?? 362
-                    try await feed(sample,blocks:blocks,capture:capture)
+                    try await feed(sample,blocks:blocks,capture:capture,call:call)
                     let readings = [("input",capture.finish()), ("samples",render.finish())]
                     for (side,reading) in readings {
                         let bytes = reading.samples.withUnsafeBytes { Data($0) }
@@ -348,10 +381,19 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 state = result.phase
                 guard state == .released || (!result.inputAdmitted && !result.playoutAdmitted) else { throw Stop.phase }
                 if state == .closed {
-                    guard result.end != nil, !result.wire.isEmpty, await call.close(), await call.close()
+                    guard result.end != nil, !result.wire.isEmpty, await call.close(), await call.close(),
+                          let stop = await call.retirement, stop.generation == result.generation,
+                          stop.sealed == result.sealed, stop.sent == result.sent,
+                          stop.received == result.received, stop.inserted == result.inserted
                     else { throw Stop.engine }
                     try confirmStop()
+                    #if SC_OBSERVER
+                    guard stop.released else { throw Stop.phase }
+                    retired.append(try await sampleStop())
+                    try send(result,retired:retired)
+                    #else
                     try send(result)
+                    #endif
                     return
                 }
                 try send(result)
@@ -385,7 +427,24 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     }
 
     #if !SC_PACKAGE
-    static func feed(_ data: Data, blocks: Int, capture: Probe) async throws {
+    // Keep the simulator main actor occupied through both observations.
+    // Neither test endpoint supplies a poll, revoke or End to cause the stop.
+    @MainActor static func blockMain(lease: Bool, progress: ContinuousClock.Instant,
+                                     capture: Probe, render: Probe) throws {
+        MainActor.preconditionIsolated()
+        guard ContinuousClock.now < progress + .milliseconds(350), AudioManager.shared.engineAvailability.isInputAvailable,
+              capture.count > 0, render.count > 0 else { throw Stop.noEngine }
+        Thread.sleep(forTimeInterval:lease ? 0.90 : 2.25)
+        try confirmStop()
+        let counts = (capture.count,render.count)
+        Thread.sleep(forTimeInterval:0.06)
+        try confirmStop()
+        guard counts == (capture.count,render.count),
+              ContinuousClock.now < progress + .milliseconds(lease ? 1900 : 3200)
+        else { throw Stop.stillRunning }
+    }
+
+    static func feed(_ data: Data, blocks: Int, capture: Probe, call: ProtectedAudioCall) async throws {
         guard (1...362).contains(blocks), let format = AVAudioFormat(standardFormatWithSampleRate:48000,channels:1)
         else { throw Stop.input }
         let pcm = data.withUnsafeBytes { Array($0.bindMemory(to:Int16.self)) }
@@ -403,8 +462,15 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         // Queue this finite reference without depending on a producer task
         // waking between callbacks. Still observe the entire untrimmed input
         // and receiver streams and enforce the original wall-clock limits.
+        var next = ContinuousClock.now
         while capture.count < baseline + 2 * blocks {
             guard ContinuousClock.now < deadline else { throw Stop.delay }
+            if ContinuousClock.now >= next {
+                let sample = try await call.advance(.poll)
+                guard sample.phase == .released, sample.wire.isEmpty, sample.inputAdmitted,
+                      !sample.systemInputRunning else { throw Stop.phase }
+                next = .now + .milliseconds(120)
+            }
             try await Task.sleep(for:.milliseconds(4))
         }
         try await Task.sleep(for:.milliseconds(250))

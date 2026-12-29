@@ -23,8 +23,9 @@ EVENTS = {p+e for p in ("", "paused-") for e in
           ("quick-reconnect full-reconnect republish none-track gcm-track participant new-track "
            "new-owner second-track wrong-source lost-track token-change permission-denial wrong-removal").split()}
 BASE = {"smoke", "recover", "fragment", "defer", "renew"}
-CASES = {"direct": SHARED | BARRIERS | {"markers", "pause", "drop", "interrupt", "block"},
-         "package": SHARED | BARRIERS, "sdk": EVENTS | {"close", "recover", "tamper-available"},
+CASES = {"direct": SHARED | BARRIERS | {"markers", "pause", "drop", "interrupt", "block",
+                                       "block-main-lease", "block-main-progress"},
+         "package": SHARED | BARRIERS, "sdk": EVENTS | {"close", "recover", "tamper-available", "shorter-preflight"},
          "observed": BASE | {"markers"}, "external": BASE}
 
 
@@ -74,7 +75,7 @@ def inputs_for(work, group):
 
 def receipts(report, group, mode, summary):
     rows = summary["totals"]
-    expected = [(g, s) for g in range(1, 3 if mode == "recover" else 2) for s in (1, 2)]
+    expected = [(g, s) for g in range(1, 3 if mode in ("recover", "delay-parking") else 2) for s in (1, 2)]
     require([(r["g"],r["slot"]) for r in rows] == expected, "directions or generations")
     for row in rows:
         fields = ["encoded", "submitted", "droppedBeforePacer", "sent", "received", "inserted"]
@@ -86,7 +87,8 @@ def receipts(report, group, mode, summary):
                 (group != "observed" or row["withheld"] >= 2), "probe coverage")
         if group == "observed":
             fields += ["sealAttempts", "heldAtSource", "queueDrops", "gateRefusals", "sealed", "unsent",
-                       "serverWrites", "withheld", "irregular", "unreceived"]
+                       "serverWrites", "withheld", "irregular", "unreceived", "captureCallbacks", "renderCallbacks"]
+            require(row.get("captureCallbacks", 0) > 0 and row.get("renderCallbacks", 0) > 0, "callbacks")
             require(row["tailOnly"] is True and row["sealAttempts"] == row["gateRefusals"]+row["sealed"] and
                     row["heldAtSource"] > 0 and row["droppedBeforePacer"] ==
                     row["queueDrops"]+row["heldAtSource"]+row["gateRefusals"] and
@@ -153,6 +155,10 @@ def verdict(mode, entries, lead):
     elif mode in {"block","cut","mute","delete","takeover","replacement","paused-replacement","stall"}:
         for slot in "12":
             refuse(slot, "media", "track", "room")
+        take("stopped")
+    elif mode in {"block-main-lease", "block-main-progress", "shorter-preflight"}:
+        for slot in "12":
+            refuse(slot, *(["media","expired"] if mode!="block-main-progress" else ["media"]))
         take("stopped")
     elif mode in {"expiry","wrong-recovery"}:
         for slot in "12":

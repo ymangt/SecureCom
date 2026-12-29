@@ -25,6 +25,8 @@ const packaged=process.env.SC_PACKAGE==='1';
 const external=process.env.SC_EXTERNAL==='1';
 check(!external || (packaged && !observed),'external scope');
 const receipts=observed||external;
+const stopChecks=process.env.SC_STOP_CHECKS==='1';
+check(!stopChecks || receipts,'stop observer required');
 const probes=process.env.SC_SDK_PROBES==='1';
 const sdkEvents='quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner second-track wrong-source lost-track token-change permission-denial wrong-removal'.split(' ');
 const sdkCases=[...sdkEvents,...sdkEvents.map(m=>'paused-'+m)];
@@ -41,8 +43,14 @@ const standard=[
     'missing-receipt','hold-receipt','wrong-recovery','cancel','busy-close','overlap','redirect',
     'wrong-identity','cut','mute','delete','takeover','replacement','stall','duplicate-receipt','pause-close','paused-replacement'
 ];
-const allowed=probes ? [...sdkCases,'close','recover','tamper-available'] : receipts ? ['smoke','recover','fragment','defer','renew',...observed?['markers']:[]] :
-    [...standard,...disturbances,...packaged?[]:['markers','pause','drop','interrupt','block']];
+const allowed=probes ? [...sdkCases,'close','recover','tamper-available','shorter-preflight'] : receipts ? ['smoke','recover','fragment','defer','renew',...observed?['markers']:[]] :
+    [...standard,...disturbances,...packaged?[]:['markers','pause','drop','interrupt','block',
+        'block-main-lease','block-main-progress']];
+if(stopChecks) {
+    check(!requested.includes('all'),'name each matched stop');
+    allowed.push('delay-parking','delay-accepting','delay-binding','delay-probes',
+        'delay-receipt','hold-receipt','delay-ready');
+}
 const modes=requested.length===1 && requested[0]==='all' ? allowed : requested;
 check(modes.every(m=>allowed.includes(m)),'unsupported trial');
 const initiator=Number(process.env.SC_INITIATOR??1),first=Number(process.env.SC_FIRST??2);
@@ -446,7 +454,7 @@ async function trial(mode,initiator,first) {
                 return false;
             }
             await sleep(240);
-            await both('release',()=>['expiry','renew'].includes(mode)?{lifetime:1050}:{});
+            await both('release',()=>['expiry','renew','block-main-lease'].includes(mode)?{lifetime:1050}:{});
             check(output.every(o=>o.phase==='released' && o.capture),'not released');
             await sleep(320);
             await both('poll');
@@ -576,6 +584,26 @@ async function trial(mode,initiator,first) {
             console.log('stopped',mode);
             return;
         }
+        if(mode==='shorter-preflight') {
+            step='renewal preflight';
+            const results=await Promise.all(peers.map(peer=>peer.command(mode,{lifetime:1450})));
+            check(results.every(r=>r.phase==='expired'),'early expiry');
+            await quiet();
+            await Promise.all([0,1].map(i=>refuse(i,'poll',{},['expired','media'])));
+            console.log('stopped',mode);
+            return;
+        }
+        if(mode==='block-main-lease'||mode==='block-main-progress') {
+            step='independent main actor stop';
+            await sleep(150);
+            await both('poll');
+            const result=await Promise.all(peers.map(peer=>peer.command(mode)));
+            check(result.every(o=>o.phase==='quiet'),'unconfirmed stop');
+            await Promise.all([0,1].map(i=>refuse(i,'poll',{},
+                mode==='block-main-lease'?['expired','media']:['media'])));
+            console.log('stopped',mode);
+            return;
+        }
         if(mode==='expiry') {
             step='independent lease stop';
             await sleep(1100);
@@ -696,6 +724,11 @@ async function trial(mode,initiator,first) {
         check(output.every((o,i)=>o.phase==='closed' && o.end==='local' && o.wire.length===1 &&
             o.sent>=before[i][1] && o.inserted>=before[i][4] && !o.capture && !o.render),'terminal');
         check((await Promise.all(peers.map(p=>p.done))).every(code=>code===0),'client exit');
+        if(stopChecks && observed) {
+            console.log('retired',mode,JSON.stringify(output.map(o=>({
+                generation:o.generation,final:counters(o),callbacks:o.retired
+            }))));
+        }
         if(external) {
             await sleep(210);
             const result=auditPackage(Buffer.concat(recordsSFU.splice(0)),Buffer.concat(headers.splice(0)),
@@ -713,6 +746,16 @@ async function trial(mode,initiator,first) {
             await sleep(210);
             const result=audit(output.map(o=>o.records),Buffer.concat(recordsSFU.splice(0)),
                 Buffer.concat(headers.splice(0)),output[0].generation);
+            for(const row of result.totals) {
+                // Capture describes the sender. Render callbacks describe
+                // the other device. Neither count is an Opus packet count.
+                const tx=output[row.slot-1], rx=output[2-row.slot];
+                const before=tx.retired?.[row.g-1], after=rx.retired?.[row.g-1];
+                check(tx.retired?.length===tx.generation && before?.generation===row.g &&
+                    after?.generation===row.g && before.captureCallbacks>0 && after.renderCallbacks>0,'terminal');
+                row.captureCallbacks=before.captureCallbacks;
+                row.renderCallbacks=after.renderCallbacks;
+            }
             console.log('audit',mode,JSON.stringify(result));
             for(const row of result.totals) {
                 check(row.withheld>=2,'invalid probes');

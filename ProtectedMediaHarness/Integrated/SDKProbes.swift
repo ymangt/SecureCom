@@ -8,6 +8,22 @@
 extension ProtectedAudioCall {
     public func fixtureStatus() -> Int { Int(session.media?.failure ?? 0) }
 
+    // An ordinary read can narrow the native lease while a renewal is
+    // queued. Hold the actor at the preflight boundary without providing
+    // another statistics sample. The nearer timer must still win.
+    public func fixturePreflight(_ grant: MediaGrant) async throws {
+        guard session.stage == .released, let gate = session.media,
+              gate.permitsCapture(), gate.permitsRender() else { throw Refusal.stage }
+        let limit = ContinuousClock.now + .milliseconds(250)
+        guard grant.deadline > limit + .milliseconds(600) else { throw Refusal.grant }
+        shortenLease(to: limit)
+        try session.preflight(grant)
+        guard gate.permitsCapture() && gate.permitsRender() else { throw Refusal.stage }
+        try await Task.sleep(until: limit + .milliseconds(250), clock: .continuous)
+        guard ContinuousClock.now < grant.deadline, !gate.permitsCapture(), !gate.permitsRender(),
+              gate.failure != 0 else { throw Refusal.grant }
+    }
+
     public func fixtureSDKEvent(_ event: String) async throws {
         let paused=session.stage == .pausing
         if !paused { try await validateBinding() }

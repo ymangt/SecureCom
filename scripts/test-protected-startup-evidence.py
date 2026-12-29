@@ -168,14 +168,63 @@ def check_offer(source, caller, first, action):
     print("Verified publisher case and rejected changed outcomes", caller, first, action)
 
 
+def check_scheduled(source, caller, first, action):
+    transport = action in offer["TRANSPORTS"]
+    verify = offer["verify_transport" if transport else "verify_publication"]
+    original = source/f"{caller}{first}-{action}.log"
+    verify(original, caller, first, action)
+    with TemporaryDirectory() as scratch:
+        log = Path(scratch)/original.name
+        for suffix in (".log", ".schedule", ".control", ".identifier", ".exit"):
+            path = original.with_suffix(suffix)
+            if path.is_file():
+                shutil.copyfile(path, log.with_suffix(suffix))
+
+        def read():
+            verify(log, caller, first, action)
+
+        read()
+        missing = "Unexpected initial transport evidence" if transport else "Missing publication evidence"
+        result = "Unexpected initial transport result" if transport else "Publication did not complete as scheduled"
+        reject(read, missing, log.with_suffix(".control"), None)
+        reject(read, result, log.with_suffix(".control"), "wrong")
+        reject(read, result, log.with_suffix(".schedule"), "wrong")
+        reject(read, result, log.with_suffix(".exit"), "2\n")
+        invalid = "Unexpected publisher order result"
+        text = log.read_text()
+        reject(read, invalid, log, text.splitlines()[0]+"\n")
+        refused = action.endswith(("-failed", "-pending"))
+        if refused:
+            reject(read, invalid, log, altered(text, "retirement cause 1", "retirement cause 4"))
+            reject(read, invalid, log, altered(text, "wire refused-", "wire probes\nwire refused-"))
+        else:
+            reject(read, invalid, log, altered(text, "release released", "release closed"))
+        if transport and not action.endswith("-failed"):
+            reject(read, missing, log.with_suffix(".identifier"), None)
+            for wrong in ("1", "6000000"):
+                reject(read, "Unexpected initial transport duration", log.with_suffix(".identifier"), wrong)
+        if not transport:
+            slot, edge, ms = action.split("-")
+            reject(read, result, log.with_suffix(".control"), f"{slot} {edge} {int(ms)*1000-1}")
+        read()
+    print("Verified scheduled case and rejected changed outcomes", caller, first, action)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("Expected STARTUP_DIRECTORY OFFER_DIRECTORY")
-    startup, publisher = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
-    if startup.parent != publisher.parent:
+    if len(sys.argv) not in (3, 5):
+        raise SystemExit("Expected STARTUP_DIRECTORY OFFER_DIRECTORY [PUBLICATION_DIRECTORY TRANSPORT_DIRECTORY]")
+    startup, publisher, *extra = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    if any(folder.parent != startup.parent for folder in [publisher, *extra]):
         raise SystemExit("Use results from the same private build")
     check_boot(startup)
     for initiator in ("1", "2"):
         for approval in ("1", "2"):
             for mode in ("delayed", "pending", "withheld"):
                 check_offer(publisher, initiator, approval, mode)
+            if extra:
+                for slot in ("1", "2"):
+                    for edge in ("before", "after"):
+                        for ms in (125, 4639):
+                            check_scheduled(extra[0], initiator, approval, f"{slot}-{edge}-{ms}")
+                for action in offer["TRANSPORTS"]:
+                    check_scheduled(extra[1], initiator, approval, action)

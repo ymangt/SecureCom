@@ -77,6 +77,10 @@ public:
     bool safeToPark() { return inner.safeToPark(); }
     Counts snapshot() { return inner.snapshot(); }
     bool renew(uint64_t end) { return inner.renew(end); }
+    bool shorten(uint64_t end) { return inner.shorten(end); }
+    bool confirmDuplex(uint64_t since,uint64_t sent,uint64_t inserted) {
+        return inner.confirmDuplex(since,sent,inserted);
+    }
     bool bind(bool tx,const void* p,uint32_t source) { return inner.bind(tx,p,source); }
     bool bound() { return inner.bound(); }
     bool endpoint(bool tx,const void* p,uint32_t source) { return inner.endpoint(tx,p,source); }
