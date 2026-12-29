@@ -75,6 +75,12 @@ final class ServiceTransportTests: XCTestCase {
     }
 
     func testThrottlingPreservesServiceDelayWithoutAcceptingInvalidHints() async throws {
+        for status in [429, 500, 502, 503, 504] {
+            let line = "\(status) unavailable"
+            try await exercise(idle, status: line, expected: .response(status))
+            try await exercise(idle, extra: "Retry-After: 2\r\n", status: line, expected: .response(status, retryAfterSeconds: 2))
+            try await exercise(idle, extra: "Retry-After: -2\r\n", status: line, expected: .encoding)
+        }
         try await exercise(idle, extra: "Retry-After: 10\r\n", status: "429 Too Many Requests",
                            expected: .response(429, retryAfterSeconds: 10))
         try await exercise(idle, chunked: true, extra: "Retry-After: 1\r\n", status: "503 Service Unavailable",

@@ -45,6 +45,11 @@ nonisolated struct OrderedRelay {
         consumed = sequence
     }
 
+    static func isPending(_ error: Error, route: V3Request) -> Bool {
+        guard case V3Error.relayPullPending = error, case .relayPull = route else { return false }
+        return true
+    }
+
     /// One budget per immutable exchange. A lost connection can leave a
     /// six-second pull open. Neither kind of failure resets the other budget.
     struct Retries {
@@ -54,8 +59,8 @@ nonisolated struct OrderedRelay {
 
         mutating func delay(for error: Error, route: V3Request, now: ContinuousClock.Instant,
                             limit: ContinuousClock.Instant) -> Duration? {
-            if case V3Error.relayPullPending = error {
-                guard case .relayPull = route, pending < 6 else { return nil }
+            if OrderedRelay.isPending(error, route: route) {
+                guard pending < 6 else { return nil }
                 // Allow for transport and jitter. This caps new requests,
                 // never the lifetime of the call or the server's own wait.
                 let end = min(retryUntil ?? now + .seconds(8), limit)
@@ -85,7 +90,7 @@ nonisolated struct OrderedRelay {
         return jittered(max(floor, .milliseconds(100 << retry)), now: now, limit: limit)
     }
 
-    private static func jittered(_ floor: Duration, now: ContinuousClock.Instant,
+    static func jittered(_ floor: Duration, now: ContinuousClock.Instant,
                                  limit: ContinuousClock.Instant) -> Duration? {
         // Desynchronize retries only. The server floor and the local
         // deadline remain authoritative for every possible delay.

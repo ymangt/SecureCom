@@ -110,13 +110,28 @@ nonisolated final class V3Transport: Sendable {
     }
 
     @concurrent func send(_ route: V3Request) async throws -> Observation {
+        try await send(route, admit: nil)
+    }
+
+    @concurrent func checkIn(_ route: V3Request, admit: @escaping @MainActor @Sendable () throws -> Void)
+        async throws -> Observation {
+        try await send(route, admit: admit)
+    }
+
+    @concurrent private func send(_ route: V3Request, admit: (@MainActor @Sendable () throws -> Void)?)
+        async throws -> Observation {
         try Task.checkCancellation()
         let original = try request(route)
         #if DEBUG || SC_CAPTURE
-        let (request, evidence) = await ServiceExchange.begin(original, route: route, origin: enrollmentOrigin)
+        let (request, evidence) = try await MainActor.run {
+            try admit?()
+            return ServiceExchange.begin(original, route: route, origin: enrollmentOrigin)
+        }
         #else
         let request = original
+        try await admit?()
         #endif
+        try Task.checkCancellation()
         let session = switch route {
         case .relayPull, .relayPush: relay
         default: control
@@ -134,7 +149,14 @@ nonisolated final class V3Transport: Sendable {
             if let evidence {
                 observation.requestAlias = evidence.alias
                 observation.recordingEpoch = evidence.log.epoch
-                await evidence.received(reply, bytes: data.count, person: person)
+                if admit != nil {
+                    // A blocked diagnostics UI must not delay a rejection or
+                    // a shorter native deadline. Keep the original recorder.
+                    let count = data.count
+                    Task { @MainActor [person] in evidence.received(reply, bytes: count, person: person) }
+                } else {
+                    await evidence.received(reply, bytes: data.count, person: person)
+                }
             }
             return observation
             #else
@@ -142,7 +164,13 @@ nonisolated final class V3Transport: Sendable {
             #endif
         } catch {
             #if DEBUG || SC_CAPTURE
-            await evidence?.failed(error)
+            if let evidence {
+                if admit != nil || session === relay {
+                    Task { @MainActor in evidence.failed(error) }
+                } else {
+                    await evidence.failed(error)
+                }
+            }
             #endif
             throw error
         }
@@ -167,7 +195,7 @@ nonisolated final class V3Transport: Sendable {
             } else if http.statusCode != status {
                 // The local service uses canonical delay seconds. Never turn
                 // an invalid delay into an immediate or automatically retried POST.
-                if [429, 503].contains(http.statusCode),
+                if [429, 500, 502, 503, 504].contains(http.statusCode),
                    let raw = http.value(forHTTPHeaderField: "Retry-After") {
                     guard let seconds = UInt32(raw), String(seconds) == raw else { throw V3Error.encoding }
                     throw V3Error.response(http.statusCode, retryAfterSeconds: seconds)
