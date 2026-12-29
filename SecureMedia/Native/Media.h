@@ -23,7 +23,9 @@ __attribute__((swift_attr("@Sendable")))
 - (nullable NSNumber *)freeze;
 - (BOOL)commit:(uint64_t)peerLast;
 - (BOOL)releaseInput;
+- (BOOL)confirmDuplex:(uint64_t)since sent:(uint64_t)sent inserted:(uint64_t)inserted;
 - (BOOL)renew:(uint64_t)ns;
+- (BOOL)shorten:(uint64_t)ns;
 - (BOOL)permitsCapture;
 - (BOOL)permitsRender;
 - (BOOL)beginPause;

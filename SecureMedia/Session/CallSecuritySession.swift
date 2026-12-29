@@ -5,7 +5,7 @@ internal import CProtectedMedia
 // accesses this object, the TLS pointer, or the ordered control stream.
 final class CallSecuritySession {
     typealias V = ApprovalV3
-    enum Failure: Error { case state, expired, channel, approval, control, media, recovery, grant }
+    enum Failure: String, Error { case state, expired, channel, approval, control, media, recovery, grant }
     typealias Stage = ProtectedStage
     typealias Grant = MediaGrant
     private var peer: OpaquePointer?
@@ -53,8 +53,11 @@ final class CallSecuritySession {
     // Convert the monotonic deadline once without granting extra time for
     // scheduling, TLS or key derivation. Native checks include system sleep.
     private func nativeDeadline() throws -> UInt64 {
-        let base = SCMediaClock()
         guard let deadline else { throw Failure.state }
+        return try Self.nativeDeadline(deadline)
+    }
+    static func nativeDeadline(_ deadline: ContinuousClock.Instant) throws -> UInt64 {
+        let base = SCMediaClock()
         let d = ContinuousClock.now.duration(to: deadline).components
         guard d.seconds >= 0, d.seconds <= 35, d.attoseconds >= 0 else { throw Failure.expired }
         let ns = UInt64(d.seconds)*1_000_000_000 + UInt64(d.attoseconds)/1_000_000_000
@@ -266,21 +269,24 @@ final class CallSecuritySession {
         guard stage == .refreshing || stage == .confirmed || stage == .released,
               let media, let previous = deadline else { throw Failure.state }
         try requireGrant(grant, generation:generation, current:true)
-        if stage == .released && grant.deadline > ContinuousClock.now.advanced(by:.seconds(35)) {
-            throw Failure.grant
-        }
+        if stage == .released { try checkRenewalTime(grant) }
         if grant.deadline < previous {
             deadline = grant.deadline
-            guard media.renew(try nativeDeadline()) else { throw Failure.expired }
+            // A concurrent read may already have installed an even earlier
+            // native deadline while the actor was suspended. Never extend
+            // that bound until a fresh sample and final grant validation.
+            guard media.shorten(try nativeDeadline()) else { throw Failure.expired }
         }
     }
 
-    private func validate(_ grant: Grant, generation n: UInt32, current: Bool = true) throws {
+    private func validate(_ grant: Grant, generation n: UInt32, current: Bool = true,
+                          ceiling: ContinuousClock.Instant? = nil) throws {
         try requireGrant(grant, generation:n, current:current)
         guard let binding else { throw Failure.state }
         revision = grant.revision
         // A setup refresh can only shorten the initial approval lease.
-        deadline = min(stage == .released ? limit : deadline ?? binding.deadline,grant.deadline)
+        deadline = min(stage == .released ? limit : deadline ?? binding.deadline,
+                       grant.deadline, ceiling ?? limit)
         if let media, !media.renew(try nativeDeadline()) { throw Failure.expired }
     }
     func begin(_ grant: Grant) throws {
@@ -335,10 +341,15 @@ final class CallSecuritySession {
         guard media?.releaseInput() == true else { throw Failure.media }
         stage = .released
     }
-    func renew(_ grant: Grant) throws {
-        guard stage == .released, media?.permitsRender() == true,
-              grant.deadline <= ContinuousClock.now.advanced(by:.seconds(35)) else { throw Failure.grant }
-        try validate(grant,generation:generation)
+    private func checkRenewalTime(_ grant: Grant) throws {
+        let now = ContinuousClock.now
+        guard grant.requestedAt <= now, now < grant.requestedAt + .seconds(1),
+              grant.deadline <= grant.requestedAt + .seconds(35) else { throw Failure.grant }
+    }
+    func renew(_ grant: Grant, ceiling: ContinuousClock.Instant?) throws {
+        guard stage == .released, media?.permitsRender() == true else { throw Failure.grant }
+        try checkRenewalTime(grant)
+        try validate(grant,generation:generation,ceiling:ceiling)
     }
     func pause() throws {
         guard stage == .released, let media else { throw Failure.state }

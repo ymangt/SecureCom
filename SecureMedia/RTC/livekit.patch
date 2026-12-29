@@ -926,7 +926,7 @@
      }
  
      func dataChannel(_: DataChannelPair, didFailToDecryptDataPacket _: Livekit_DataPacket, error: LiveKitError) {
-@@ -856,3 +785,168 @@
+@@ -856,3 +785,188 @@
          }
      }
  }
@@ -1024,6 +1024,26 @@
 +                return pair.0 == (mine ? owner : peerSID) && (pair.1 == nil || pair.1 == (mine ? localSID : trackSID))
 +            }
 +        }) { retireProtected("participants") }
++    }
++    // Only the first binding may wait. A missing or replaced transport,
++    // failure, disconnect or retirement is terminal even during setup.
++    public var protectedReadyToAttach: Bool {
++        get async throws { try await initialPairReady() }
++    }
++    @RTC private func initialPairReady() throws -> Bool {
++        guard protectedCause.read({ $0 }) == nil, let pair = _state.transport,
++              let expected = protectedTransports.read({ $0 }),
++              expected.0 == ObjectIdentifier(pair.publisher),
++              expected.1 == ObjectIdentifier(pair.subscriber) else { throw LiveKitError(.invalidState) }
++        let sender = pair.publisher.connectionState
++        let receiver = pair.subscriber.connectionState
++        for state in [sender, receiver] {
++            switch state {
++            case .new, .connecting, .connected: break
++            default: throw LiveKitError(.invalidState)
++            }
++        }
++        return sender == .connected && receiver == .connected
 +    }
 +    public var protectedConnected: Bool {
 +        get async { await connectedPair }

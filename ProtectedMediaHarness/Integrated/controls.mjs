@@ -23,4 +23,4 @@ for (const n of [1,2,3]) {
 }
 const output=execFileSync(process.argv[2],{encoding:'utf8'}).trim().split('\n');
 assert.deepEqual(output,frames);
-console.log('84 Swift/Node control encodings, fragments, coalescing, rejection and ten receiver progress scenarios passed');
+console.log(`${frames.length} Swift/Node control encodings, fragments, coalescing, rejection and 13 receiver progress scenarios passed`);

@@ -86,6 +86,7 @@ class Gate final {
     RealtimeFence* const realtime;
     std::atomic<uint64_t> ticket{0};
     uint64_t deadline, limit, lastProgress=0, pauseUntil=0, probeUntil=0;
+    uint64_t duplexSince=0, duplexSent=0, duplexInserted=0;
     bool joinedPause=false;
     std::unique_ptr<Keys> keys;
     std::optional<uint64_t> highest;
@@ -104,10 +105,14 @@ class Gate final {
     std::array<Packet,64> packets{};
     Counts counts;
 
+    uint64_t progressLimit() const {
+        return std::min(lastProgress+(counts.inserted ? 2 : 4)*kSecond,
+                        duplexSince+(duplexInserted ? 2 : 4)*kSecond);
+    }
     void refresh() {
         if (realtime && phase==Phase::released && !pausing)
             realtime->publish(ticket,std::min(deadline,limit),
-                              lastProgress+(counts.inserted ? 2 : 4)*kSecond,counts.inserted!=0);
+                              progressLimit(),counts.inserted!=0);
     }
 
     // All state including the key destructor is serialized. The atomic
@@ -132,7 +137,7 @@ class Gate final {
         if (now>=deadline || now>=limit || (pauseUntil && now>=pauseUntil) ||
             (probeUntil && now>=probeUntil)) return retire(Reason::expired);
         if (phase==Phase::released &&
-            (now<lastProgress || now-lastProgress >= (counts.inserted ? 2 : 4)*kSecond))
+            (now<lastProgress || now<duplexSince || now>=progressLimit()))
             return retire(Reason::stalled);
         return true;
     }
@@ -274,12 +279,20 @@ public:
         current();
         return counts;
     }
+    bool shorten(uint64_t end) {
+        std::lock_guard guard(lock);
+        if (!current()) return false;
+        deadline=std::min(deadline,end);
+        if (!current()) return false;
+        refresh();
+        return true;
+    }
     bool renew(uint64_t end) {
         std::lock_guard guard(lock);
         if (!current()) return false;
         const auto now=clock();
         if (now>=deadline || end<=now || end-now>kLease) return retire(Reason::expired);
-        deadline=end;
+        deadline=phase==Phase::released ? end : std::min(deadline,end);
         refresh();
         return true;
     }
@@ -357,7 +370,27 @@ public:
         std::lock_guard guard(lock);
         if (!step(Phase::committed,Phase::released)) return false;
         lastProgress=clock();
+        duplexSince=lastProgress;
+        duplexSent=counts.sent;
         if (realtime && (!ticket || (ticket&7)!=3)) return retire(Reason::binding);
+        refresh();
+        return current();
+    }
+    // Sample start, never completion, anchors the independent duplex fence.
+    // Insertion alone cannot advance it. Never accept a stale or duplicated
+    // observation, even if the control executor wakes after the deadline.
+    bool confirmDuplex(uint64_t since, uint64_t sent, uint64_t inserted) {
+        std::lock_guard guard(lock);
+        if (!current()) return false;
+        const auto now=clock();
+        if (now>=deadline || now>=limit) return retire(Reason::expired);
+        if (now>=progressLimit()) return retire(Reason::stalled);
+        if (phase!=Phase::released || since<duplexSince || (duplexInserted && since==duplexSince) ||
+            since>now || now-since>=kSecond || sent<=duplexSent || sent>counts.sent ||
+            inserted<=duplexInserted || inserted>counts.inserted) return retire(Reason::binding);
+        duplexSince=since;
+        duplexSent=sent;
+        duplexInserted=inserted;
         refresh();
         return current();
     }

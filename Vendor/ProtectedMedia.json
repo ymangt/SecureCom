@@ -37,18 +37,18 @@
     "scripts/verify-protected-abi.py",
     "scripts/verify-protected-source.py"
   ],
-  "inputSHA256": "95ea76e7df777302eefc176f900f5585b0559360f0d7c19741ee6c968a037029",
-  "exports": 139,
-  "exportSHA256": "929dda8d8b5262c2f1ea54752e80d9210c03f822652b5a4deb921af3357cd0ec",
+  "inputSHA256": "317e923213835013245ffe7449040544ae3583ff49466c1345c0f2cea2db3377",
+  "exports": 166,
+  "exportSHA256": "95fc5f141535f84ea692ed5cedd21c7cb645d5aaa59a95e455f2716e57b053e1",
   "binaries": {
     "LiveKitWebRTC": {
       "iphoneos": "95a9d58a98ea1ba495b723ad0ae7638ee8f5c38740edeb78f461b91e204bcea2",
       "iphonesimulator": "32091b6097ce8e8d98db6d3356ddce89cd8c0089498a7fd8ea3cf103f29aae76"
     },
     "SecureMedia": {
-      "iphoneos": "6b39bf3cefe998a7c32897c389dc67d9be88a1b64ac0d077bdb7cbf89b14718b",
-      "iphonesimulator": "3870070c16da045053a1d6652964b5934a5604dbf1380f6a70561d0df8154ccf"
+      "iphoneos": "ff5cddf20fa591c064c5e0c5b215cc3990cc94cc41430d8ce02088c6dcea58eb",
+      "iphonesimulator": "353da7ee6b02ae7bfa7c311d2b70e456534d6aa6dd292fb7809775d80c246974"
     }
   },
-  "distributionSHA256": "deecbf4ed9648d1105e6b0bd7a22e2bd0f3dbd36ae105550e378875c4652b9b5"
+  "distributionSHA256": "ebf86c87a605c42c6f02be05c780b183d37d467e5e72edbbd69db6204ffba93a"
 }

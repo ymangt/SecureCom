@@ -33,13 +33,29 @@ public actor ProtectedAudioCall {
         public let sealed, sent, received, probes, inserted, discarded: UInt64
         public let inputAdmitted, playoutAdmitted: Bool
         public let systemInputRunning: Bool
+        /// Start of the last matched send, receiver RTP and authenticated
+        /// decoder sample. Never set by setup traffic or a lease response.
+        public let duplexProgress: (at: ContinuousClock.Instant, sent: UInt64, inserted: UInt64)?
     }
-    enum Refusal: Error { case interrupted, busy, stage, room, track, grant, attachment, timeout, engine, progress }
+    /// Available only after confirmed local shutdown. These labels come
+    /// from fixed local choices, never from an SDK error, peer or service.
+    public struct Retirement: Sendable {
+        public let checkpoint, outcome: String
+        public let generation: UInt32
+        public let released: Bool
+        public let sealed, sent, received, inserted: UInt64
+    }
+    public private(set) var retirement: Retirement?
+    private var checkpoint = "consent"
+    private var outcome = "closed"
+    private var released = false
+    enum Refusal: String, Error { case interrupted, busy, stage, room, track, grant, attachment, timeout, engine, progress }
     private let session: CallSecuritySession
     private let systemInput: Bool
     private struct Admission: Sendable {
         var closed = false
         var gate: SCProtectedGate?
+        var restriction: (observed: ContinuousClock.Instant, deadline: ContinuousClock.Instant)?
         var engine: AudioEngineLease?
         var operation: Task<Output,any Error>?
     }
@@ -49,7 +65,9 @@ public actor ProtectedAudioCall {
     private var busy = false
     private var engine: AudioEngineLease?
     private var closingWaiters: [CheckedContinuation<Void,Never>] = []
-    private var renewedThrough: UInt64 = 0
+    private var sampledAt: ContinuousClock.Instant?
+    private var duplexProgress: (at: ContinuousClock.Instant, sent: UInt64, inserted: UInt64)?
+    private var sampledSends: UInt64 = 0
     private var credential: String?
     private var credentialHashes: Set<SHA256.Digest> = []
     private var room: Room?
@@ -114,6 +132,18 @@ public actor ProtectedAudioCall {
     // on an actor blocked inside the transport or a suspended SDK operation.
     public nonisolated func revoke() { interrupt(cancel:true) }
 
+    /// A newer read can narrow authority while a statistics request is
+    /// suspended. This path can never grant time or release a closed gate.
+    public nonisolated func shortenLease(to deadline: ContinuousClock.Instant) {
+        fence.withLock { state in
+            guard !state.closed else { return }
+            state.restriction = (.now,deadline)
+            if let gate = state.gate {
+                _ = gate.shorten((try? CallSecuritySession.nativeDeadline(deadline)) ?? 0)
+            }
+        }
+    }
+
     private nonisolated func interrupt(cancel: Bool) {
         let state = fence.withLock { value in
             value.closed = true
@@ -151,8 +181,18 @@ public actor ProtectedAudioCall {
         session.close()
         prepared = nil
         credential = nil
-        do { try await tearDown(); return true }
+        do { try await tearDown() }
         catch { return false }
+        if retirement == nil {
+            let gate = session.media
+            guard gate?.drained() != false, gate?.permitsCapture() != true,
+                  gate?.permitsRender() != true else { return false }
+            retirement = Retirement(checkpoint:checkpoint, outcome:outcome, generation:session.generation,
+                                    released:released, sealed:gate?.protectedFrames ?? 0,
+                                    sent:gate?.sentFrames ?? 0, received:gate?.receivedFrames ?? 0,
+                                    inserted:gate?.decodedFrames ?? 0)
+        }
+        return true
     }
     private func check() throws {
         guard !fence.withLock({ $0.closed }) else { throw Refusal.interrupted }
@@ -182,12 +222,20 @@ public actor ProtectedAudioCall {
             return output
         } catch {
             revoke()
+            switch error {
+            case let refusal as Refusal: outcome = refusal.rawValue
+            case let failure as CallSecuritySession.Failure: outcome = failure.rawValue
+            case is CancellationError: outcome = "cancelled"
+            case is ReceiverProgress.Invalid: outcome = "progress"
+            default: outcome = "operation"
+            }
             guard await terminate() else { throw Refusal.engine }
             throw error
         }
     }
     private func process(_ event: Event) async throws -> Output {
         try check()
+        checkpoint = session.stage.rawValue
         if case .finish = event { return try await finish() }
         try await handle(event)
         if session.remoteClose || session.remoteAlert { return try await finish() }
@@ -214,7 +262,8 @@ public actor ProtectedAudioCall {
                       received:gate?.receivedFrames ?? 0, probes:gate?.acceptedProbes ?? 0,
                       inserted:gate?.decodedFrames ?? 0, discarded:gate?.discardedFrames ?? 0,
                       inputAdmitted:gate?.permitsCapture() == true, playoutAdmitted:gate?.permitsRender() == true,
-                      systemInputRunning:running)
+                      systemInputRunning:running,
+                      duplexProgress:session.stage == .released ? duplexProgress : nil)
     }
     private func store(_ token: String) throws {
         guard credential == nil, (1...16384).contains(token.utf8.count),
@@ -232,13 +281,18 @@ public actor ProtectedAudioCall {
             if session.remoteClose || session.remoteAlert { return }
         case .endOfStream: throw CallSecuritySession.Failure.channel
         case .finish: throw Refusal.stage
-        case .poll: break
+        case .poll:
+            if session.stage == .released {
+                if let sampledAt, ContinuousClock.now < sampledAt + .milliseconds(100) { break }
+                _ = try await sampleDuplex()
+            }
         case .begin(let grant,let token):
             guard session.stage == .accepted else { throw Refusal.stage }
             try checkPermission()
             try store(token)
             try session.begin(grant)
         case .activate(let grant):
+            checkpoint = "activation"
             guard session.stage == .refreshing, let gate = session.media else { throw Refusal.stage }
             try checkPermission()
             try session.preflight(grant)
@@ -254,6 +308,7 @@ public actor ProtectedAudioCall {
             try proof.requireFresh()
             try session.activate(grant)
         case .release(let grant):
+            checkpoint = "release"
             guard session.stage == .confirmed, let gate = session.media, let engine else { throw Refusal.stage }
             try session.preflight(grant)
             try await validateBinding()
@@ -266,25 +321,35 @@ public actor ProtectedAudioCall {
                 try proof.requireFresh()
             }
             try check()
+            try proof.beginDuplex()
+            sampledSends = gate.sentFrames
             try session.release(grant)
+            released = true
             guard gate.permitsCapture() else { throw Refusal.engine }
             if systemInput { try await engine.start(probes:false) }
             try await validateBinding()
             try checkPermission()
         case .renew(let grant):
-            guard session.stage == .released, let gate = session.media, let remote else { throw Refusal.stage }
+            checkpoint = "renewal"
+            guard session.stage == .released else { throw Refusal.stage }
             try session.preflight(grant)
-            try await validateBinding()
-            let since = ContinuousClock.now
-            let before = gate.decodedFrames
-            guard before > renewedThrough, let stats = await remote.currentInboundStatistics()
-            else { throw Refusal.progress }
-            try await validateBinding()
-            try proof.observe(stats, authenticated:gate.acceptedProbes + before, since:since)
-            guard proof.latest == since else { throw Refusal.progress }
-            try proof.requireFresh()
-            try session.renew(grant)
-            renewedThrough = before
+            // The RTP snapshot can lag a decoder callback. Resample only
+            // inside the original service, media and lease deadlines.
+            let until = min(ContinuousClock.now + .milliseconds(500),grant.requestedAt + .seconds(1))
+            while true {
+                try check()
+                guard ContinuousClock.now < until else { throw Refusal.progress }
+                if try await sampleDuplex() { break }
+                try await Task.sleep(for:.milliseconds(25))
+            }
+            guard ContinuousClock.now < until else { throw Refusal.progress }
+            try checkPermission()
+            try fence.withLock { state in
+                guard !state.closed else { throw Refusal.interrupted }
+                let limit = state.restriction.flatMap { $0.observed >= grant.requestedAt ? $0.deadline : nil }
+                try session.renew(grant,ceiling:limit)
+                if limit == nil { state.restriction = nil }
+            }
         case .pause:
             try session.pause()
         case .replaced(let grant,let token):
@@ -297,7 +362,12 @@ public actor ProtectedAudioCall {
         }
         if let gate = session.media {
             let closed = fence.withLock { value in
-                value.gate = gate
+                if value.gate !== gate {
+                    value.gate = gate
+                    if let restriction = value.restriction {
+                        _ = gate.shorten((try? CallSecuritySession.nativeDeadline(restriction.deadline)) ?? 0)
+                    }
+                }
                 return value.closed
             }
             if closed { gate.stop(); throw Refusal.interrupted }
@@ -331,7 +401,30 @@ public actor ProtectedAudioCall {
         default: break
         }
     }
+    private func sampleDuplex() async throws -> Bool {
+        guard session.stage == .released, let gate = session.media, let remote else { throw Refusal.stage }
+        try checkPermission()
+        try await validateBinding()
+        let nativeStart = SCMediaClock()
+        let since = ContinuousClock.now
+        sampledAt = since
+        let sent = gate.sentFrames, inserted = gate.decodedFrames
+        let stats = await remote.currentInboundStatistics()
+        try await validateBinding()
+        try checkPermission()
+        guard let stats else { return false }
+        try proof.observe(stats,authenticated:inserted,since:since)
+        guard proof.latest == since, sent > sampledSends else { return false }
+        try proof.requireFresh()
+        guard gate.confirmDuplex(nativeStart,sent:sent,inserted:inserted) else { throw Refusal.progress }
+        sampledSends = sent
+        // Counters may already be higher after the stats await. Keep the
+        // exact pair confirmed by the gate, separate from the live totals.
+        duplexProgress = (since, sent, inserted)
+        return true
+    }
     private func publish() async throws {
+        checkpoint = "connection"
         guard let binding = session.binding, let token = credential,
               room == nil, let gate = session.media else { throw Refusal.stage }
         credential = nil
@@ -362,6 +455,7 @@ public actor ProtectedAudioCall {
             echoCancellation:false,autoGainControl:false,noiseSuppression:false))
         try check()
         local = source
+        checkpoint = "publication"
         let pub = try await room.localParticipant.publish(audioTrack:source,
             options:AudioPublishOptions(encoding:AudioEncoding(maxBitrate:64000),dtx:false,red:false))
         try check()
@@ -372,6 +466,7 @@ public actor ProtectedAudioCall {
     }
 
     private func subscribe() async throws {
+        checkpoint = "peerTrack"
         guard let binding = session.binding, let room, let local, let localSID,
               let gate = session.media, let sid = session.remoteSID,
               let owner = room.localParticipant.sid?.stringValue else { throw Refusal.stage }
@@ -392,6 +487,7 @@ public actor ProtectedAudioCall {
                         room.protectedWatch(local:local,owner:owner,other:other,peerSID:peerSID,
                                             trackSID:sid,localSID:localSID) { gate.invalidate() }
                         try check()
+                        checkpoint = "subscription"
                         try await pub.set(subscribed:true)
                         try check()
                         requested = true
@@ -399,12 +495,22 @@ public actor ProtectedAudioCall {
                     if let track = pub.track as? RemoteAudioTrack, track.protectedReceiverInstalled {
                         remote = track
                         room.protectedWatchReceiver(track)
+                        checkpoint = "senderSource"
                         try await waitForSender(local, until:until)
+                        checkpoint = "initialTransport"
+                        try await waitForTransports(room, until:until)
+                        checkpoint = "attachment"
+                        guard try await local.protectedSenderReady else { throw Refusal.attachment }
+                        try inspectTracks()
+                        guard ContinuousClock.now < until else { throw Refusal.timeout }
                         let trailer = room.protectedTrailer
                         guard await local.protectedBind(remote:track, {
                             gate.attachSender($0,receiver:$1,trailer:trailer)
                         }) else { throw Refusal.attachment }
+                        checkpoint = "attachmentMatch"
                         try await validateBinding()
+                        guard ContinuousClock.now < until else { throw Refusal.timeout }
+                        checkpoint = "arm"
                         try session.armed()
                         return
                     }
@@ -422,6 +528,23 @@ public actor ProtectedAudioCall {
         while ContinuousClock.now < until {
             try inspectTracks()
             let ready = try await local.protectedSenderReady
+            try inspectTracks()
+            guard ContinuousClock.now < until else { break }
+            if ready { return }
+            try await Task.sleep(for:.milliseconds(15))
+        }
+        throw Refusal.timeout
+    }
+
+    // Track publication and an assigned sender do not guarantee that
+    // both peer connections have finished their initial negotiation.
+    // Wait with both watchers in place, before the one-shot native bind.
+    private func waitForTransports(_ room: Room, until: ContinuousClock.Instant) async throws {
+        while ContinuousClock.now < until {
+            try inspectTracks()
+            let ready: Bool
+            do { ready = try await room.protectedReadyToAttach }
+            catch { throw Refusal.attachment }
             try inspectTracks()
             guard ContinuousClock.now < until else { break }
             if ready { return }
@@ -453,6 +576,7 @@ public actor ProtectedAudioCall {
         try inspectTracks()
     }
     private func probe() async throws {
+        checkpoint = "probe"
         guard let remote, let gate = session.media, !gate.permitsCapture(), !gate.permitsRender()
         else { throw Refusal.engine }
         if launched == nil {
@@ -485,7 +609,10 @@ public actor ProtectedAudioCall {
         participants = nil
         launched = nil
         proof = ReceiverProgress()
-        renewedThrough = 0
+        sampledAt = nil
+        duplexProgress = nil
+        sampledSends = 0
+        if session.stage != .closed { released = false }
         fence.withLock { $0.gate = nil; $0.engine = nil }
         self.engine = nil
     }

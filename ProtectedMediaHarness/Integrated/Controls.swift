@@ -50,6 +50,47 @@ import Foundation
                 } catch is ReceiverProgress.Invalid {}
             }
         }
+        // An incomplete observation still sets a high-water mark. A delayed
+        // packet counter must not mask a regression in decoder insertions.
+        for packetsLag in [true, false] {
+            var p = ReceiverProgress()
+            func read(_ packets: UInt64, _ frames: UInt64, _ ms: Int) throws {
+                let t = start + .milliseconds(ms)
+                try p.observe(id:"one", source:42, stamp:Double(ms), packets:packets,
+                              authenticated:frames, started:t, completed:t)
+            }
+            try read(1,1,0)
+            try read(2,2,1)
+            try read(packetsLag ? 2 : 4, packetsLag ? 4 : 2, 110)
+            precondition(!p.complete)
+            do {
+                try read(3,3,120)
+                preconditionFailure("regressed partial sample")
+            } catch is ReceiverProgress.Invalid {}
+        }
+        // Releasing the microphone does not promote setup probes, silence,
+        // or a new receiver to live progress. The second sample is spaced
+        // from completion of the first. Late replies never buy more time.
+        var live = ReceiverProgress()
+        func packet(_ index: UInt64, _ decoded: UInt64, _ ms: Int, _ elapsed: Int = 0) throws {
+            let time = start + .milliseconds(ms)
+            try live.observe(id:"stream",source:42,stamp:Double(ms),packets:index,authenticated:decoded,
+                             started:time,completed:time + .milliseconds(elapsed))
+        }
+        try packet(1,0,0)
+        try packet(2,1,5)
+        try packet(3,2,105)
+        try live.beginDuplex()
+        try packet(4,0,110)
+        try packet(5,1,120,10)
+        try packet(6,2,229)
+        precondition(!live.complete)
+        try packet(7,3,230)
+        precondition(live.latest == start + .milliseconds(230))
+        try packet(7,4,320)
+        precondition(live.latest == start + .milliseconds(230))
+        try packet(8,4,340)
+        precondition(live.latest == start + .milliseconds(340))
         let t = Data(0..<32)
         for n in UInt32(1)...3 {
             let id: String? = n == 1 ? nil : "11111111-1111-4111-8111-11111111111\(n)"

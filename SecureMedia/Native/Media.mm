@@ -174,6 +174,10 @@ SCMedia *sc_media_create(const uint8_t local[32], const uint8_t remote[32],
 - (BOOL)commit:(uint64_t)last { return _gate->commit(last); }
 - (BOOL)releaseInput { return issue(_gate) && _gate->release(); }
 - (BOOL)renew:(uint64_t)ns { return _gate->renew(ns); }
+- (BOOL)shorten:(uint64_t)ns { return _gate->shorten(ns); }
+- (BOOL)confirmDuplex:(uint64_t)since sent:(uint64_t)sent inserted:(uint64_t)inserted {
+    return _gate->confirmDuplex(since,sent,inserted);
+}
 - (BOOL)permitsCapture { return _gate->capture(); }
 - (BOOL)permitsRender { return _gate->render(); }
 - (BOOL)beginPause { return _gate->beginPause(); }

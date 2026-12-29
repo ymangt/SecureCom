@@ -37,6 +37,7 @@ static void checkAudioDeadlines() {
             receive();
             if (insertInTime) {
                 assert(p.b.insert(99,[]{return true;}));
+                assert(p.b.confirmDuplex(clockNow(),4,uint64_t(alreadyPlaying)+1));
                 tick+=2*kSecond-1;
                 assert(fence.allows(ticket,true,clockNow()) && p.b.render());
             }
@@ -53,8 +54,69 @@ static void checkAudioDeadlines() {
     std::cout << "Initial 4 s and ongoing 2 s receiver deadlines passed with the real-time fence\n";
 }
 
+// Keep the decoder moving independently of the correlated RTP sample. A
+// blocked UI, a duplicate sample or a later lease cannot extend this fence.
+static void checkDuplexDeadlines() {
+    for (int offset : {-1,0,1}) {
+        for (bool leaseFirst : {false,true}) {
+            RealtimeFence fence;
+            Pair p(keyA,keyB,&fence);
+            p.probes();
+            constexpr uint64_t ticket=11;
+            assert(p.b.setTicket(ticket) && p.a.release() && p.b.release());
+            auto progress=[&] {
+                size_t n;
+                Buffer plain{};
+                Pair::seal(p.b,n,ticket);
+                auto wire=Pair::seal(p.a,n);
+                assert(p.b.open({wire.data(),n},plain,ticket)==sizeof(opus));
+                assert(p.b.insert(99,[]{return true;}));
+            };
+            progress();
+            const auto first=clockNow();
+            tick+=kSecond/10;
+            assert(p.b.confirmDuplex(first,4,1));
+            if (leaseFirst) {
+                assert(p.b.shorten(first+kSecond));
+                assert(p.b.shorten(first+3*kSecond)); // A read cannot extend.
+            }
+            tick+=kSecond/2;
+            progress();
+            tick=first+(leaseFirst ? 1 : 2)*kSecond+offset;
+            assert(fence.allows(ticket,true,clockNow())==(offset<0));
+            assert(p.b.confirmDuplex(clockNow(),5,2)==(offset<0));
+            ++tick;
+            if (offset<0 && !leaseFirst) {
+                assert(p.b.capture() && p.b.render());
+                p.b.stop();
+            } else {
+                assert(!p.b.capture() && !p.b.render());
+                assert(p.b.snapshot().reason==(leaseFirst ? Reason::expired : Reason::stalled));
+            }
+            assert(p.b.drained() && !fence.allows(ticket,false,clockNow()));
+        }
+    }
+    for (unsigned fault=0;fault<6;++fault) {
+        Pair p;
+        p.live();
+        size_t n;
+        Buffer plain{};
+        Pair::seal(p.b,n);
+        auto wire=Pair::seal(p.a,n);
+        assert(p.b.open({wire.data(),n},plain)==sizeof(opus) && p.b.insert(99,[]{return true;}));
+        auto time=clockNow();
+        if (fault==0) assert(p.b.confirmDuplex(time,4,1));
+        if (fault==1) ++time;
+        if (fault==2) tick+=kSecond;
+        assert(!p.b.confirmDuplex(time,fault==3 ? 3 : fault==4 ? 5 : 4,fault==5 ? 2 : 1));
+        assert(!p.b.capture() && !p.b.render() && p.b.drained());
+    }
+    std::cout << "Matched progress, frozen counters, earlier lease and exact duplex cutoff passed\n";
+}
+
 int main() {
     checkAudioDeadlines();
+    checkDuplexDeadlines();
     // An already sealed probe in a queued task has no transport disposition.
     // Activation must not abandon it when it advances the worker ticket.
     {
@@ -517,12 +579,21 @@ int main() {
         assert(g.snapshot().reason==(i<2 ? Reason::late : Reason::expired));
     }
     {
-        Pair p;
+        Pair p; p.live();
         // Even an unbroken sequence of short authorizations cannot renew
         // a single generation past its absolute lifetime.
-        for (uint64_t i=0;i<kLifetime/(20*kSecond);++i) {
-            assert(p.a.renew(clockNow()+kLease));
-            tick+=20*kSecond;
+        for (uint64_t i=0;i<kLifetime/kSecond;++i) {
+            size_t n;
+            Buffer plain{};
+            auto a=Pair::seal(p.a,n);
+            assert(p.b.open({a.data(),n},plain) && p.b.insert(99,[]{return true;}));
+            auto b=Pair::seal(p.b,n);
+            assert(p.a.open({b.data(),n},plain) && p.a.insert(99,[]{return true;}));
+            for (auto* g : {&p.a,&p.b}) {
+                assert(g->confirmDuplex(clockNow(),i+4,i+1));
+                if (i%20==0) assert(g->renew(clockNow()+kLease));
+            }
+            tick+=kSecond;
         }
         assert(!p.a.renew(clockNow()+kLease));
         assert(p.a.snapshot().reason==Reason::expired && p.a.drained());
