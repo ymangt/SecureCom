@@ -14,7 +14,7 @@ import {ApprovalWindow} from '../../scripts/peer-tls-service.mjs';
 import {records} from '../../scripts/peer-tls-interop.mjs';
 import {suite} from '../../scripts/peer-tls-profile.mjs';
 import {syntheticAudio} from '../../scripts/synthetic-audio.mjs';
-import {audit,auditPackage,requireComplete} from './ledger.mjs';
+import {audit,auditPackage,PackageCheckpoint,requireComplete} from './ledger.mjs';
 import {decodeMarkers} from '../Mandatory/markers.mjs';
 
 const [work,id,...requested]=process.argv.slice(2);
@@ -671,33 +671,36 @@ async function trial(mode,initiator,first) {
                                lifetime:mode==='long-renew'?36000:mode==='expired-renew'?-1:30000},['grant']);
             return await exitPeer(other);
         }
+        async function finishBoth() {
+            const before=output.map(counters);
+            await both('finish');
+            check(output.every((o,i)=>o.phase==='closed' && o.end==='local' && o.wire.length===1 &&
+                o.sent>=before[i][1] && o.inserted>=before[i][4] && !o.capture && !o.render),'terminal');
+            check((await Promise.all(peers.map(p=>p.done))).every(code=>code===0),'client exit');
+        }
         async function drain() {
             if(external) {
                 // Public callers cannot suspend the manual source. Record a full
                 // bidirectional progress checkpoint *before* local revocation.
                 // The last callbacks after this checkpoint remain in the totals.
-                // Wait for fresh 20 ms Opus turns, so that a snapshot on the
-                // final edge of the previous turn cannot stand in for a drain.
-                // Use the earlier poll's start as a conservative lower bound.
-                let before=performance.now();
+                const before=performance.now();
                 await both('poll');
-                const advanced=[-Infinity,-Infinity];
-                const limit=before+250;
-                while(performance.now()<limit) {
-                    const last=output.map(o=>o.sent);
+                const watch=new PackageCheckpoint(before,output);
+                while(performance.now()<watch.limit) {
                     await sleep(1);
                     const start=performance.now();
+                    if(start>=watch.limit) break;
                     await both('poll');
-                    for(const [i,o] of output.entries()) if(o.sent>last[i]) advanced[i]=before;
-                    const now=performance.now();
-                    if(output.every((o,i)=>now-advanced[i]<16 && o.submitted===o.sent &&
-                        o.sealed===o.sent && o.sent===output[1-i].received && o.inserted>0)) {
+                    if(watch.observe(output,start,performance.now())) {
                         checkpoints.push(output.map(o=>o.sent));
                         return;
                     }
-                    before=start;
                 }
-                throw Error('downstream gap');
+                // Missing a simultaneous snapshot cannot identify a lost frame.
+                // Retire both clients and fail the trial even on a clean exit.
+                console.error('checkpoint timeout',mode,JSON.stringify(watch.counts()));
+                await finishBoth();
+                throw Error('checkpoint timeout');
             }
             if(!observed || process.env.SC_ABRUPT==='1') return;
             // End the synthetic input, then wait for a stable send count and
@@ -709,7 +712,9 @@ async function trial(mode,initiator,first) {
                 await both('poll');
                 if(output.every((o,i)=>o.sent===before[i] && o.sent===output[1-i].received)) return;
             }
-            throw Error('downstream gap');
+            console.error('drain timeout',mode,output.map(counters));
+            await finishBoth();
+            throw Error('drain timeout');
         }
         if(recoveryFault || ['recover','pause','repeated-token','close','out-of-order','wrong-recovery'].includes(mode)) {
             if(mode==='recover' && !packaged) { step='first markers'; await play(true); }
@@ -764,11 +769,7 @@ async function trial(mode,initiator,first) {
         check(!injected || (intercepted && action==='delay'),'missing barrier');
         step='end';
         await drain();
-        const before=output.map(counters);
-        await both('finish');
-        check(output.every((o,i)=>o.phase==='closed' && o.end==='local' && o.wire.length===1 &&
-            o.sent>=before[i][1] && o.inserted>=before[i][4] && !o.capture && !o.render),'terminal');
-        check((await Promise.all(peers.map(p=>p.done))).every(code=>code===0),'client exit');
+        await finishBoth();
         if(stopChecks && observed) {
             console.log('retired',mode,JSON.stringify(output.map(o=>({
                 generation:o.generation,final:counters(o),callbacks:o.retired
@@ -823,7 +824,7 @@ async function trial(mode,initiator,first) {
             'no decoder progress','invalid probes','manual rendering','empty playout','marker sequence',
             'endpoint EOF','oversized response','fixture bytes','token order','state','lane closed',
             'replacement session','replacement identity','slow cancellation','no pending connection','redirect followed','signaling count','reconnect attempt',
-            'ledger mismatch','downstream gap','missing ledger','terminal','unexpected refusal','unclean refusal','unconfirmed stop','unclean stop','peer close',
+            'ledger mismatch','downstream gap','checkpoint timeout','drain timeout','missing ledger','terminal','unexpected refusal','unclean refusal','unconfirmed stop','unclean stop','peer close',
             'local close','terminal lane','close exit','start before grant','premature active','early expiry','reused token',
             'refresh retired the call'];
         throw Error(safe.includes(error.message)?error.message:'room verification');

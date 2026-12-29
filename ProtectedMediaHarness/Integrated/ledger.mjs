@@ -124,6 +124,40 @@ export function audit(evidence,server,headers,generations) {
     return {totals,blanks:extras};
 }
 
+// The packaged client keeps sending until shutdown. Look for a matched
+// snapshot in the same Opus turn on both sides before asking it to stop.
+export class PackageCheckpoint {
+    #last;
+    #before;
+    #advanced=[-Infinity,-Infinity];
+    #counts={polls:0,fresh:0,matched:0};
+
+    constructor(start,output) {
+        this.limit=start+250;
+        this.#before=start;
+        this.#last=output.map(o=>o.sent);
+    }
+
+    observe(output,start,now) {
+        // Only the preceding poll's start is a safe lower bound on when
+        // a newly reported send could have occurred.
+        for(const [i,o] of output.entries()) if(o.sent>this.#last[i]) {
+            this.#advanced[i]=this.#before;
+            this.#last[i]=o.sent;
+        }
+        this.#before=start;
+        const fresh=this.#advanced.every(t=>now-t<16);
+        const matched=output.every((o,i)=>o.sent===this.#last[i] && o.submitted===o.sent &&
+            o.sealed===o.sent && o.sent===output[1-i].received && o.inserted>0);
+        this.#counts.polls++;
+        if(fresh) this.#counts.fresh++;
+        if(matched) this.#counts.matched++;
+        return now<this.limit && fresh && matched;
+    }
+
+    counts() { return {...this.#counts}; }
+}
+
 // Keep the diagnostic counts available when a run itself is incomplete.
 export function requireComplete(result) {
     for(const row of result.totals) {

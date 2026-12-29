@@ -1,6 +1,53 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {audit, auditPackage, requireComplete} from './ledger.mjs';
+import {audit, auditPackage, PackageCheckpoint, requireComplete} from './ledger.mjs';
+
+function sample(a,b) {
+    return [a,b].map((sent,i)=>({sealed:sent,submitted:sent,sent,received:i?a:b,inserted:1}));
+}
+
+test('package checkpoint needs a new send from each side, even when all counts match',()=>{
+    const first=sample(10,20);
+    const watch=new PackageCheckpoint(0,first);
+    first[0].sent=11;
+    assert.equal(watch.observe(sample(11,20),1,2),false);
+    assert.equal(watch.observe(sample(11,21),4,5),true);
+    assert.deepEqual(watch.counts(),{polls:2,fresh:1,matched:2});
+});
+
+test('package checkpoint uses the preceding poll start as the oldest possible send',()=>{
+    for(const age of [15.999,16,16.001]) {
+        const watch=new PackageCheckpoint(0,sample(10,20));
+        assert.equal(watch.observe(sample(11,20),6,7),false);
+        assert.equal(watch.observe(sample(11,21),12,age),age<16);
+    }
+});
+
+test('package checkpoint does not count a restored older value as fresh progress',()=>{
+    const watch=new PackageCheckpoint(0,sample(10,20));
+    assert.equal(watch.observe(sample(9,21),1,2),false);
+    assert.equal(watch.observe(sample(10,22),3,4),false);
+    assert.equal(watch.observe(sample(11,22),5,6),true);
+});
+
+test('package checkpoint rejects a fresh matching reply at or beyond the overall deadline',()=>{
+    for(const end of [249.999,250,250.001]) {
+        const watch=new PackageCheckpoint(0,sample(10,20));
+        assert.equal(watch.observe(sample(10,20),240,241),false);
+        assert.equal(watch.observe(sample(11,21),248,end),end<250);
+    }
+});
+
+test('package checkpoint needs matching receipts and a prior decoder insertion on both sides',()=>{
+    for(const side of [0,1]) for(const field of ['submitted','sealed','received','inserted']) {
+        const watch=new PackageCheckpoint(0,sample(10,20));
+        const next=sample(11,21);
+        next[side][field]--;
+        assert.equal(watch.observe(next,1,2),false);
+        assert.deepEqual(watch.counts(),{polls:1,fresh:1,matched:0});
+        assert.equal(watch.observe(sample(11,21),4,5),true);
+    }
+});
 
 // A miniature successful run with independent fields at all three boundaries.
 function run(edit=()=>{},external=false) {

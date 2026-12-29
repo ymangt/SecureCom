@@ -23,7 +23,7 @@ const baseline = {
     'scripts/monitor-audio.test.mjs': 7,
     'ProtectedMediaHarness/Mandatory/markers.test.mjs': 6,
     'ProtectedMediaHarness/Mandatory/receipts.test.mjs': 17,
-    'ProtectedMediaHarness/Integrated/ledger.test.mjs': 41,
+    'ProtectedMediaHarness/Integrated/ledger.test.mjs': 46,
     ...peer,
 };
 

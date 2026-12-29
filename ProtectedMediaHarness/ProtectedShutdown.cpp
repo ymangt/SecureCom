@@ -13,21 +13,28 @@ struct Frame {
     Bytes bytes() const { return {data.data(), size}; }
 };
 
-void closeBoth(End end, Gate& tx, Gate& rx) {
-    if (end == End::expiry) tick += 31*kSecond;
-    for (auto* g : {&tx, &rx}) {
-        switch (end) {
-        case End::stop: g->stop(); break;
-        case End::pause:
-            assert(g->beginPause());
-            assert(!g->capture() && !g->render());
-            assert(g->finishPause());
-            break;
-        case End::lostBinding: g->invalidate(); break;
-        case End::expiry: assert(g->snapshot().reason == Reason::expired); break;
-        }
-        assert(!g->capture() && !g->render());
+void retireEndpoint(End end, Gate& g) {
+    switch (end) {
+    case End::stop: g.stop(); break;
+    case End::pause:
+        assert(g.beginPause());
+        assert(!g.capture() && !g.render());
+        assert(g.finishPause());
+        break;
+    case End::lostBinding: g.invalidate(); break;
+    case End::expiry: assert(g.snapshot().reason == Reason::expired); break;
     }
+    assert(!g.capture() && !g.render());
+}
+
+void liveControl(Gate& tx, Gate& rx) {
+    assert(tx.setTicket(ticket) && rx.setTicket(ticket));
+    Buffer decoded{};
+    size_t length;
+    auto first = Pair::seal(tx, length, ticket);
+    assert(rx.open({first.data(), length}, decoded, ticket) == sizeof(opus));
+    assert(!std::memcmp(decoded.data(), opus, sizeof(opus)));
+    assert(rx.insert(99, [] { return true; }) && rx.render());
 }
 
 void trial(bool reverse, End end, Cut cut, size_t n) {
@@ -36,16 +43,8 @@ void trial(bool reverse, End end, Cut cut, size_t n) {
     pair->live();
     Gate& tx = reverse ? pair->b : pair->a;
     Gate& rx = reverse ? pair->a : pair->b;
-    assert(tx.setTicket(ticket) && rx.setTicket(ticket));
-
-    // Require a real, successfully inserted frame before every interruption.
-    // Take deltas after the probe phase and this live control.
+    liveControl(tx, rx);
     Buffer decoded{};
-    size_t length;
-    auto first = Pair::seal(tx, length, ticket);
-    assert(rx.open({first.data(), length}, decoded, ticket) == sizeof(opus));
-    assert(!std::memcmp(decoded.data(), opus, sizeof(opus)));
-    assert(rx.insert(99, [] { return true; }) && rx.render());
     const auto before = tx.snapshot(), prior = rx.snapshot();
 
     std::vector<Frame> queue(n);
@@ -63,7 +62,9 @@ void trial(bool reverse, End end, Cut cut, size_t n) {
         if (cut == Cut::opened) continue;
         assert(rx.insert(99, [&] { ++inserted; return true; }));
     }
-    closeBoth(end, tx, rx);
+    if (end == End::expiry) tick += 31*kSecond;
+    retireEndpoint(end, tx);
+    retireEndpoint(end, rx);
     assert(tx.drained() == (cut != Cut::queued));
     assert(rx.drained());
 
@@ -99,6 +100,50 @@ void trial(bool reverse, End end, Cut cut, size_t n) {
     assert(b.inserted - prior.inserted == inserted && inserted == (cut == Cut::inserted ? n : 0));
     assert(!tx.capture() && !rx.render());
 }
+
+// A sender can complete a local handoff before learning that its peer
+// stopped. Hold the packet outside the receiver until its gate has closed.
+void receiverFirst(bool reverse, End end, bool duringSend) {
+    tick = 1;
+    auto pair = std::make_unique<Pair>();
+    pair->live();
+    Gate& tx = reverse ? pair->b : pair->a;
+    Gate& rx = reverse ? pair->a : pair->b;
+    liveControl(tx, rx);
+    const auto before = tx.snapshot(), prior = rx.snapshot();
+    Frame last;
+    assert(tx.beginEncoded(ticket));
+    last.size = tx.seal(42, opus, last.data, ticket);
+    assert(last.size > sizeof(opus) && tx.finishEncoded(ticket, true));
+
+    auto endReceiver = [&] {
+        if (end == End::expiry) {
+            assert(rx.shorten(clockNow() + 1));
+            ++tick;
+        }
+        retireEndpoint(end, rx);
+    };
+    if (!duringSend) endReceiver();
+    assert(tx.send(last.bytes(), 42, [&] {
+        if (duringSend) endReceiver();
+        return true;
+    }));
+    assert(tx.capture() && tx.snapshot().sent == before.sent + 1);
+    assert(rx.drained() && !rx.capture() && !rx.render());
+    Buffer scratch{};
+    scratch.fill(0xcc);
+    assert(!rx.open(last.bytes(), scratch, ticket));
+    assert(std::ranges::all_of(scratch, [](uint8_t b) { return b == 0xcc; }));
+    assert(!rx.insert(99, [] { assert(false && "late decoder insertion"); return true; }));
+    const auto after = rx.snapshot();
+    const bool parked = end == End::pause || end == End::stop;
+    assert(after.reason == (parked ? Reason::stopped : end == End::expiry ? Reason::expired : Reason::binding));
+    assert(rx.safeToPark() == parked);
+    assert(after.received == prior.received && after.inserted == prior.inserted);
+    assert(!rx.render() && rx.drained());
+    retireEndpoint(End::stop, tx);
+    assert(tx.drained());
+}
 } // namespace
 
 int main() {
@@ -113,5 +158,12 @@ int main() {
                     ++cases;
                 }
     assert(cases == 104);
-    std::cout << "104 shutdown checks, 104 live controls, zero late handoffs\n";
+    for (bool reverse : {false, true})
+        for (auto end : {End::stop, End::pause, End::lostBinding, End::expiry})
+            for (bool duringSend : {false, true}) {
+                receiverFirst(reverse, end, duringSend);
+                ++cases;
+            }
+    assert(cases == 120);
+    std::cout << "120 shutdown checks, 120 live controls, zero handoffs accepted by a retired endpoint\n";
 }
