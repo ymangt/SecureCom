@@ -128,7 +128,7 @@ function checkSources() {
         'scripts/verify-initial-audio.mjs','scripts/initial-audio.test.mjs',
         'SecureCom/AudioMonitoring.swift','SecureComTests/AudioMonitoringTests.swift',
         'SecureComTests/SimulatorMonitoring.swift','scripts/monitor-audio.mjs','scripts/monitor-audio.test.mjs',
-        'scripts/test-protected-stops.py',
+        'scripts/test-protected-stops.py','scripts/audio_build_cache.py','scripts/test_audio_build_cache.py',
         'SecureComTests/CallLifecycleTests.swift','scripts/test-call-attempt.sh','scripts/test-call-attempt.mjs',
         'scripts/verify-call-attempt.mjs','scripts/diagnostic-attempt.test.mjs',
         'scripts/stock-0.4-tests.patch','scripts/test-stock-history.sh',

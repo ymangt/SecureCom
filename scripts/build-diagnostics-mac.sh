@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+source scripts/build-workers.sh
 bash scripts/node.sh --version >/dev/null
 export PATH="$root/build/Toolchain/node-$(cat .node-version)/bin:$PATH"
 [[ -d Backend/node_modules/livekit-server-sdk ]] || { echo 'Run bash scripts/node.sh npm ci --prefix Backend first.' >&2; exit 1; }
@@ -16,6 +17,7 @@ contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources"/{Backend,DiagnosticsCollector,docs,scripts}
 builder=(swift build -c release --package-path DiagnosticsMac)
+if [[ -n ${SC_BUILD_JOBS:-} ]]; then builder+=(-j "$SC_BUILD_JOBS"); fi
 if [[ ${1:-} == --stage-only ]]; then builder+=(--scratch-path "$build/swift"); fi
 "${builder[@]}"
 bin=$("${builder[@]}" --show-bin-path)

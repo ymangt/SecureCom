@@ -4,6 +4,7 @@ import runpy
 import sys
 import unittest
 
+import test_audio_build_cache
 import test_release_regression
 
 app = runpy.run_path(str(Path(__file__).with_name("protected-app.py")))
@@ -46,5 +47,6 @@ def run(group, count):
 
 
 if __name__ == "__main__":
+    run(test_audio_build_cache, 8)
     run(test_release_regression, 16)
     run(sys.modules[__name__], 4)

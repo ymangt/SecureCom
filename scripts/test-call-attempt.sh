@@ -4,6 +4,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 compact=B
 variants=(developer standard instrumented)
 pair_only=
@@ -69,7 +70,7 @@ for variant in "${variants[@]}"; do
     config=Release
     if [[ "$variant" == developer ]]; then config=Debug; fi
     dd="$work/ui-$variant"
-    xcodebuild -project SecureCom.xcodeproj -scheme SecureComPaired -configuration "$config" \
+    sc_xcodebuild -project SecureCom.xcodeproj -scheme SecureComPaired -configuration "$config" \
         -derivedDataPath "$dd" "SC_VARIANT=$variant" -disableAutomaticPackageResolution -skipPackageUpdates \
         -destination "id=$(cat "$work/simA")" -parallel-testing-enabled NO \
         -only-testing:SecureComSmokeTests build-for-testing >"$work/$variant.log" 2>&1 || {

@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 root="$PWD/build/PeerTLS"
 mkdir -p "$root"
 cd "$root"
@@ -34,7 +35,7 @@ work=$(mktemp -d "$root/boring.XXXXXX")
 tar -xzf boringssl.tar.gz -C "$work"
 src="$work/boringssl-$revision"
 "$cmake" -S "$src" -B "$work/lib" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_OSX_ARCHITECTURES=arm64
-"$cmake" --build "$work/lib" --target ssl crypto -j 8
+"$cmake" --build "$work/lib" --target ssl crypto -j "${SC_BUILD_JOBS:-8}"
 ln -sfn "$src" "$root/reference-source"
 ln -sfn "$work/lib" "$root/reference-lib"
 shasum -a 256 reference-lib/libssl.a reference-lib/libcrypto.a > reference.sha256

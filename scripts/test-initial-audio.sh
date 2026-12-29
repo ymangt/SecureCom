@@ -3,6 +3,11 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
+case ${SC_REUSE_AUDIO_BUILD:-0} in
+    0|1) ;;
+    *) echo "SC_REUSE_AUDIO_BUILD must be 0 or 1" >&2; exit 64 ;;
+esac
 if [[ $# != 1 || ! $1 =~ ^--(denied-only|microphone|microphone-reversed|monitor-smoke|monitor-faults|monitor-startup|sustained)$ ]]; then
     echo "Usage: bash scripts/test-initial-audio.sh --denied-only | --microphone | --microphone-reversed | --monitor-smoke | --monitor-faults | --monitor-startup | --sustained" >&2
     echo "Only --microphone and --microphone-reversed permit short local calls with the Mac microphone and speakers." >&2
@@ -40,6 +45,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+cache() { /usr/bin/python3 -B scripts/audio_build_cache.py "$1" "$work"; }
+if [[ ${SC_REUSE_AUDIO_BUILD:-0} == 1 ]]; then cache prepare; fi
+echo "Provisioning disposable pair at ${SECONDS}s"
 for slot in A B; do
     kind=iPhone-17
     if [[ "$slot" == B ]]; then kind=iPhone-SE-3rd-generation; fi
@@ -54,7 +62,7 @@ xcrun simctl bootstatus "$(cat "$work/simA")" -b >"$work/return-boot-A.log"
 dd="$work/ui-developer"
 app="$dd/Build/Products/Debug-iphonesimulator/SecureCom.app"
 build_suite() {
-    xcodebuild -project SecureCom.xcodeproj -scheme "$1" -configuration Debug \
+    sc_xcodebuild -project SecureCom.xcodeproj -scheme "$1" -configuration Debug \
         -derivedDataPath "$dd" SC_VARIANT=developer -disableAutomaticPackageResolution -skipPackageUpdates \
         -destination "id=$(cat "$work/simA")" -parallel-testing-enabled NO "-only-testing:$2" \
         build-for-testing >"$work/$1.log" 2>&1 || {
@@ -72,9 +80,12 @@ snapshot() {
         Frameworks/{SecureMedia.framework/SecureMedia,LiveKitWebRTC.framework/LiveKitWebRTC,RustLiveKitFFI.framework/RustLiveKitFFI}) \
         >"$work/$1.sha256"
 }
-build_suite SecureComPaired SecureComSmokeTests
+echo "Preparing UI tests at ${SECONDS}s"
+if [[ ! -f "$work/reused.json" ]]; then build_suite SecureComPaired SecureComSmokeTests; fi
 bash scripts/node.sh scripts/release-check.mjs app developer "$app" "$work/app.json"
 snapshot verified
+if [[ ${SC_REUSE_AUDIO_BUILD:-0} == 1 && ! -f "$work/reused.json" ]]; then cache save-ui; fi
+echo "Starting fresh enrollment at ${SECONDS}s"
 for action in enroll compare; do
     bash scripts/node.sh scripts/test-call-attempt.mjs "$work" developer "$action" >"$work/$action.log" 2>&1 || {
         grep -E '^[AB] comparison stopped (at source line [0-9,]+|outside an assertion)$' "$work/$action.log" || true
@@ -82,10 +93,18 @@ for action in enroll compare; do
     }
     echo "Verified disposable $action"
 done
-build_suite SecureComChecks SecureComTests
+echo "Preparing the test host at ${SECONDS}s"
+if [[ -f "$work/reused.json" ]]; then
+    cache activate
+else
+    build_suite SecureComChecks SecureComTests
+fi
 /usr/bin/codesign --verify --deep --strict "$app"
 snapshot hosted
 cmp "$work/verified.launcher" "$work/hosted.launcher"
 cmp "$work/verified.sha256" "$work/hosted.sha256"
 echo "Verified identical application code and protected products in the XCTest host"
+if [[ ${SC_REUSE_AUDIO_BUILD:-0} == 1 && ! -f "$work/reused.json" ]]; then cache publish; fi
+echo "Starting paired checks at ${SECONDS}s"
 bash scripts/node.sh scripts/test-initial-audio.mjs "$work" "$1"
+echo "Completed paired checks at ${SECONDS}s"

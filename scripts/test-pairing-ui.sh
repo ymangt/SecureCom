@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 [[ $# == 2 && $1 = /* && $2 =~ ^[a-fA-F0-9-]{36}$ ]] || { echo 'Expected private root and simulator UUID' >&2; exit 2; }
 dest=$(mktemp -d "$1/peer-ui.XXXXXXXX")
 echo "$dest"
@@ -15,7 +16,7 @@ cp scripts/peer-verification-ui.swift "$dest/SecureComSmokeTests/PeerVerificatio
 sed -i '' 's/com\.ymangt\.SecureCom/com.ymangt.PairingFixture/g' "$dest/SecureCom.xcodeproj/project.xcproj"
 for config in Debug Release; do
     log="$dest/$config.log"
-    xcodebuild -project "$dest/SecureCom.xcodeproj" -scheme SecureComChecks -configuration "$config" \
+    sc_xcodebuild -project "$dest/SecureCom.xcodeproj" -scheme SecureComChecks -configuration "$config" \
         -destination "id=$2" -derivedDataPath "$dest/dd" \
         -disableAutomaticPackageResolution -skipPackageUpdates -parallel-testing-enabled NO \
         -only-testing:SecureComSmokeTests/PeerVerificationUITests test >"$log" 2>&1 || {

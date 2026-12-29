@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+source scripts/build-workers.sh
 root="$PWD/build/Phase1B"
 tls="$PWD/build/PeerTLS"
 mkdir -p "$root"
@@ -45,7 +46,7 @@ for sdk in "$@"; do
     "$cmake" -S "$opus" -B "$out/opus" "${args[@]}" ${platform[@]+"${platform[@]}"} \
         -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF \
         -DOPUS_DISABLE_INTRINSICS=ON
-    "$cmake" --build "$out/opus" --target opus -j 8
+    "$cmake" --build "$out/opus" --target opus -j "${SC_BUILD_JOBS:-8}"
     cp "$out/opus/libopus.a" "$out/"
     cp "$opus"/include/*.h "$out/include/"
     cp -R "$sf"/include/* "$out/include/"
