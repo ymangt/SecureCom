@@ -16,10 +16,10 @@ struct SystemMicrophoneAccess: MicrophoneAccess {
     }
 }
 
-/// Three distinct decisions on generation one. There is no recovery, renewal
-/// or replay of the token on this path.
+/// Three setup decisions, followed by individually numbered renewals.
+/// The session and generation cannot change during this attempt.
 nonisolated enum AudioDecision: UInt64, Sendable {
-    case begin = 1, activate, release
+    case begin = 1, activate, release, renew
 }
 
 nonisolated struct InitialAudioGrant: Sendable {
@@ -29,10 +29,12 @@ nonisolated struct InitialAudioGrant: Sendable {
     let session: String
     let deadline: ContinuousClock.Instant
     let foreground, intent, permission, presence: Bool
+    let requestedAt: ContinuousClock.Instant
+    let revision: UInt64
 
     var grant: MediaGrant {
         MediaGrant(callID: callID, slot: slot, sessionID: session, recoveryID: nil,
-                   generation: 1, revision: decision.rawValue, deadline: deadline,
+                   generation: 1, revision: revision, deadline: deadline, requestedAt: requestedAt,
                    foreground: foreground, intent: intent, permission: permission, presence: presence)
     }
 }
@@ -48,6 +50,11 @@ nonisolated struct InitialAudioSample: Sendable, Equatable {
     let generation: UInt32
     let sealed, sent, probes, received, inserted: UInt64
     let capture, systemInput, playout: Bool
+    struct Proof: Sendable, Equatable {
+        let at: ContinuousClock.Instant
+        let sent, inserted: UInt64
+    }
+    var duplexProgress: Proof?
 
     // A buffered peer TRACK can become consumable inside publish(). In
     // that case the other phone may already be waiting for our ARMED.
@@ -56,17 +63,20 @@ nonisolated struct InitialAudioSample: Sendable, Equatable {
     func validate(after previous: Self?, decision: AudioDecision) throws {
         let released = stage == .released
         guard generation == 1, capture == released, systemInput == released,
-              released || (!playout && inserted == 0) else { throw V3Error.invalid }
+              released || (!playout && inserted == 0 && duplexProgress == nil) else { throw V3Error.invalid }
         switch decision {
         case .begin: guard stage.rawValue <= Stage.refreshing.rawValue else { throw V3Error.invalid }
         case .activate:
             guard [.activating, .receipt, .confirmed].contains(stage) else { throw V3Error.invalid }
-        case .release: guard released else { throw V3Error.invalid }
+        case .release, .renew: guard released else { throw V3Error.invalid }
         }
         if let previous {
             guard previous.stage.rawValue <= stage.rawValue,
                   previous.sent <= sent, previous.sealed <= sealed, previous.probes <= probes,
                   previous.received <= received, previous.inserted <= inserted else { throw V3Error.invalid }
+            if let prior = previous.duplexProgress {
+                guard let duplexProgress, duplexProgress.at >= prior.at, playout else { throw V3Error.invalid }
+            }
         }
         if stage.rawValue >= Stage.ready.rawValue {
             guard sent >= 2, probes >= 2 else { throw V3Error.invalid }
@@ -92,8 +102,11 @@ nonisolated struct InitialAudioProgress: Sendable, Equatable {
 
     var hasDuplexProgress: Bool {
         guard let latest, let confirmed, latest.stage == .released else { return false }
-        return latest.systemInput && latest.capture && latest.playout
-            && latest.sent > confirmed.sent && latest.received > confirmed.received
-            && latest.inserted > confirmed.inserted
+        guard let matched = latest.duplexProgress else { return false }
+        return latest.systemInput && latest.capture && latest.playout && latest.received > confirmed.received
+            && matched.sent > confirmed.sent && matched.inserted > confirmed.inserted
+            && matched.sent <= latest.sent && matched.inserted <= latest.inserted
     }
 }
+
+typealias AudioRetirement = ProtectedAudioCall.Retirement

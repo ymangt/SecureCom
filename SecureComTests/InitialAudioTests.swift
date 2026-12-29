@@ -95,12 +95,19 @@ final class InitialAudioTests: XCTestCase {
         XCTAssertEqual(CallPresentation(model: model, person: .john).audioDescription, "Microphone on · Checking audio")
         XCTAssertEqual(model.audioProgress.latest?.systemInput, true)
         XCTAssertFalse(model.audioProgress.hasDuplexProgress)
+        XCTAssertEqual(a.reads, 3)
+        XCTAssertTrue(a.checks.isEmpty)
         a.resume(.progress)
         try await until("duplex") { model.audioProgress.hasDuplexProgress }
         XCTAssertEqual(model.endAction, .hungUp)
         XCTAssertEqual(a.watchCount, 1)
         XCTAssertEqual(a.tokenRequests.count, 1)
-        XCTAssertEqual(a.reads, 3)
+        // The 12 s setup grant above makes the first check-in due now.
+        try await until("first monitored check-in") { a.decisions.count == 4 }
+        XCTAssertEqual(a.checks, [true])
+        XCTAssertEqual(a.reads, 4)
+        XCTAssertEqual(a.decisions.last?.decision, .renew)
+        XCTAssertEqual(a.decisions.last?.revision, 4)
         model.endCall(f.id)
         XCTAssertTrue(f.owners[0].isRevoked)
         try await stopped(model, f)
@@ -144,7 +151,7 @@ final class InitialAudioTests: XCTestCase {
     }
 
     func testEndInterruptsEachMediaWaitAndRejectsLateCompletion() async throws {
-        for point in InitialAudioFixture.Point.allCases where point != .permission {
+        for point in InitialAudioFixture.Point.setup {
             let f = try AttemptFixture()
             defer { f.clean() }
             let model = try await accepted(f)
@@ -209,7 +216,7 @@ final class InitialAudioTests: XCTestCase {
     func testCurrentPermissionForegroundAndLeaseAreRequiredThroughStart() async throws {
         enum Loss: CaseIterable { case permission, inactive, background, expiry, timer, delayedRead, replacement }
         let reads: Set<InitialAudioFixture.Point> = [.beginRead, .activateRead, .releaseRead]
-        for point in InitialAudioFixture.Point.allCases where point != .permission {
+        for point in InitialAudioFixture.Point.setup {
             for loss in Loss.allCases {
                 if loss == .delayedRead && !reads.contains(point) { continue }
                 let f = try AttemptFixture()
@@ -392,7 +399,11 @@ final class InitialAudioTests: XCTestCase {
                                   insert: UInt64(insert), playout: play)
             try progress.record(partial, decision: .release)
             XCTAssertFalse(progress.hasDuplexProgress)
-            try progress.record(reading(.released, send: 7, receive: 7, insert: 2, playout: true), decision: .release)
+            var observed = reading(.released, send: 7, receive: 7, insert: 2, playout: true)
+            try progress.record(observed, decision: .release)
+            XCTAssertFalse(progress.hasDuplexProgress)
+            observed.duplexProgress = .init(at: .now, sent: 7, inserted: 2)
+            try progress.record(observed, decision: .release)
             XCTAssertTrue(progress.hasDuplexProgress)
             XCTAssertThrowsError(try progress.record(partial, decision: .release))
         }

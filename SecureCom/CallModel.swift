@@ -52,6 +52,12 @@ final class CallModel {
     private(set) var audioPhase = AudioPhase.off
     private var audioEstablished = false
     @ObservationIgnored private(set) var audioProgress = InitialAudioProgress()
+    @ObservationIgnored private(set) var monitor: AudioMonitor?
+    @ObservationIgnored private(set) var lastRetirement: AudioRetirement?
+    @ObservationIgnored private var observationRetry: ContinuousClock.Instant?
+    @ObservationIgnored private var observationFailures = 0
+    @ObservationIgnored private var watchFailures = 0
+    private(set) var audioServiceStale = false
     @ObservationIgnored private var requestingMicrophone = false
     private let microphone: any MicrophoneAccess
     private(set) var submittingEnd = false
@@ -234,7 +240,9 @@ final class CallModel {
     }
 
     var active: Bool { state.callID != nil && !state.ended }
-    var hasCurrentState: Bool { phase == .active && !needsFreshReview && hasReceivedState && connectionIssue == nil }
+    var hasCurrentState: Bool {
+        phase == .active && !needsFreshReview && hasReceivedState && connectionIssue == nil && !audioServiceStale
+    }
     var awaitingEndConfirmation: Bool { localEnd != nil }
     var closureUnconfirmed: Bool { state.roomClosurePending == true || state.participantRemovalPending == true }
     var localApprovalVerified: Bool {
@@ -414,16 +422,25 @@ extension CallModel {
         // current state first so a terminal or replacement call clears it
         // without another POST. Manual End stays independent of this poll.
         while pollID == id, !Task.isCancelled {
+            if let retry = observationRetry, leaseClock.now() < retry {
+                do { try await leaseClock.sleepUntil(retry) } catch { return }
+                guard pollID == id, !Task.isCancelled else { return }
+            }
             await refresh()
             guard pollID == id, !Task.isCancelled else { return }
             do {
                 if let version, connectionIssue == nil, localEnd == nil {
                     try await service.wait(.changes(version))
+                    watchFailures = 0
                 } else {
                     try await Task.sleep(for: .seconds(1))
                 }
             } catch {
                 if Task.isCancelled { return }
+                if let driver, audioPhase != .off {
+                    if !observationInterrupted(error, watch: true) { stopLocally(driver.binding.id, failure: true) }
+                    continue
+                }
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
@@ -431,6 +448,7 @@ extension CallModel {
 
     func refresh() async {
         guard phase == .active, let service else { return }
+        if let retry = observationRetry, leaseClock.now() < retry { return }
         refreshGeneration += 1
         let poll = refreshGeneration
         var epoch = revision
@@ -438,7 +456,10 @@ extension CallModel {
         do {
             let result = try await service.send(.state())
             guard !Task.isCancelled, poll == refreshGeneration, epoch == revision, pollID == foreground else { return }
-            try apply(result)
+            guard try apply(result) else {
+                if let pending = localEnd, !submittingEnd { submitEnd(pending) }
+                return
+            }
             // Applying a new call advances the revision. The directory
             // check belongs to that new call, including any error it returns.
             epoch = revision
@@ -454,6 +475,9 @@ extension CallModel {
                 needsFreshReview = false
                 driver?.stateChanged()
             }
+            observationFailures = 0
+            observationRetry = nil
+            monitor?.succeeded(.observation)
             if let pending = localEnd, !submittingEnd { submitEnd(pending) }
         } catch {
             guard !Task.isCancelled, phase == .active, foreground == activation,
@@ -471,24 +495,46 @@ extension CallModel {
             case V3Error.response(401, _), V3Error.response(403, _):
                 connectionIssue = "The approval server denied access."
                 terminal = true
-            case is URLError, V3Error.response(429, _), V3Error.response(503, _):
+            case is URLError, V3Error.response(429, _), V3Error.response(500, _), V3Error.response(502, _),
+                 V3Error.response(503, _), V3Error.response(504, _):
                 connectionIssue = "Can’t reach the approval server. Check your connection."
                 terminal = false
             default:
                 connectionIssue = "The call or installation couldn’t be verified."
                 terminal = true
             }
+            if !terminal, observationInterrupted(error) { return }
             if terminal || audioPhase != .off, let driver { stopLocally(driver.binding.id, failure: true) }
         }
     }
 
-    private func apply(_ observation: V3Transport.Observation) throws {
+    @discardableResult
+    private func apply(_ observation: V3Transport.Observation) throws -> Bool {
         guard case .view(let view) = observation.reply else { throw V3Error.invalid }
-        if let lastRead, lastRead > observation.started { return }
         var next = view.state
         let changed = state.callID != next.callID
+        if let lastRead, lastRead > observation.started {
+            // The older request may have reached the server later. It can
+            // never promote state, but same-call revocation and earlier
+            // authority still apply, even behind a newer scoped renewal.
+            guard !changed, active, let driver, monitor != nil else { return false }
+            if !next.ended {
+                guard view.descriptor == driver.binding.descriptor, view.acceptedSlots == [1, 2],
+                      next.roomAccess, next.recoveryID == nil, next.missingAudio?.isEmpty != false,
+                      next.participantRemovalPending != true, let ms = next.audioLeaseRemainingMs,
+                      let deadline else { throw V3Error.invalid }
+                let cap = observation.started + .milliseconds(ms)
+                if monitor?.restrictProposal(to: cap) == true { driver.shortenLease(to: cap) }
+                if cap < deadline {
+                    state.audioDeadline = cap
+                    setDeadline(cap)
+                    expireIfNeeded()
+                }
+                return false
+            }
+        }
         if let pending = localEnd {
-            if next.callID == pending.callID && !next.ended { return }
+            if next.callID == pending.callID && !next.ended { return false }
             clearPending(pending)
         }
         if !changed && state.ended && !next.ended { throw V3Error.invalid }
@@ -506,12 +552,15 @@ extension CallModel {
                 trace.beginCall()
                 #endif
             }
-        } else if expireIfNeeded() { return }
+        } else if expireIfNeeded() { return false }
         if !next.ended {
             let remaining = next.roomAccess ? next.audioLeaseRemainingMs : next.approvalRemainingMs
             if let remaining {
                 let candidate = observation.started + .milliseconds(remaining)
                 let sameWindow = !changed && state.roomAccess == next.roomAccess
+                if sameWindow, monitor?.restrictProposal(to: candidate) == true {
+                    driver?.shortenLease(to: candidate)
+                }
                 let bound = sameWindow ? min(deadline ?? candidate, candidate) : candidate
                 if next.roomAccess { next.audioDeadline = bound }
                 else { next.estimatedApprovalExpiry = bound }
@@ -524,19 +573,19 @@ extension CallModel {
         descriptor = view.descriptor
         slots = view.acceptedSlots
         version = observation.version
-        lastRead = observation.started
+        lastRead = max(lastRead ?? observation.started, observation.started)
         hasReceivedState = true
         connectionIssue = nil
         if active {
             if verification != nil { dismissVerification() }
             setDeadline(next.audioDeadline ?? next.estimatedApprovalExpiry)
-            if expireIfNeeded() { return }
+            if expireIfNeeded() { return false }
             if let driver, (driver.binding.descriptor != descriptor ||
                             (localApprovalVerified && stage == .authorizing) ||
                             next.recoveryID != nil || next.missingAudio?.isEmpty == false ||
                             next.participantRemovalPending == true) {
                 stopLocally(driver.binding.id, failure: true)
-                return
+                return false
             }
         }
         #if DEBUG
@@ -559,6 +608,7 @@ extension CallModel {
         }
         #endif
         driver?.stateChanged()
+        return true
     }
 
     var endDescription: String {
@@ -569,6 +619,9 @@ extension CallModel {
 
     private func setDeadline(_ value: ContinuousClock.Instant?) {
         guard deadline != value else { return }
+        if let value, let deadline, value < deadline, audioPhase != .off {
+            driver?.shortenLease(to: value)
+        }
         deadline = value
         leaseTimer?.cancel()
         leaseTimer = nil
@@ -627,7 +680,8 @@ extension CallModel {
 
     func permission(for attempt: CallAttemptDriver) throws -> AttemptPermission {
         try owns(attempt)
-        guard hasCurrentState else { return .suspended }
+        if audioPhase == .running { try checkAudio(attempt) }
+        guard hasCurrentState || continuingAudio else { return .suspended }
         return .active(lease: slots == [1, 2] ? deadline : nil)
     }
 
@@ -806,6 +860,11 @@ extension CallModel {
         if audioPhase != .off {
             audioPhase = .retiring
             audioEstablished = false
+            monitor = nil
+            audioServiceStale = false
+            observationRetry = nil
+            observationFailures = 0
+            watchFailures = 0
             audioProgress = InitialAudioProgress()
         }
         attemptTask?.cancel()
@@ -837,9 +896,11 @@ extension CallModel {
         stop = .stopping
         closeTask = Task { [weak self] in
             let closed = await owner.close()
+            let receipt = await owner.retirement
             guard let self, self.retiring === owner else { return }
             self.closeTask = nil
             if closed {
+                self.lastRetirement = receipt
                 #if DEBUG || SC_CAPTURE
                 self.off(owner.binding.id)
                 self.recording = nil
@@ -941,8 +1002,7 @@ extension CallModel {
         message = allowed && microphone.granted ? nil : "Allow microphone access in Settings to join audio."
     }
 
-    /// Exercised by the hosted simulator checks. User controls stay unavailable
-    /// until monitoring and generation retirement are integrated.
+    /// Exercised by the hosted simulator checks. Neither layout has Join yet.
     func joinAudio(_ renderedID: String) {
         guard let attempt = acceptedAttempt(renderedID) else { return }
         guard microphone.granted else {
@@ -950,15 +1010,17 @@ extension CallModel {
             return
         }
         message = nil
+        lastRetirement = nil
         audioPhase = .joining
         attempt.joinAudio()
     }
 
     func checkAudio(_ attempt: CallAttemptDriver) throws {
         try owns(attempt)
-        guard stage == .accepted, audioPhase != .off, hasCurrentState, peerVerified, stop == nil,
+        guard stage == .accepted, audioPhase != .off, hasCurrentState || continuingAudio, peerVerified, stop == nil,
               !closureUnconfirmed, slots == [1, 2], state.roomAccess, deadline != nil,
               microphone.granted else { throw V3Error.invalid }
+        if let monitor, leaseClock.now() >= monitor.stall { throw V3Error.invalid }
     }
 
     func awaitingPresence(_ version: String, for attempt: CallAttemptDriver) throws -> Bool {
@@ -995,15 +1057,167 @@ extension CallModel {
         if decision == .release { audioPhase = .starting }
         return InitialAudioGrant(decision: decision, callID: attempt.binding.id, slot: attempt.binding.slot,
                                  session: session, deadline: bound, foreground: phase == .active,
-                                 intent: audioPhase != .off, permission: microphone.granted, presence: listening)
+                                 intent: audioPhase != .off, permission: microphone.granted, presence: listening,
+                                 requestedAt: response.started, revision: decision.rawValue)
     }
 
     func observeAudio(_ sample: InitialAudioSample, decision: AudioDecision,
                       for attempt: CallAttemptDriver) throws {
         try checkAudio(attempt)
         try audioProgress.record(sample, decision: decision)
-        if sample.systemInput, audioPhase != .running { audioPhase = .running }
+        if sample.systemInput {
+            let now = leaseClock.now()
+            if audioPhase == .starting, let deadline {
+                monitor = AudioMonitor(start: now, deadline: deadline)
+                audioPhase = .running
+            }
+            guard audioPhase == .running, monitor != nil else { throw V3Error.invalid }
+            try monitor?.observe(sample, now: now)
+            if decision == .renew, let bound = try monitor?.applied(at: now) {
+                setDeadline(bound)
+                state.audioDeadline = bound
+            }
+        }
         // The End label observes this one change, never the frame counters.
         if !audioEstablished && audioProgress.hasDuplexProgress { audioEstablished = true }
+    }
+}
+
+extension CallModel {
+    // MARK: Established audio only
+
+    private var continuingAudio: Bool {
+        guard phase == .active, audioPhase == .running, audioEstablished, let monitor,
+              let deadline, microphone.granted, stop == nil, !closureUnconfirmed else { return false }
+        return leaseClock.now() < min(deadline, monitor.stall)
+    }
+
+    // Local eligibility only. Presentation and independent peer evidence
+    // remain separate. Never infer a live call from a successful POST.
+    var audioReadyForPresentation: Bool {
+        hasCurrentState && continuingAudio && monitor?.recent(leaseClock.now()) == true
+    }
+
+    private func serviceInterrupted() {
+        audioServiceStale = true
+        if let deadline, monitor?.restrictProposal(to: deadline) == true {
+            driver?.shortenLease(to: deadline)
+        }
+    }
+
+    private func observationInterrupted(_ error: Error, watch: Bool = false) -> Bool {
+        let attempt = watch ? watchFailures : observationFailures
+        guard continuingAudio, let deadline,
+              let retry = AudioMonitor.retryTime(error, attempt: attempt,
+                                                 now: leaseClock.now(), deadline: deadline) else { return false }
+        if watch { watchFailures += 1 } else { observationFailures += 1 }
+        observationRetry = retry
+        monitor?.invalidate(until: retry, lane: .observation)
+        serviceInterrupted()
+        return true
+    }
+
+    func beginPresence(_ attempt: CallAttemptDriver) throws -> ContinuousClock.Instant {
+        try checkAudio(attempt)
+        return leaseClock.now()
+    }
+
+    func presenceRotated(_ attempt: CallAttemptDriver, started: ContinuousClock.Instant) throws {
+        try checkAudio(attempt)
+        let now = leaseClock.now()
+        // A short or unsolicited success is not a normal held wait. Never
+        // convert one into a fast reconnect loop or another setup attempt.
+        guard continuingAudio, now >= started + .seconds(23) else { throw V3Error.invalid }
+        monitor?.rotated(at: now)
+        serviceInterrupted()
+    }
+
+    func interruptedWait(_ attempt: CallAttemptDriver, error: Error, attemptNumber: Int,
+                         relay: Bool) throws -> ContinuousClock.Instant? {
+        try owns(attempt)
+        guard continuingAudio, let deadline,
+              let retry = AudioMonitor.retryTime(error, attempt: attemptNumber,
+                                                 now: leaseClock.now(), deadline: deadline) else { return nil }
+        monitor?.invalidate(until: retry, lane: relay ? .relay : nil)
+        serviceInterrupted()
+        return retry
+    }
+
+    func relayReached(_ attempt: CallAttemptDriver) throws {
+        try owns(attempt)
+        monitor?.succeeded(.relay)
+    }
+
+    func nextAudioCheck(_ attempt: CallAttemptDriver) throws -> AudioCheck? {
+        try checkAudio(attempt)
+        guard let deadline, monitor != nil else { throw V3Error.invalid }
+        let request = try monitor?.next(now: leaseClock.now(), deadline: deadline)
+        audioServiceStale = monitor?.stale == true
+        return request
+    }
+
+    func dispatchAudioCheck(_ request: AudioCheck, for attempt: CallAttemptDriver) throws {
+        try checkAudio(attempt)
+        guard let deadline, monitor != nil else { throw V3Error.invalid }
+        guard try monitor?.dispatch(request, now: leaseClock.now(), deadline: deadline) == true else {
+            serviceInterrupted()
+            throw AudioCheck.DispatchError.superseded
+        }
+    }
+
+    func missedAudioCheck(_ request: AudioCheck, error: Error, for attempt: CallAttemptDriver) throws {
+        try checkAudio(attempt)
+        guard continuingAudio, let deadline, monitor != nil else { throw error }
+        let now = leaseClock.now()
+        _ = try monitor?.consume(request, now: now)
+        try monitor?.retry(error, now: now, deadline: deadline)
+        audioServiceStale = true
+    }
+
+    func checkedAudio(_ request: AudioCheck, session: String, response: V3Transport.Observation,
+                      for attempt: CallAttemptDriver) throws -> InitialAudioGrant? {
+        try checkAudio(attempt)
+        try request.validate(response, binding: attempt.binding)
+        guard continuingAudio, let directory, let deadline, case .view(let view) = response.reply,
+              let version = response.version,
+              let listening = view.audioPresenceReady, let renewed = view.state.audioLeaseRenewed,
+              let remaining = view.state.audioLeaseRemainingMs
+        else { throw V3Error.invalid }
+        let now = leaseClock.now()
+        guard response.started <= now else { throw V3Error.invalid }
+        let timely = try monitor?.consume(request, now: now) == true
+        let bound = response.started + .milliseconds(remaining)
+        // Even a superseded or late read can shorten the current lease.
+        if bound < deadline { setDeadline(bound) }
+        try checkAudio(attempt)
+        let ordered = lastRead.map { $0 <= response.started } ?? true
+        if ordered { try apply(response) }
+        try checkAudio(attempt)
+        guard listening, ordered, timely, self.version == version, !needsFreshReview else {
+            guard let limit = self.deadline else { throw V3Error.invalid }
+            try monitor?.retry(URLError(.timedOut), now: now, deadline: limit)
+            audioServiceStale = true
+            return nil
+        }
+        try review(directory, expected: attempt.binding.peer)
+        try checkAudio(attempt)
+        let decision = leaseClock.now()
+        guard decision < response.started + .seconds(1), decision < bound, monitor?.recent(decision) == true
+        else { throw V3Error.invalid }
+        // A scoped confirmation can clear a transient outage. Only a real
+        // renewal may move the earlier lease forward. SecureMedia must also
+        // independently verify fresh frame and RTP progress before applying it.
+        guard let limit = self.deadline else { throw V3Error.invalid }
+        if !renewed {
+            monitor?.confirmed(request, now: decision, deadline: limit)
+            audioServiceStale = false
+            return nil
+        }
+        guard let proposal = try monitor?.propose(request, started: response.started, limit: bound)
+        else { throw V3Error.invalid }
+        return InitialAudioGrant(decision: .renew, callID: attempt.binding.id, slot: attempt.binding.slot,
+                                 session: session, deadline: proposal.deadline, foreground: phase == .active,
+                                 intent: audioPhase == .running, permission: microphone.granted, presence: listening,
+                                 requestedAt: response.started, revision: proposal.revision)
     }
 }

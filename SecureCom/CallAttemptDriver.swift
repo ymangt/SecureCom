@@ -3,6 +3,8 @@ import Synchronization
 
 nonisolated protocol CallService: Sendable {
     func send(_ route: V3Request) async throws -> V3Transport.Observation
+    func checkIn(_ route: V3Request, admit: @escaping @MainActor @Sendable () throws -> Void)
+        async throws -> V3Transport.Observation
     func wait(_ watch: V3Transport.Watch) async throws
 }
 
@@ -35,9 +37,11 @@ actor CallAttemptDriver {
     private let updates = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     private let join = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
     private var claimed = false
+    private var mediaRequested = false
     private var creating = false
     private var creationDone = [CheckedContinuation<Void, Never>]()
     private var closing: Task<Bool, Never>?
+    private(set) var retirement: AudioRetirement?
     private var submitted: ApprovalAuthorization.Submission?
     private var receipt: V3Record?
 
@@ -50,6 +54,10 @@ actor CallAttemptDriver {
     }
 
     nonisolated func stateChanged() { updates.continuation.yield() }
+
+    nonisolated func shortenLease(to deadline: ContinuousClock.Instant) {
+        admission.withLock { $0.owner }?.shortenLease(to: deadline)
+    }
 
     nonisolated func joinAudio() {
         join.continuation.yield()
@@ -84,7 +92,10 @@ actor CallAttemptDriver {
         let task = Task { await owner.close() }
         closing = task
         let stopped = await task.value
-        if stopped { admission.withLock { $0.owner = nil } }
+        if stopped {
+            retirement = await owner.retirement()
+            admission.withLock { $0.owner = nil }
+        }
         closing = nil
         return stopped
     }
@@ -267,6 +278,7 @@ extension CallAttemptDriver {
     // route, including its bytes, sequence or acknowledgement cursor.
     private func exchange(_ route: V3Request) async throws -> V3Reply {
         var retries = OrderedRelay.Retries()
+        var interruptions = 0
         while true {
             try check()
             guard let model else { throw CancellationError() }
@@ -288,9 +300,24 @@ extension CallAttemptDriver {
                     if earliest > .now { try await Task.sleep(until: earliest, clock: .continuous) }
                 default: throw V3Error.invalid
                 }
+                if interruptions > 0 { try await model.relayReached(self) }
                 return response.reply
             } catch {
                 try check()
+                // A strictly validated pending pull has a separate, bounded
+                // retry. An ordinary denial must silence even a blocked owner.
+                if mediaRequested, AudioMonitor.retryFloor(error) == nil,
+                   !OrderedRelay.isPending(error, route: route) {
+                    await transportFailed(error)
+                    throw error
+                }
+                if let retry = try await model.interruptedWait(self, error: error, attemptNumber: interruptions,
+                                                               relay: true) {
+                    if let limit = retries.retryUntil, retry >= limit { throw error }
+                    interruptions += 1
+                    try await Task.sleep(until: retry, clock: .continuous)
+                    continue
+                }
                 guard let delay = retries.delay(for: error, route: route, now: .now, limit: deadline)
                 else { throw error }
                 try await Task.sleep(for: delay)
@@ -300,7 +327,9 @@ extension CallAttemptDriver {
 
     private enum RelayEvent: Sendable {
         case reply(V3Reply)
-        case join, tick
+        case join, tick, superseded
+        case checked(AudioCheck, V3Transport.Observation)
+        case missed(AudioCheck, any Error)
     }
 
     private func issueToken() async throws -> V3Credentials {
@@ -326,13 +355,32 @@ extension CallAttemptDriver {
         return token
     }
 
-    /// A held presence request only lasts through initial setup. No resumption
-    /// or lease extension is allowed here. Interrupt even a suspended SDK call.
+    /// One listener per token. A normal rotation reopens only this wait.
+    /// It never issues a token, advances the generation or extends a lease.
     private func holdPresence(_ session: String) async throws -> RelayEvent {
         do {
-            try check()
-            try await service.wait(.presence(session))
-            throw V3Error.invalid
+            guard let model else { throw CancellationError() }
+            var failures = 0
+            while true {
+                try check()
+                let start = try await model.beginPresence(self)
+                try check()
+                do {
+                    try await service.wait(.presence(session))
+                } catch {
+                    try check()
+                    guard AudioMonitor.retryFloor(error) != nil else { throw error }
+                    guard let retry = try await model.interruptedWait(self, error: error,
+                                                                     attemptNumber: failures, relay: false)
+                    else { throw error }
+                    failures += 1
+                    try await Task.sleep(until: retry, clock: .continuous)
+                    continue
+                }
+                try check()
+                try await model.presenceRotated(self, started: start)
+                failures = 0
+            }
         } catch {
             if !Task.isCancelled {
                 // A remote End or session replacement wakes presence and
@@ -341,6 +389,32 @@ extension CallAttemptDriver {
                 await transportFailed(error)
             }
             throw error
+        }
+    }
+
+    private func checkIn(_ request: AudioCheck, session: String) async throws -> RelayEvent {
+        try check()
+        do {
+            guard let model else { throw CancellationError() }
+            let route = V3Request.state(callID: binding.id, session: session, renew: request.renew)
+            let result = try await service.checkIn(route) {
+                try self.check()
+                try model.dispatchAudioCheck(request, for: self)
+            }
+            try check()
+            let bound = try request.validate(result, binding: binding)
+            // Do not queue a nearer hard stop behind a suspended SDK poll.
+            if bound < request.deadline { shortenLease(to: bound) }
+            return .checked(request, result)
+        } catch AudioCheck.DispatchError.superseded {
+            return .superseded
+        } catch {
+            try check()
+            if AudioMonitor.retryFloor(error) == nil {
+                await transportFailed(error)
+                throw error
+            }
+            return .missed(request, error)
         }
     }
 
@@ -449,6 +523,10 @@ extension CallAttemptDriver {
                     } else {
                         // This is a local SDK observation, independent of the
                         // outstanding long pull. At most one tick is queued.
+                        if case .audio(let sample) = stage, sample.stage == .released,
+                           let session, let model, let request = try await model.nextAudioCheck(self) {
+                            group.addTask { try await self.checkIn(request, session: session) }
+                        }
                         if !ticking, case .audio(let sample) = stage, sample.needsPoll {
                             let interval = sample.stage == .released ? 50 : 20
                             group.addTask {
@@ -460,6 +538,7 @@ extension CallAttemptDriver {
                         guard let reply = try await group.next() else { throw V3Error.invalid }
                         try await ready(requireBoth: true)
                         switch reply {
+                        case .superseded: continue
                         case .reply(.acceptedThrough(let sequence)):
                             try queue.acknowledge(sequence)
                             writing = false
@@ -476,8 +555,19 @@ extension CallAttemptDriver {
                             ticking = false
                             guard case .audio(let sample) = stage, sample.needsPoll else { continue }
                             event = .poll
+                        case .checked(let request, let response):
+                            guard let model, let session else { throw V3Error.invalid }
+                            guard let grant = try await model.checkedAudio(request, session: session,
+                                                                          response: response, for: self)
+                            else { continue }
+                            event = .renew(grant)
+                        case .missed(let request, let error):
+                            guard let model else { throw CancellationError() }
+                            try await model.missedAudioCheck(request, error: error, for: self)
+                            continue
                         case .join:
                             guard accepted, stage == .accepted, session == nil else { throw V3Error.invalid }
+                            mediaRequested = true
                             let credentials = try await issueToken()
                             let presence = credentials.presenceID
                             session = presence
@@ -494,7 +584,9 @@ extension CallAttemptDriver {
                     }
                     try check()
                     let step = try await owner.advance(event)
-                    try await accept(step, decision: decision, queue: &queue)
+                    let applied: AudioDecision?
+                    if case .renew = event { applied = .renew } else { applied = decision }
+                    try await accept(step, decision: applied, queue: &queue)
                     stage = step.stage
                 }
             } catch {

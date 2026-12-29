@@ -32,8 +32,14 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     var failEnd = false, failClose = false, rejectVerification = false
     var rejectRequest: V3Error?
     var rejectDirectory: V3Error?
+    var rejectWatch: V3Error?
+    var beforeDispatch: (() async -> Void)?
     var rejectApproval: V3Error?
     var conflictAfterAccept: Bool?
+    var holdMonitoredPull = false
+    var missing = false
+    var monitoredPull: AsyncStream<Void>.Continuation?
+    var pullFailures = [Error]()
     var pendingPulls = 0
     enum ChangedRecord: CaseIterable { case challenge, time, nonce, spki, signature }
     var replaced: ChangedRecord?
@@ -69,7 +75,8 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     }
 
     func model(clock: AudioLeaseClock? = nil) -> CallModel {
-        CallModel(enrollment: account, defaults: defaults, leaseClock: clock, identity: self, service: self,
+        if let clock { audio.now = clock.now }
+        return CallModel(enrollment: account, defaults: defaults, leaseClock: clock, identity: self, service: self,
                   storage: self, microphone: audio, factory: { [weak self] _, _ in
             guard let self else { throw CancellationError() }
             return await self.make()
@@ -101,6 +108,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
 
     func clean() {
         audio.clean()
+        monitoredPull?.finish()
         hold.removeAll()
         for point in Array(waiting.keys) { release(point) }
         defaults.removePersistentDomain(forName: suite)
@@ -150,6 +158,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
         case .changes:
             await suspend(.watch)
             try Task.checkCancellation()
+            if let rejectWatch { throw rejectWatch }
         case .presence(let id):
             try await audio.watch(id)
         }
@@ -171,10 +180,18 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             body["descriptor"] = ["callID": id, "initiatorSlot": initiator == .john ? 1 : 2,
                                   "participant1": descriptor1, "participant2": descriptor2] as [String: Any]
             body["acceptedSlots"] = slots
+            if slots.count == 2 && missing { body["missingAudio"] = ["Mark"] }
             if slots.count == 1 { body["approvalRemainingMs"] = wait }
             if slots.count == 2 { body["audioLeaseRemainingMs"] = lease }
         }
         return body
+    }
+
+    @MainActor func checkIn(_ route: V3Request, admit: @escaping @MainActor @Sendable () throws -> Void)
+        async throws -> V3Transport.Observation {
+        await beforeDispatch?()
+        try admit()
+        return try await send(route)
     }
 
     @MainActor func send(_ route: V3Request) async throws -> V3Transport.Observation {
@@ -197,13 +214,14 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             return response(.directory(snapshot))
         case .state(_, let session, let renew, let recovery):
             XCTAssertNil(recovery)
-            XCTAssertFalse(renew)
             if let session {
-                let body = audio.view(view(), session: session)
+                if renew { XCTAssertGreaterThanOrEqual(audio.decisions.count, 3) }
+                let body = audio.view(view(), session: session, renew: renew)
                 let result = try reply(body)
-                try await audio.read()
+                try await audio.read(renew: renew)
                 return result
             }
+            XCTAssertFalse(renew)
             let rejected = rejectRequest
             let snapshot = try reply(view())
             lastStart = started
@@ -260,6 +278,15 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             if after == 1, let conflictAfterAccept {
                 ended = conflictAfterAccept
                 throw V3Error.response(409)
+            }
+            if after == 1, holdMonitoredPull {
+                let pair = AsyncStream<Void>.makeStream()
+                monitoredPull = pair.continuation
+                defer { monitoredPull = nil }
+                for await _ in pair.stream {}
+                try Task.checkCancellation()
+                if !pullFailures.isEmpty { throw pullFailures.removeFirst() }
+                return response(.idle)
             }
             if after == 0 && !omitAccept { return response(.chunk(badRelay ? 2 : 1, Data([3]))) }
             if after == 0 && hits[.poll] == nil { return response(.idle) }
@@ -321,7 +348,7 @@ final class TestHandshake: HandshakeOwner {
             XCTAssertEqual(data, Data([3]))
             await fixture.suspend(.wire)
             return .init(stage: .accepted, outbound: [Data([4])])
-        case .begin, .activate, .release:
+        case .begin, .activate, .release, .renew:
             return try await fixture.audio.advance(event)
         case .poll:
             if fixture.audio.began { return try await fixture.audio.advance(event) }
@@ -334,6 +361,11 @@ final class TestHandshake: HandshakeOwner {
     }
 
     nonisolated func revoke() { revoked.withLock { $0 = true } }
+
+    nonisolated func shortenLease(to deadline: ContinuousClock.Instant) { limits.withLock { $0.append(deadline) } }
+    private let limits = Mutex<[ContinuousClock.Instant]>([])
+    nonisolated var shortened: [ContinuousClock.Instant] { limits.withLock { $0 } }
+    func retirement() async -> AudioRetirement? { nil }
 
     @MainActor func close() async -> Bool {
         XCTAssertTrue(isRevoked)

@@ -32,7 +32,7 @@ Use POST, UTF-8 JSON, an Authorization bearer header and no redirects. The [requ
 | `/approvalRecord` | Return one immutable accepted record. The first can be checked before the other person approves. Neither a record nor a grant proves that a peer completed TLS. |
 | `/relayPush`, `/relayPull` | Forward opaque chunks only while both approvals and leases remain valid. The service never terminates the peer TLS connection. |
 | `/token` | Reserve a unique request ID per call and serialize issuance per slot. Recheck after opening the room and issuing the credential. The client must end an attempt after an ambiguous response. Only an explicit Join can request a token in the app. The current UI offers no Join. |
-| `/changes`, `/presence` | Bodyless waits. Neither renews authority. A check-in through `/state` requires a current nonmissing session, matching call and current recovery ID when present. |
+| `/changes`, `/presence` | Bodyless waits. Neither renews authority. Renewal through `/state` requires the current session, both active presence requests, nobody missing, a matching call and the current recovery ID when present. |
 | `/hangup` | Authenticated End for the exact call remains available to older installations. Revoke access, retire waits and clear relay queues synchronously before provider cleanup. A provider error leaves termination in force. |
 
 An unanswered invitation expires 120 seconds after call creation. Without a first approval the service ends the call with `invitationExpired`, wakes waiting clients and frees the slot even if nobody polls. Asking for another challenge cannot extend the invitation. Start a fresh call after expiry.
@@ -49,11 +49,19 @@ The [client](../SecureCom/OrderedRelay.swift) checks the exact response and wait
 
 ## Initial audio authorization
 
-Only the [opt-in app check](testing.md#initial-protected-audio) continues past acceptance in Phase 3.1. An explicit local Join with microphone permission requests a single token for the verified participant, room and expected media origin. The two phones hold their own authenticated presence requests. Issuing a token alone cannot establish presence.
+The [hosted checks](testing.md#initial-protected-audio) can continue past acceptance in Phase 3.2. An explicit local Join with microphone permission requests a single token for the verified participant, room and expected media origin. The two phones hold their own authenticated presence requests. Issuing a token alone cannot establish presence.
 
 A session-scoped `/state` read for an approved active call returns `audioSessionCurrent`, `audioLeaseRenewed` and `audioPresenceReady`. Readiness requires the requesting session to be current and both requests to be held for this call, with nobody missing. It is false during a lost socket’s grace period. The second listener wakes the existing change waiters. Ordinary reads omit these fields. Update both clients and the service together. The app rejects a missing or contradictory field.
 
-The [driver](../SecureCom/CallAttemptDriver.swift) obtains a new scoped decision before setup, activation and microphone release. It never renews a lease or retries a token in this initial flow. The service normally completes a held presence request after 24 seconds. This short check stops if either request finishes, even normally. Longer calls require the monitoring and check-ins planned for Phase 3.2. A lost presence wait, unexpected replacement, lease expiry or lost permission closes the attempt. A conflict triggers local revocation before checking whether the peer already ended it.
+The [driver](../SecureCom/CallAttemptDriver.swift) obtains a new scoped decision before setup, activation and microphone release. No setup step renews a lease or retries a token. A premature presence completion during setup stops the attempt.
+
+### Established audio
+
+An established call monitors local sends and authenticated progress on the same incoming stream. The service normally completes each held presence request after 24 seconds. Only a monitored call may open another wait on the same session. Both listeners must be present again for a scoped read to confirm readiness. The token alone and the grace period after a socket closes confer no renewal rights.
+
+The [scheduler](../SecureCom/AudioMonitoring.swift) normally checks in every ten seconds, sooner near the earlier expiry. It takes the remaining time from the start of the request. A read may shorten that deadline. Extending it requires an explicit, current renewal response and fresh progress confirmed by the protected actor before the old limit. The service cannot inspect the local media proof. Each phone checks its own proof independently.
+
+Lost responses, temporary connection errors and HTTP 429, 500, 502, 503 and 504 make service status stale. The app suppresses Live eligibility, keeps checking audio and retains the original expiry. It respects canonical `Retry-After` seconds and bounds retries. A successful socket open or general poll cannot restore status. A fresh session read must confirm both listeners, followed by new media progress before another renewal. Denial, invalid authority, a missing participant, session replacement, permission loss and expiry stop the call. No automatic rejoin or replacement token is available through the app.
 
 ## Prepare the app
 

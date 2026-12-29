@@ -10,6 +10,9 @@ final class InitialAudioFixture: MicrophoneAccess {
     enum Point: String, CaseIterable {
         case permission, token, beginRead, begin, probes, activateRead, activate
         case receiptAck, releaseRead, release, progress
+        case checkIn, renewal
+
+        static var setup: [Self] { allCases.filter { ![.permission, .checkIn, .renewal].contains($0) } }
     }
 
     enum Fault: CaseIterable {
@@ -32,6 +35,15 @@ final class InitialAudioFixture: MicrophoneAccess {
     var watchCount = 0
     var watchClosed = false
     var watchConflict = false
+    var watchError: Error?
+    var checks = [Bool]()
+    var checkErrors = [Error]()
+    var denyRenewal = false
+    var noProgress = false
+    var now: () -> ContinuousClock.Instant = { .now }
+    var lastProof: InitialAudioSample.Proof?
+    var refuseRenewal = false
+    var advances: UInt64 = 0
     var watchEnd: AsyncStream<Void>.Continuation?
     var tokenRequests = [String]()
     var decisions = [InitialAudioGrant]()
@@ -95,21 +107,28 @@ final class InitialAudioFixture: MicrophoneAccess {
         for await _ in stream {}
         try Task.checkCancellation()
         if watchConflict { throw V3Error.response(409) }
+        if let error = watchError { watchError = nil; throw error }
     }
 
-    func view(_ base: [String: Any], session: String) -> [String: Any] {
+    func view(_ base: [String: Any], session: String, renew: Bool) -> [String: Any] {
         XCTAssertTrue(enabled)
         XCTAssertEqual(session, self.session)
         var body = base
         body["audioSessionCurrent"] = fault != .sessionRevoked
-        body["audioLeaseRenewed"] = false
+        body["audioLeaseRenewed"] = renew && ready && !denyRenewal && fault != .sessionRevoked
         body["audioPresenceReady"] = ready && fault != .sessionRevoked && !(fault == .presenceLost && reads > 0)
         body["audioLeaseRemainingMs"] = lease
         return body
     }
 
-    func read() async throws {
+    func read(renew: Bool) async throws {
         reads += 1
+        if decisions.count >= 3 {
+            checks.append(renew)
+            await wait(.checkIn)
+            if !checkErrors.isEmpty { throw checkErrors.removeFirst() }
+            return
+        }
         await wait(decisions.isEmpty ? .beginRead : decisions.count == 1 ? .activateRead : .releaseRead)
     }
 
@@ -139,7 +158,15 @@ final class InitialAudioFixture: MicrophoneAccess {
             await wait(.release)
             if fault == .failedStart || fault == .senderReplaced { throw V3Error.invalid }
             stage = .released
-        case .poll where decisions.count == 3:
+        case .renew(let grant):
+            XCTAssertGreaterThanOrEqual(decisions.count, 3)
+            XCTAssertEqual(grant.session, session)
+            XCTAssertEqual(grant.revision, UInt64(decisions.count + 1))
+            decisions.append(grant)
+            await wait(.renewal)
+            if refuseRenewal { throw V3Error.invalid }
+            stage = .released
+        case .poll where decisions.count >= 3:
             await wait(.progress)
             stage = .released
         default:
@@ -147,15 +174,21 @@ final class InitialAudioFixture: MicrophoneAccess {
             throw V3Error.invalid
         }
         let released = stage == .released
-        let delivered = released && visits.contains(.progress)
+        if released && visits.contains(.progress) && !noProgress {
+            advances += 1
+            let at = now()
+            if lastProof?.at != at { lastProof = .init(at: at, sent: 3 + advances, inserted: advances) }
+        }
+        let delivered = advances > 0
         let beforeProof = stage == .probes || stage == .binding
-        let count: UInt64 = beforeProof ? 0 : delivered ? 8 : 3
+        let count: UInt64 = beforeProof ? 0 : 3 + advances
         let sample = InitialAudioSample(
             stage: stage, generation: fault == .wrongGeneration && released ? 2 : 1,
             sealed: count, sent: fault == .unsealed && stage == .confirmed ? 2 : count,
             probes: beforeProof ? 0 : fault == .oneProbe ? 1 : 3,
-            received: count, inserted: delivered ? 5 : 0, capture: released || fault == .earlyCapture,
-            systemInput: released && fault != .manualInput, playout: delivered || fault == .earlyPlayout
+            received: count, inserted: advances, capture: released || fault == .earlyCapture,
+            systemInput: released && fault != .manualInput, playout: delivered || fault == .earlyPlayout,
+            duplexProgress: lastProof
         )
         return .init(stage: .audio(sample), outbound: outbound)
     }
