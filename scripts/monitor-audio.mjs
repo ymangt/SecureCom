@@ -187,13 +187,29 @@ export function verifyMonitoringRun(run) {
     if (scenario==='denial') assert.deepEqual(clients.flatMap(c=>c.errors),[{status:403}]);
 }
 
-export function verifyMonitoringSide(run,side,steps) {
+function checkShutdown(steps,previous) {
+    const {shutdown,closed,observations,monitored,duration,accepted} = steps;
+    counts(shutdown,'ms monitorMs departedMs retiredMs acknowledgedMs clearedMs');
+    const {ms,monitorMs,departedMs,retiredMs,acknowledgedMs,clearedMs} = shutdown;
+    assert(previous<=departedMs && departedMs<=retiredMs && retiredMs<=ms);
+    assert(departedMs<=acknowledgedMs && acknowledgedMs<=clearedMs && clearedMs<=ms);
+    assert(Math.max(retiredMs,clearedMs)-departedMs<=10000 && ms<=closed.ms);
+    if (duration) assert(duration.ms<=departedMs);
+    if (monitored) {
+        assert(accepted.ms<=monitorMs && monitorMs<=monitored.ms && monitored.ms<=departedMs);
+        // Each timestamp and the interval are truncated to integer milliseconds.
+        const delta = departedMs-monitorMs-observations.elapsedMs;
+        assert(delta===0 || delta===1);
+    } else assert.equal(monitorMs,0);
+}
+
+export function verifyMonitoringSide(run,side,steps,{legacy=false}={}) {
     const {scenario,observer} = run;
     const seconds = secondsFor[scenario];
     const {ready,accepted,monitored:first,observations:last,closed,duration:done} = steps;
     const client = run.clients.find(c=>c.slot===(side==='A'?1:2));
     const fields = Object.keys(steps);
-    assert(fields.every(key=>/^(ready|accepted|monitored|observations|closed|duration|stage-([0-9]|10))$/.test(key)));
+    assert(fields.every(key=>/^(ready|accepted|monitored|observations|closed|duration|shutdown|stage-([0-9]|10))$/.test(key)));
     for (const step of Object.values(steps)) requireCount(step.ms);
     onlyFields(ready,'ms permission');
     onlyFields(accepted,'ms off');
@@ -214,6 +230,10 @@ export function verifyMonitoringSide(run,side,steps) {
         if (!capture) assert(!render && stage.inserted===0);
         previous=stage.ms;
     }
+    // Historical offline replay is explicit. A live run cannot omit a
+    // receipt or select the older format through the data it supplies.
+    if (legacy) assert(!Object.hasOwn(steps,'shutdown'));
+    else checkShutdown(steps,previous);
     assert(Boolean(done)===Boolean(seconds));
     if (scenario==='refusal') {
         const caller = (observer.initiator==='John')===(side==='A');
@@ -229,18 +249,21 @@ export function verifyMonitoringSide(run,side,steps) {
     assert(steps['stage-10'].ms<=first.ms && first.ms<=closed.ms);
     assert(first.sent>0 && first.received>=first.inserted && first.inserted>0);
     assert(last.originalLeaseMs>0 && last.originalLeaseMs<=35000);
-    assert(last.elapsedMs<=closed.ms-first.ms+2 && last.elapsedMs>=seconds*1000);
+    // The timer starts when the loop observes progress. File creation can be
+    // scheduled later, especially on the first call after simulator boot.
+    const origin = legacy ? first.ms : steps.shutdown.monitorMs;
+    assert(last.elapsedMs<=closed.ms-origin+2 && last.elapsedMs>=seconds*1000);
     assert(last.samples>=seconds*5 && last.advances>=Math.max(1,seconds) && last.maximumGapUs<2_000_000);
     assert(last.rotations>=Math.floor(Math.max(0,seconds-1)/24));
     if (seconds) {
         counts(done,'seconds ms');
-        assert(done.seconds===seconds && done.ms>=first.ms+seconds*1000 && done.ms<=closed.ms);
+        assert(done.seconds===seconds && done.ms>=first.ms && done.ms>=origin+seconds*1000 && done.ms<=closed.ms);
         assert(closed.reason==='hungUp' && last.renewals>=Math.floor(seconds/15));
         assert(last.maximumGapUs>0);
         for (const key of ['sent','received','inserted']) assert(last[key]>first[key]);
     } else {
         assert(['canceled','hungUp','reconnectExpired'].includes(closed.reason));
-        assert(closed.ms-first.ms < (scenario==='expiry'?40000:scenario==='stall'?8000:16000));
+        assert(closed.ms-origin < (scenario==='expiry'?40000:scenario==='stall'?8000:16000));
     }
     if (scenario==='faults') {
         assert(last.transitions>=faults.length*2 && last.staleAdvances>0);
@@ -257,7 +280,7 @@ export function verifyMonitoringSide(run,side,steps) {
     verifyRetirement(closed,1,true,last);
 }
 
-export function verifyMonitoring(dir) {
+export function verifyMonitoring(dir,options) {
     const read = name=>JSON.parse(readFileSync(join(dir,name),'utf8'));
     const run=read('outcome.json');
     verifyMonitoringRun(run);
@@ -266,7 +289,7 @@ export function verifyMonitoring(dir) {
     }
     const samples=[];
     const result=verifyHosted(dir,run,(side,steps)=>{
-        verifyMonitoringSide(run,side,steps);
+        verifyMonitoringSide(run,side,steps,options);
         samples.push(steps);
     });
     for (const [i,self] of samples.entries()) {
@@ -279,6 +302,8 @@ export function verifyMonitoring(dir) {
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-    assert(process.argv.length>2);
-    for (const dir of process.argv.slice(2)) console.log('Verified',verifyMonitoring(dir));
+    const legacy = process.argv[2]==='--legacy-combined-stop';
+    const dirs = process.argv.slice(legacy ? 3 : 2);
+    assert(dirs.length);
+    for (const dir of dirs) console.log(legacy?'Verified historical combined stop':'Verified',verifyMonitoring(dir,{legacy}));
 }

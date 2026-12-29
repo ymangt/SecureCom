@@ -335,6 +335,55 @@ final class InitialAudioTests: XCTestCase {
         XCTAssertEqual(f.owners.count, 1)
     }
 
+    func testLocalRetirementDoesNotClearPendingRoomOrParticipantCleanup() async throws {
+        for remote in [false, true] {
+            let f = try AttemptFixture()
+            defer { f.clean() }
+            let model = try await accepted(f)
+            model.joinAudio(f.id)
+            try await until("duplex") { model.audioProgress.hasDuplexProgress }
+            f.roomClosurePending = true
+            f.participantRemovalPending = true
+            if remote {
+                f.ended = true
+                await model.refresh()
+            } else {
+                model.endCall(f.id)
+            }
+            try await until("local stop and service acknowledgment") {
+                model.state.ended && !model.awaitingEndConfirmation && model.stop == nil && model.audioPhase == .off
+            }
+            XCTAssertTrue(f.owners[0].isRevoked)
+            XCTAssertTrue(model.closureUnconfirmed)
+            XCTAssertFalse(model.canStart)
+
+            // Clear the two pending flags in opposite orders. Either one
+            // alone must still block a new start and the old audio intent.
+            f.roomClosurePending = remote
+            f.participantRemovalPending = !remote
+            await model.refresh()
+            XCTAssertTrue(model.hasCurrentState)
+            XCTAssertTrue(model.closureUnconfirmed)
+            XCTAssertFalse(model.canPair)
+            XCTAssertFalse(model.canStart)
+            await model.start()
+            model.joinAudio(f.id)
+            XCTAssertEqual(model.audioPhase, .off)
+            XCTAssertNil(f.hits[.call])
+            XCTAssertNil(model.monitor)
+            XCTAssertEqual(f.audio.tokenRequests.count, 1)
+            XCTAssertEqual(f.owners.count, 1)
+            XCTAssertEqual(f.ends.count, remote ? 0 : 1)
+
+            f.roomClosurePending = false
+            f.participantRemovalPending = false
+            await model.refresh()
+            XCTAssertFalse(model.closureUnconfirmed)
+            XCTAssertTrue(model.canStart)
+            XCTAssertEqual(model.audioPhase, .off)
+        }
+    }
+
     func testPendingEndAloneBlocksInputOnAnOtherwiseEligibleAttempt() async throws {
         let f = try AttemptFixture()
         defer { f.clean() }

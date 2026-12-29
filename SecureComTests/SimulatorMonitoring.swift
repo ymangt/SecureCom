@@ -72,7 +72,8 @@ extension SimulatorMicrophoneTests {
     /// Drive the real service and packaged media actor without a device
     /// input. A separate foreground observer owns this disposable test model.
     func exerciseMonitoring(_ name: String, role: Person, initiator: Person, enrollment: Enrollment, folder: URL,
-                            peer: (String) -> Bool, record: (String, [String: Any]) throws -> Void) async throws {
+                            origin: ContinuousClock.Instant, peer: (String) -> Bool,
+                            record: (String, [String: Any]) throws -> Void) async throws {
         enum Failure: Error { case setup, progress, timeout, closure }
         guard let seconds = ["minute": 60, "faults": 300, "soak": 600, "stall": 0, "expiry": 0,
                              "denial": 0, "replaced": 0, "short": 5, "refusal": 0][name],
@@ -199,9 +200,31 @@ extension SimulatorMicrophoneTests {
         // Observe departure from the attempt before waiting for asynchronous
         // room cleanup. Provider cleanup must not inflate the stop interval.
         let stopped = ContinuousClock.now
-        try await wait(stopped + .seconds(10)) {
-            model.state.ended && !model.awaitingEndConfirmation && !model.closureUnconfirmed &&
-                model.stop == nil && model.audioPhase == .off
+        // Sample all three conditions together. Awaiting them in sequence
+        // would charge a late service reply to a fast local stop or vice versa.
+        var retired, acknowledged, cleared: ContinuousClock.Instant?
+        while true {
+            let now = ContinuousClock.now
+            guard now < stopped + .seconds(10) else { throw Failure.timeout }
+            let local = model.stop == nil && model.audioPhase == .off && model.lastRetirement != nil
+            let ended = model.state.ended && model.state.callID == id && !model.awaitingEndConfirmation
+            let clean = ended && !model.closureUnconfirmed
+            guard retired == nil || local, acknowledged == nil || ended, cleared == nil || clean else {
+                throw Failure.closure
+            }
+            if local && retired == nil { retired = now }
+            if ended && acknowledged == nil { acknowledged = now }
+            if clean && cleared == nil { cleared = now }
+            if let retired, let acknowledged, let cleared {
+                // Write only after all three have settled. No I/O on the stop path.
+                try record("shutdown", ["monitorMs": first.map { milliseconds(origin, $0) } ?? 0,
+                                        "departedMs": milliseconds(origin, stopped),
+                                        "retiredMs": milliseconds(origin, retired),
+                                        "acknowledgedMs": milliseconds(origin, acknowledged),
+                                        "clearedMs": milliseconds(origin, cleared)])
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
         guard let end = model.lastRetirement, let reason = model.state.termination?.reason,
               model.monitor == nil, !model.audioReadyForPresentation else { throw Failure.closure }

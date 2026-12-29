@@ -59,7 +59,7 @@ final class SimulatorMicrophoneTests: XCTestCase {
         if env["SC_MANUAL_AUDIO"] == "yes" {
             guard env["SC_ALLOW_LOCAL_MICROPHONE"] == nil else { throw Check.setup }
             try await exerciseMonitoring(name, role:role, initiator:initiator, enrollment:enrollment, folder:folder,
-                                         peer:peer, record:record)
+                                         origin:start, peer:peer, record:record)
             return
         }
         guard let scenario = Scenario(rawValue: name) else { throw Check.setup }
