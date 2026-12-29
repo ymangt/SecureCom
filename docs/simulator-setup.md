@@ -87,7 +87,7 @@ After pulling changes, repeat the installation on **both** simulators. Restartin
 
 1. **First use only.** Select John on one simulator and Mark on the other. Leave the approval server at `http://127.0.0.1:8787`. The service creates `setup-codes.json` in the [selected profile directory](#pick-the-enrollment-profile) on first start. Enter each person’s private code and tap **Complete Setup**. Installations from v0.1 need to enroll once under the current approval protocol. Earlier enrollment files are kept separately.
 2. Wait until both people have enrolled. Open **Verify Mark’s phone** or **Verify John’s phone**. [Compare all 16 groups](pairing.md#before-approval) independently. Tap **All groups match** on each phone only after confirming the complete comparison. Stop if any group differs.
-3. Tap **Start call with Mark** on John’s phone. Approve on one phone. The other has up to 60 seconds to approve. The room should remain locked while a signature is missing.
+3. Tap **Start call with Mark** on John’s phone. Approve on either phone within two minutes. An unanswered invitation expires automatically and either person can start a new call. After the first approval the other person has up to 60 seconds to approve. The room should remain locked while a signature is missing.
 4. Approve on the other phone. Check **Both approved** and then **Peer acceptance verified** on each phone. The microphone should remain off throughout. **Securing call** means verification is still in progress.
 5. Tap **End Call** on either phone. Both should return to **Locked** and **Approvals revoked**. With no End tap, approval expires after at most 35 seconds from the second approval. See [the service guide](approval-service.md) for interrupted calls.
 

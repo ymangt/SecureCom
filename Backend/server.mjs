@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from '
 import { join } from 'node:path';
 
 const participants = ['John', 'Mark'];
+const invitationWindow = 120_000;
 const random = () => randomBytes(32).toString('base64url');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const pendingApproval = { mlDsa: 'pending', ecdsa: 'pending' };
@@ -169,13 +170,20 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         const deadlines = Object.values(call.challenges).filter(c => !c.used).map(c => c.expires);
         if (call.approvalDeadline != null) deadlines.push(call.approvalDeadline);
         const time = now();
-        const next = Math.min(...deadlines.filter(d => d > time));
+        // An unanswered invitation must free its slot without another
+        // request. A challenge can wake a watcher but cannot move this bound.
+        const invitation = call.approvalDeadline == null ? call.invitationDeadline : Infinity;
+        const next = Math.min(invitation, ...deadlines.filter(d => d > time));
         if (!Number.isFinite(next)) return;
         expiry = setTimeout(() => {
             if (call !== scheduled || scheduled.ended || stopping) return;
+            if (scheduled.approvalDeadline == null) {
+                expirePendingCall(scheduled,diagnostics?.emit.bind(diagnostics));
+                if (scheduled.ended) return;
+            }
             invalidate();
             rescheduleExpiry();
-        }, next - time);
+        }, Math.max(1,next - time));
         expiry.unref();
     }
     const slot = user => user === 'John' ? 1 : 2;
@@ -217,10 +225,10 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
     }
 
     function expirePendingCall(current, event, at = now()) {
-        if (current && !current.ended && current.approvalDeadline !== undefined
-            && at >= current.approvalDeadline && !approvedByBoth(current)) {
-            revoke(current,{reason:'approvalExpired'},event);
-        }
+        if (!current || current.ended || approvedByBoth(current)) return;
+        // Only an accepted first signature starts the separate 60 s window.
+        if (at >= (current.approvalDeadline ?? current.invitationDeadline))
+            revoke(current,{reason:current.approvalDeadline == null ? 'invitationExpired' : 'approvalExpired'},event);
     }
 
     function requireLive(current, event) {
@@ -447,7 +455,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         });
     }
 
-    function startCall(user, event) {
+    function startCall(user, event, at) {
         if (call && !call.ended) fail(409, 'A call is already active');
         const entries = Object.freeze(directoryEntries());
         if (entries.length !== 2 || entries[0].mlDsaPublicKey === entries[1].mlDsaPublicKey)
@@ -459,6 +467,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         const context = contextFor(descriptor,entries,origins);
         call = {
             id, identities, entries, descriptor, context, initiator:user, ended:false,
+            invitationDeadline:at + invitationWindow,
             results:{John:pendingApproval, Mark:pendingApproval}, records:{}, challenges:{},
             missing:new Set(), issuing:new Map(), tokenIDs:new Set(), uncertain:new Set(),
         };
@@ -661,7 +670,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         expirePendingCall(call,event,at);
         expireAudio(call,event,at);
         if (route === '/state') return stateView(user,body,at,event);
-        if (route === '/call') return startCall(user,event);
+        if (route === '/call') return startCall(user,event,at);
         const current = call;
         if (!current || body.callID !== current.id) fail(409,'Call is no longer active');
         if (route === '/hangup') return endCall(current,user,body.action,event);

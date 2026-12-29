@@ -114,8 +114,10 @@ final class CallModel {
             let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
             self.requestData = { try await session.data(for: $0) }
         }
-        if let data = defaults.data(forKey: Self.localEndKey) {
-            localEnd = try? JSONDecoder().decode(LocalCallEnd.self, from: data)
+        if let data = defaults.data(forKey: Self.localEndKey),
+           let saved = try? JSONDecoder().decode(LocalCallEnd.self, from: data), !saved.action.isExpiry {
+            // Only a local action can be retried. Expiry belongs to the server.
+            localEnd = saved
         }
         self.enrollment = enrollment
         if let enrollment { configure(enrollment) } else { checkInstallation() }

@@ -57,7 +57,7 @@ const enums = {
     source: 'A B N', label: 'A B', mode: 'node fixture simulator phone',
     link: 'linked invalid missing mismatch', required: signatures, optional: signatures,
     peerRequired: signatures, peerOptional: signatures,
-    termination: 'canceled declined withdrew hungUp approvalExpired reconnectExpired',
+    termination: 'canceled declined withdrew hungUp invitationExpired approvalExpired reconnectExpired',
     reason: `register start approve end retry retryStop join poll foreground background inactive active
         invalidBinding storage keyUnavailable unsupportedDevice faceIDRequired lockedOut passcodeRequired
         biometryUnavailable canceled generation revision busy unavailable denied stale timeout offline
@@ -76,6 +76,7 @@ export function valid(e) {
     if (e.slot != null && ![1,2].includes(e.slot)) return false;
     if (e.kind === 'begin' && e.mode !== 'fixture' && (e.mode === 'node') !== (e.source === 'N')) return false;
     if (e.v !== 1 && e.v !== 2) return false;
+    if (e.v===1 && e.termination==='invitationExpired') return false;
     const attempt = e.v===2 && Object.hasOwn(attemptReasons,e.kind);
     const observation = e.v===2 && newServer.has(e.kind);
     const server = e.source === 'N';

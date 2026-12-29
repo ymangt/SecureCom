@@ -350,6 +350,10 @@ test('v2 evidence separates app, service and common events without widening v1',
         assert.equal(valid({...event,...changed}),false);
     for (const source of ['A','B','N']) {
         for (const v of [1,2]) assert.equal(valid({...base,v,source,kind:'marker',mark:1}),true);
+        const expired={...base,source,call,kind:source==='N'?'revoked':'applied',termination:'invitationExpired'};
+        assert.equal(valid(expired),true);
+        assert.equal(valid({...expired,v:1}),false);
+        assert.equal(valid({...expired,v:1,termination:'approvalExpired'}),true);
     }
     for (const route of ['register','directory']) assert.equal(valid({...base,kind:'send',req:call,route}),false);
     assert.equal(valid({...base,v:1,kind:'send',req:call,route:'register'}),true);
@@ -469,6 +473,116 @@ test('one-use challenges, canonical proof fields, signature roles and a fresh pa
     await assert.rejects(s.challenge(1,callID),{status:409});
     await assert.rejects(s.submit(0,'approve',body),{status:403});
 });
+
+test('unanswered invitation expires autonomously after two minutes even with fresh challenges',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    let now=1800000000000;
+    const s=await service(t,{now:()=>now});
+    const tick=ms=>{ now+=ms; t.mock.timers.tick(ms); };
+    await s.both();
+    for (const issued of [false,true]) {
+        const {callID}=await s.submit(0,'call');
+        if (issued) await s.challenge(1,callID);
+        tick(60000);
+        assert.ok(s.diagnosticState().running);
+        tick(59999);
+        await assert.rejects(s.submit(1,'call'),{status:409});
+        const pending=issued && await s.challenge(0,callID);
+        if (pending) assert.equal(pending.expires,now+60000);
+        assert.equal((await s.submit(0,'state',{callID})).approvalRemainingMs,undefined);
+        tick(1);
+        assert.deepEqual(s.diagnosticState(),{running:false,count:0,granted:false});
+        const expired=await s.submit(1,'state',{callID});
+        assert.deepEqual(expired.termination,{reason:'invitationExpired'});
+        assert.ok(expired.ended && !expired.roomAccess && !expired.descriptor && !expired.audioLeaseRemainingMs);
+        if (pending) await assert.rejects(s.submit(0,'approve',s.signed(0,pending)),{status:409});
+        await assert.rejects(s.challenge(1,callID),{status:409});
+        const fresh=await s.submit(1,'call');
+        assert.notEqual(fresh.callID,callID);
+        tick(60000);
+        await assert.rejects(s.submit(0,'hangup',{callID}),{status:409});
+        assert.ok(s.diagnosticState().running);
+        await s.submit(1,'hangup',{callID:fresh.callID,action:'cancel'});
+    }
+});
+
+test('late approval and new calls enforce invitation expiry before a delayed timer fires',async t=>{
+    let now=1800000000000;
+    const s=await service(t,{now:()=>now});
+    await s.both();
+    const {callID}=await s.submit(0,'call');
+    now+=119999;
+    const signed=s.signed(1,await s.challenge(1,callID));
+    now++;
+    await assert.rejects(s.submit(1,'approve',signed),{status:409});
+    assert.deepEqual((await s.submit(0,'state')).termination,{reason:'invitationExpired'});
+    const next=await s.submit(1,'call');
+    now+=3*60*60*1000;
+    const fresh=await s.submit(0,'call');
+    assert.notEqual(fresh.callID,next.callID);
+    await assert.rejects(s.submit(1,'approve',signed),{status:409});
+    assert.deepEqual(await s.submit(0,'state'),fresh);
+});
+
+test('invitation timeout wakes the waiting installation and records exactly one revocation',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    let now=1800000000000;
+    const s=await service(t,{record:true,now:()=>now});
+    await s.both();
+    const origin=await s.listen();
+    const initial=await s.post(0,'call');
+    const {callID}=await initial.json();
+    now+=119999;
+    t.mock.timers.tick(119999);
+    const watch=fetch(origin+'/changes',{method:'POST',headers:{
+        authorization:s.auth(1),'x-sc-version':initial.headers.get('x-sc-version')
+    },signal:AbortSignal.timeout(3000)});
+    await observe(()=>s.activity().watchers===1);
+    now++;
+    t.mock.timers.tick(1);
+    assert.equal(s.activity().watchers,0);
+    const wake=await watch;
+    assert.equal(wake.status,204);
+    assert.equal(wake.headers.get('x-sc-wake'),'change');
+    const ended=await s.post(1,'state',{callID});
+    assert.notEqual(ended.headers.get('x-sc-version'),initial.headers.get('x-sc-version'));
+    assert.deepEqual((await ended.json()).termination,{reason:'invitationExpired'});
+    assert.equal((await s.post(1,'call')).status,200);
+    assert.ok(await s.diagnostics.close());
+    const events=readFileSync(s.diagnostics.file,'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(events.every(valid));
+    assert.deepEqual(events.filter(e=>e.kind==='revoked').map(e=>e.termination),['invitationExpired']);
+});
+
+for (const offset of [-1,0,1]) {
+    test(`invitation boundary during first signature verification, offset ${offset}`,async t=>{
+        let now=1800000000000;
+        const s=await service(t,{now:()=>now});
+        await s.both();
+        const {callID}=await s.submit(1,'call');
+        const deadline=now+120000;
+        now=deadline-2;
+        const signed=s.signed(0,await s.challenge(0,callID));
+        const timings=[];
+        timings.push=item=>{
+            if (item.startsWith('ecdsa;')) now=deadline+offset;
+            return Array.prototype.push.call(timings,item);
+        };
+        const decision=s.submit(0,'approve',signed,timings);
+        if (offset<0) {
+            assert.equal((await decision).approvalRemainingMs,60000);
+            now=deadline;
+            assert.equal((await s.submit(1,'state')).approvalRemainingMs,59999);
+            now+=59998;
+            assert.equal((await s.approve(1,callID)).audioLeaseRemainingMs,35000);
+        } else {
+            await assert.rejects(decision,{status:409});
+            assert.deepEqual((await s.submit(1,'state')).termination,{reason:'invitationExpired'});
+            await assert.rejects(s.submit(1,'approvalRecord',{callID,slot:1}),{status:409});
+        }
+        assert.equal(timings.length,2);
+    });
+}
 
 test('pending expiry stays lazy until an authenticated control request',async t=>{
     t.mock.timers.enable({apis:['setTimeout']});

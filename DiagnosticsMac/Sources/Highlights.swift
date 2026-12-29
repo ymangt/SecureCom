@@ -45,6 +45,7 @@ struct Moment: Sendable {
     case ("revoked", "declined"): return key("Call declined")
     case ("revoked", "canceled"): return key("Call canceled")
     case ("revoked", "withdrew"): return key("Approval withdrawn")
+    case ("revoked", "invitationExpired"): return key("Unanswered invitation expired")
     case ("revoked", "reconnectExpired"): return key("Reconnection timed out")
     case ("peerPause", "confirmed"): return key("Microphone paused while waiting for peer")
     case ("peerResume", "confirmed"): return key("Peer audio returned · microphone restored")

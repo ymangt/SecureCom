@@ -35,7 +35,9 @@ Use POST, UTF-8 JSON, an Authorization bearer header and no redirects. The [requ
 | `/changes`, `/presence` | Bodyless waits. Neither renews authority. A check-in through `/state` requires a current nonmissing session, matching call and current recovery ID when present. |
 | `/hangup` | Authenticated End for the exact call remains available to older installations. Revoke access, retire waits and clear relay queues synchronously before provider cleanup. A provider error leaves termination in force. |
 
-A challenge lasts 60 seconds. The first acceptance starts a separate 60-second window for the second approval. Check both deadlines again after signature verification. A result at either boundary is late. The second acceptance starts two 35-second leases. Either expiry closes the call. Room tokens are valid for 60 seconds, identify one participant and one two-person room, and permit microphone publication and subscription with data publication disabled. Issuance does not extend either lease.
+An unanswered invitation expires 120 seconds after call creation. Without a first approval the service ends the call with `invitationExpired`, wakes waiting clients and frees the slot even if nobody polls. Asking for another challenge cannot extend the invitation. Start a fresh call after expiry.
+
+Each signing challenge lasts 60 seconds. The first accepted signature replaces the invitation deadline with a separate 60-second window for the second approval. The service checks the challenge and the applicable call deadline before and after verification. Equality is late. The second acceptance starts two 35-second leases. Either expiry closes the call. Room tokens are valid for 60 seconds, identify one participant and one two-person room, and permit microphone publication and subscription with data publication disabled. Issuance does not extend either lease.
 
 ### Interrupted relay reads
 

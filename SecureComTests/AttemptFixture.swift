@@ -27,6 +27,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
     var challenge = UUID().uuidString.lowercased()
     let issued = Int(Date.now.timeIntervalSince1970 * 1000) - 500
     var local = false, peer = true, ended = false, idle = false
+    var expiredInvitation = false
     var lostApproval = false, lostPush = false, lostPull = false, wrongReceipt = false
     var failEnd = false, failClose = false, rejectVerification = false
     var rejectRequest: V3Error?
@@ -165,7 +166,7 @@ final class AttemptFixture: CallService, CallIdentity, PeerStorage {
             ]
         ]
         if ended {
-            body["termination"] = ["reason": "canceled", "by": "John"]
+            body["termination"] = expiredInvitation ? ["reason": "invitationExpired"] : ["reason": "canceled", "by": "John"]
         } else {
             body["descriptor"] = ["callID": id, "initiatorSlot": initiator == .john ? 1 : 2,
                                   "participant1": descriptor1, "participant2": descriptor2] as [String: Any]

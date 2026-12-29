@@ -466,6 +466,40 @@ extension CallLifecycleTests {
         XCTAssertTrue(f.ends.isEmpty)
     }
 
+    func testExpiredInvitationDuringApprovalCannotApproveAReplacement() async throws {
+        for point in [AttemptFixture.Point.prompt, .signing] {
+            let f = try AttemptFixture()
+            defer { f.clean() }
+            f.peer = false
+            let model = f.model()
+            await model.refresh()
+            let old = f.id
+            f.hold = [point]
+            model.approveIntent(old)
+            try await until { f.waiting[point] != nil }
+            f.expiredInvitation = true
+            f.ended = true
+            await model.refresh()
+            XCTAssertEqual(model.state.termination?.reason, .invitationExpired)
+            XCTAssertFalse(model.canApprove)
+            XCTAssertTrue(f.owners[0].isRevoked)
+            try await until { model.stop == nil }
+            f.expiredInvitation = false
+            f.ended = false
+            f.id = UUID().uuidString.lowercased()
+            await model.refresh()
+            f.release(point)
+            model.approveIntent(old)
+            await model.refresh()
+            XCTAssertEqual(model.state.callID, f.id)
+            XCTAssertEqual(model.stage, .idle)
+            XCTAssertTrue(model.canApprove)
+            XCTAssertNil(f.hits[.approve])
+            if point == .prompt { XCTAssertNil(f.hits[.signing]) }
+            XCTAssertTrue(f.ends.isEmpty)
+        }
+    }
+
     func testRequestStartBudgetNeverExtendsAndWakesIndependentlyOfNetwork() async throws {
         let f = try AttemptFixture()
         defer { f.clean() }
@@ -685,6 +719,20 @@ extension CallLifecycleTests {
         XCTAssertFalse(model.busy)
         XCTAssertTrue(model.canStart)
         XCTAssertTrue(f.owners.isEmpty)
+    }
+
+    func testServiceExpiryIsNeverRestoredAsALocalEndRequest() async throws {
+        let f = try AttemptFixture()
+        defer { f.clean() }
+        for reason in ["invitationExpired", "approvalExpired", "reconnectExpired"] {
+            let saved = try JSONEncoder().encode(["callID": f.id, "action": reason])
+            f.defaults.set(saved, forKey: "SecureCom.lastLocalCallEnd")
+            let model = f.model()
+            XCTAssertFalse(model.awaitingEndConfirmation)
+            await model.refresh()
+            XCTAssertTrue(model.canApprove)
+            XCTAssertTrue(f.ends.isEmpty)
+        }
     }
 
     func testStartupPollRestoresExactLegacyActionEvenWhenServiceIsOffline() async throws {

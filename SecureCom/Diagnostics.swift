@@ -64,6 +64,7 @@ extension RunEvent {
               status.map({ (100...599).contains($0) }) != false, slot.map({ [1,2].contains($0) }) != false
         else { return false }
         if v == 1, route == .approvalRecord || route == .relayPush || route == .relayPull { return false }
+        if v == 1, termination == .invitationExpired { return false }
         if v == 2, route == .register { return false }
         if let verdict = validAttempt { return verdict }
         if kind == .begin {

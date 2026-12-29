@@ -9,7 +9,14 @@ nonisolated enum Person: String, Codable, CaseIterable, Identifiable {
 }
 
 nonisolated enum CallEndReason: String, Codable {
-    case canceled, declined, withdrew, hungUp, approvalExpired, reconnectExpired
+    case canceled, declined, withdrew, hungUp, invitationExpired, approvalExpired, reconnectExpired
+
+    var isExpiry: Bool {
+        switch self {
+        case .invitationExpired, .approvalExpired, .reconnectExpired: true
+        case .canceled, .declined, .withdrew, .hungUp: false
+        }
+    }
 
     var actionTitle: String {
         switch self {
@@ -17,7 +24,7 @@ nonisolated enum CallEndReason: String, Codable {
         case .declined: "Decline"
         case .withdrew: "Withdraw"
         case .hungUp: "Hang Up"
-        case .approvalExpired, .reconnectExpired: "End Call"
+        case .invitationExpired, .approvalExpired, .reconnectExpired: "End Call"
         }
     }
 
@@ -27,6 +34,7 @@ nonisolated enum CallEndReason: String, Codable {
         case .declined: "declined the call"
         case .withdrew: "withdrew approval"
         case .hungUp: "hung up"
+        case .invitationExpired: "unanswered invitation expired"
         case .approvalExpired: "approval window expired"
         case .reconnectExpired: "reconnection timed out"
         }

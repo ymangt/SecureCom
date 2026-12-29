@@ -46,10 +46,13 @@ nonisolated struct V3View {
             guard let reason = try CallEndReason(rawValue: terminal.take("reason").text()) else { throw V3Error.invalid }
             let by = try terminal.optional("by").map(Self.person)
             try terminal.finish()
-            let expiry = reason == .approvalExpired || reason == .reconnectExpired
-            guard expiry == (by == nil) else { throw V3Error.invalid }
+            guard reason.isExpiry == (by == nil) else { throw V3Error.invalid }
             state.termination = CallTermination(by: by, reason: reason)
             state.roomClosurePending = try fields.optional("roomClosurePending")?.flag()
+            if reason == .invitationExpired {
+                guard verified.isEmpty, state.roomClosurePending == nil, state.participantRemovalPending == nil
+                else { throw V3Error.invalid }
+            }
             descriptor = nil
             acceptedSlots = []
         } else {

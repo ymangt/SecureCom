@@ -207,6 +207,28 @@ final class ServiceCodecTests: XCTestCase {
         }
     }
 
+    func testUnansweredInvitationIsAServiceExpiryWithoutAudioOrApproval() throws {
+        let body = """
+        {\(header),"ended":true,"roomAccess":false,"initiator":"John","termination":{"reason":"invitationExpired"},
+         "results":{"John":{"mlDsa":"pending","ecdsa":"pending"},"Mark":{"mlDsa":"pending","ecdsa":"pending"}}}
+        """
+        guard case .view(let view) = try decode(body) else { return XCTFail() }
+        XCTAssertEqual(view.state.termination?.reason, .invitationExpired)
+        XCTAssertNil(view.state.termination?.by)
+        XCTAssertEqual(view.state.termination?.reason.outcome, "unanswered invitation expired")
+        XCTAssertNil(view.descriptor)
+        XCTAssertNil(view.state.audioLeaseRemainingMs)
+        XCTAssertTrue(view.acceptedSlots.isEmpty)
+        for (original, replacement) in [
+            (#""invitationExpired""#, #""invitationExpired","by":"John""#),
+            (#""mlDsa":"pending""#, #""mlDsa":"verified""#),
+            (#""roomAccess":false"#, #""roomAccess":true"#),
+            (#""roomAccess":false"#, #""roomAccess":false,"roomClosurePending":true"#)
+        ] {
+            XCTAssertThrowsError(try decode(body.replacingOccurrences(of: original, with: replacement)))
+        }
+    }
+
     func testTerminalReplyPreservesReasonAndRejectsLiveFields() throws {
         let route = V3Request.hangup(callID: call, action: .cancel)
         func terminal(_ reason: String) -> String {

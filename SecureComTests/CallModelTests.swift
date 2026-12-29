@@ -106,6 +106,9 @@ final class CallModelTests: XCTestCase {
         XCTAssertFalse(decode(["kind":"send", "route":"register", "req":alias]))
         XCTAssertTrue(decode(["kind":"send", "route":"relayPush", "req":alias]))
         XCTAssertFalse(decode(["v":1, "kind":"send", "route":"relayPush", "req":alias]))
+        XCTAssertTrue(decode(["kind":"applied", "termination":"invitationExpired"]))
+        XCTAssertFalse(decode(["v":1, "kind":"applied", "termination":"invitationExpired"]))
+        XCTAssertTrue(decode(["v":1, "kind":"applied", "termination":"approvalExpired"]))
         let events = try await captured {
             let fixture = try CallFixture(enrolled: false)
             defer { fixture.clear() }
