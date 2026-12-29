@@ -483,8 +483,10 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
         const link = presence.get(user);
         const recovery = call.recovery;
         const currentSession = link?.call === call && link.id === body.audioSession;
-        const renew = currentSession && body.audioCall === call.id && !call.missing.has(user)
-            && body.recoveryID === recovery?.id;
+        // A token or a rotating socket's grace period cannot renew a lease.
+        // Check both held requests and commit synchronously for this call.
+        const ready = currentSession && !call.missing.size && bothListening(call);
+        const renew = ready && body.audioCall === call.id && body.recoveryID === recovery?.id;
         if (renew) {
             call.leases[user] = at + reconnectWindow;
             rescheduleExpiry();
@@ -492,7 +494,7 @@ export function createService({ directory, now = Date.now, ttl = 60_000, approva
             if (recovery?.pending.delete(user)) invalidate();
         }
         return Object.assign(view(call,at), {audioSessionCurrent:currentSession,audioLeaseRenewed:renew,
-            audioPresenceReady:currentSession && !call.missing.size && bothListening(call)});
+            audioPresenceReady:ready});
     }
 
     function challengeFor(current, user, spki, at, event) {

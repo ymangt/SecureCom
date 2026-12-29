@@ -961,7 +961,16 @@ async function leasedCall(t, options) {
         const challenge = await api.invoke(person, '/challenge', {callID});
         await api.invoke(person, '/approve', {callID, ...api.approval(person, challenge)});
     }
-    return {...api, callID};
+    async function listen(john,mark) {
+        const pending = [john,mark].map(({presenceID},i)=>fetch(api.url+'/presence',{method:'POST',
+            headers:{authorization:'Bearer '+api.registrations[i ? 'Mark' : 'John'],'x-sc-presence':presenceID},
+            signal:AbortSignal.timeout(5000)}));
+        await admitted(()=>api.activity().presence===2);
+        return async ()=>{
+            for (const response of await Promise.all(pending)) assert.equal(response.status,409);
+        };
+    }
+    return {...api, callID, listen};
 }
 
 test('audio lease protocol is mandatory for both approvals and token issuance', async t => {
@@ -982,7 +991,7 @@ test('audio lease protocol is mandatory for both approvals and token issuance', 
 
 test('each phone renews only its own active audio and late state cannot revive the call', async t => {
     let clock = 0, closed = 0;
-    const {invoke, callID} = await leasedCall(t, {now:()=>1000+clock, reconnectWindow:35000,
+    const {invoke, callID, listen} = await leasedCall(t, {now:()=>1000+clock, reconnectWindow:35000,
         media:{ open:async()=>{}, issue:mediaReply, end:async()=>{ closed++; return {room:'confirmed'}; } }});
     const john = await invoke('John','/token',{callID});
     clock = 30000;
@@ -990,6 +999,7 @@ test('each phone renews only its own active audio and late state cannot revive t
     assert.equal((await invoke('Mark','/state',{callID})).audioLeaseRemainingMs,5000);
     const mark = await invoke('Mark','/token',{callID});
     const check = (user,session)=>invoke(user,'/state',{callID,audioCall:callID,audioSession:session.presenceID});
+    const closedListeners = await listen(john,mark);
     const stale = await check('Mark',john);
     assert.equal(stale.audioSessionCurrent,false);
     assert.equal(stale.audioLeaseRenewed,false);
@@ -1008,6 +1018,7 @@ test('each phone renews only its own active audio and late state cannot revive t
     assert.equal(ended.audioLeaseRemainingMs,undefined);
     assert.equal(ended.termination.reason,'reconnectExpired');
     assert.equal(ended.roomAccess,false);
+    await closedListeners();
     await assert.rejects(invoke('Mark','/token',{callID}),/no longer active/);
     const next = await invoke('Mark','/call');
     assert.notEqual(next.callID,callID);
@@ -1018,12 +1029,13 @@ test('each phone renews only its own active audio and late state cannot revive t
 for (const offset of [-1,0,1]) {
     test(`recovery check-in at deadline ${offset} ms cannot bypass either lease`, async t=>{
         let clock=0;
-        const {invoke,callID}=await leasedCall(t,{now:()=>1000+clock,reconnectWindow:35000,
+        const {invoke,callID,listen}=await leasedCall(t,{now:()=>1000+clock,reconnectWindow:35000,
             media:{open:async()=>{},issue:mediaReply,end:async()=>({room:'confirmed'})}});
         const token=user=>invoke(user,'/token',{callID,presence:'v1',recovery:'v1'});
         const john=await token('John'), old=await token('Mark');
         clock=32000;
         const next=await token('Mark');
+        const closedListeners=await listen(john,next);
         const confirm=(user,cred,id=next.recoveryID)=>invoke(user,'/state',
             {callID,audioCall:callID,audioSession:cred.presenceID,recoveryID:id});
         const pending=['John','Mark'];
@@ -1047,6 +1059,7 @@ for (const offset of [-1,0,1]) {
             assert.equal(updated.roomAccess,false);
         }
         assert.equal((await confirm('John',john)).termination.reason,'reconnectExpired');
+        await closedListeners();
         await assert.rejects(token('Mark'),/no longer active/);
     });
 }

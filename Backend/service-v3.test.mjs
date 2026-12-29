@@ -945,6 +945,8 @@ test('session reads require both live presence requests before initial media adm
     const listen=(i,signal)=>fetch(base+'/presence',{method:'POST',
         headers:{authorization:s.auth(i),'x-sc-presence':tokens[i].presenceID},signal});
     const initial=await read(0);
+    const renew=i=>s.submit(i,'state',{callID,audioSession:tokens[i].presenceID,audioCall:callID});
+    assert.equal((await renew(0)).audioLeaseRenewed,false,'a token is not a listener');
     assert.equal(initial.audioSessionCurrent,true);
     assert.equal(initial.audioPresenceReady,false);
     assert.equal(initial.missingAudio,undefined);
@@ -952,6 +954,7 @@ test('session reads require both live presence requests before initial media adm
     const first=listen(0,AbortSignal.timeout(5000));
     await observe(()=>s.activity().presence===1);
     assert.equal((await read(0)).audioPresenceReady,false);
+    assert.equal((await renew(0)).audioLeaseRenewed,false,'one listener');
     const before=await s.post(0,'state',{callID,audioSession:tokens[0].presenceID});
     await before.body.cancel();
     const watch=fetch(base+'/changes',{method:'POST',
@@ -969,11 +972,13 @@ test('session reads require both live presence requests before initial media adm
         const crossed=await read(i,tokens[1-i].presenceID);
         assert.equal(crossed.audioSessionCurrent,false);
         assert.equal(crossed.audioPresenceReady,false);
+        assert.equal((await renew(i)).audioLeaseRenewed,true);
     }
     controller.abort();
     await second;
     await observe(()=>s.activity().presence===1);
     assert.equal((await read(0)).audioPresenceReady,false);
+    for (const i of [0,1]) assert.equal((await renew(i)).audioLeaseRenewed,false,'listener grace');
     await s.submit(0,'hangup',{callID});
     assert.equal((await first).status,409);
 });
@@ -1069,6 +1074,10 @@ test('tokens have a fixed audience, unique requests and only the last replacemen
     const john=await s.token(0,callID);
     const mark=await s.token(1,callID);
     assert.ok(john.recoveryID && mark.recoveryID && john.recoveryID!==mark.recoveryID);
+    const base=await s.listen();
+    const listeners=[john,mark].map((grant,i)=>fetch(base+'/presence',{method:'POST',
+        headers:{authorization:s.auth(i),'x-sc-presence':grant.presenceID},signal:AbortSignal.timeout(5000)}));
+    await observe(()=>s.activity().presence===2);
     const renew=(i,grant,rev)=>s.submit(i,'state',{callID,audioCall:callID,audioSession:grant.presenceID,recoveryID:rev});
     for(const [i,token,recovery] of [[0,first,mark.recoveryID],[1,second,mark.recoveryID],
         [0,john,john.recoveryID],[1,mark,undefined],[1,mark,randomUUID()]]) {
@@ -1084,6 +1093,8 @@ test('tokens have a fixed audience, unique requests and only the last replacemen
     assert.deepEqual(complete.awaitingAudio,[]);
     assert.equal(complete.audioLeaseRemainingMs,35000);
     assert.equal(complete.recoveryID,mark.recoveryID);
+    await s.submit(0,'hangup',{callID});
+    for (const response of await Promise.all(listeners)) assert.equal(response.status,409);
 });
 
 test('provider errors and mismatched or oversized credentials never reach a client',async t=>{

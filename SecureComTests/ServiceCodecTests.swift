@@ -164,7 +164,7 @@ final class ServiceCodecTests: XCTestCase {
         guard case .view(let base) = try decode(authorized) else { return XCTFail() }
         XCTAssertEqual(base.acceptedSlots, [1,2])
         XCTAssertEqual(base.state.audioLeaseRemainingMs, 35000)
-        let current = #"{"audioSessionCurrent":true,"audioLeaseRenewed":true,"audioPresenceReady":false,"missingAudio":["Mark"],"#
+        let current = #"{"audioSessionCurrent":true,"audioLeaseRenewed":true,"audioPresenceReady":true,"#
         let fields = #""recoveryID":"\#(recovery)","awaitingAudio":["Mark"],"#
         let renewing = current + fields + authorized.dropFirst()
         let read = V3Request.state(callID: call, session: session)
@@ -179,9 +179,9 @@ final class ServiceCodecTests: XCTestCase {
         guard case .view(let view) = try decode(renewing, for: renew) else { return XCTFail() }
         XCTAssertEqual(view.state.recoveryID, recovery)
         XCTAssertEqual(view.state.awaitingAudio, ["Mark"])
-        XCTAssertEqual(view.state.missingAudio, ["Mark"])
+        XCTAssertNil(view.state.missingAudio)
         XCTAssertEqual(view.state.audioSessionCurrent, true)
-        XCTAssertEqual(view.audioPresenceReady, false)
+        XCTAssertEqual(view.audioPresenceReady, true)
         XCTAssertEqual(view.state.audioLeaseRenewed, true)
         let unrenewed = renewing.replacingOccurrences(of: "\"audioLeaseRenewed\":true", with: "\"audioLeaseRenewed\":false")
         XCTAssertNoThrow(try decode(unrenewed, for: read))
@@ -195,8 +195,14 @@ final class ServiceCodecTests: XCTestCase {
                            (#""audioSessionCurrent":true"#, #""audioSessionCurrent":false"#)] {
             XCTAssertThrowsError(try decode(present.replacingOccurrences(of: from, with: to), for: read))
         }
-        XCTAssertThrowsError(try decode(unrenewed.replacingOccurrences(of: #""audioPresenceReady":false"#,
-                                                                      with: #""audioPresenceReady":true"#), for: read))
+        let gap = renewing.replacingOccurrences(of: #""audioPresenceReady":true"#, with: #""audioPresenceReady":false"#)
+        XCTAssertThrowsError(try decode(gap, for: renew))
+        let missing = unrenewed.replacingOccurrences(of: #""audioPresenceReady":true"#,
+                                                      with: #""audioPresenceReady":true,"missingAudio":["Mark"]"#)
+        XCTAssertThrowsError(try decode(missing, for: read))
+        let waiting = missing.replacingOccurrences(of: #""audioPresenceReady":true"#, with: #""audioPresenceReady":false"#)
+        guard case .view(let lost) = try decode(waiting, for: read) else { return XCTFail() }
+        XCTAssertEqual(lost.state.missingAudio, ["Mark"])
         for (from, to) in [(recovery, session), (recovery, john), (recovery, challenge),
                            ("[1,2]", "[2,1]"), ("[1,2]", "[1,1]"), ("35000", "35001"), ("35000", "0"),
                            ("[\"Mark\"]", "[\"Mark\",\"Mark\"]"), ("[\"Mark\"]", "[\"Unknown\"]"),

@@ -85,7 +85,7 @@ nonisolated struct V3View {
                     else { throw V3Error.invalid }
                     audioPresenceReady = listening
                     try V3Codec.distinct(callID, frozen.participants[0], frozen.participants[1], session, state.recoveryID)
-                    guard !renewed || (current && renew && state.recoveryID == expected)
+                    guard !renewed || (current && listening && renew && state.recoveryID == expected)
                     else { throw V3Error.invalid }
                     state.audioSessionCurrent = current
                     state.audioLeaseRenewed = renewed
