@@ -217,7 +217,11 @@ A pass requires the command to succeed and end with `trials 1 2 2`. Look for the
 
 ## Simulator measurements for the selected build
 
-The [current manifest](../Vendor/ProtectedMedia.json) identifies the Phase 3.1 distribution `deecbf4ed964`. It supersedes the initial microphone build `b2e7dbb52433`. The Phase 2 package was `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
+**Current SecureMedia distribution** `deecbf4ed964`
+
+The fast suite checks this identifier and the [archive name](../Vendor/ProtectedApp/archive.sha256) against the [distribution manifest](../Vendor/ProtectedMedia.json). Local preparation checks the ZIP against its separate full SHA-256 and verifies the extracted inventory. Release checks compare the embedded frameworks with that distribution.
+
+This Phase 3.1 distribution supersedes the initial microphone build `b2e7dbb52433`. The Phase 2 package was `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
 
 ### Original Phase 1B baseline
 

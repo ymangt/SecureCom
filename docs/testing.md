@@ -15,11 +15,17 @@ Run commands from the repository root after [installing the prerequisites](simul
 | Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
 | Do the controls fit at large text sizes? | [Accessibility checks](#accessibility-checks) |
 
+## Fast functional checks
+
+Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [functional workflow](../.github/workflows/fast.yml) runs the same command on branch pushes and pull requests. It also supports a manual run. All service fixtures use disposable local data. No private SDK, enrollment store, simulator or microphone is required.
+
+The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs and initial audio entry points. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
+
 ## Swift security checks
 
 The [Swift workflow](../.github/workflows/codeql.yml) runs Debug and Standard Release. Both require every first-party Swift source in `SecureCom` and `SecureMedia`. The [verification step](../.github/codeql/check-swift.py) fails if a required file is absent from the analysis.
 
-GitHub [requires an older toolchain for traced Swift builds](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/). Only the analysis jobs use macOS 26 and Xcode 26.5. The project still builds with Xcode 27 and targets iOS 27. To check compilation locally, run `bash .github/codeql/build-swift.sh debug` and then `bash .github/codeql/build-swift.sh release`. Both commands use temporary build directories. GitHub runs the queries.
+GitHub [requires an older toolchain for traced Swift builds](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/). The Swift analysis jobs use macOS 26 and Xcode 26.5. The project still builds with Xcode 27 and targets iOS 27. To check compilation locally, run `bash .github/codeql/build-swift.sh debug` and then `bash .github/codeql/build-swift.sh release`. Both commands use temporary build directories. GitHub runs the queries.
 
 Each workflow runs one Mac job at a time. The [analysis build](../.github/codeql/build-swift.sh) resolves the independent SDK host’s pinned dependencies and prepares the overlay in a temporary copy. During tracing, it compiles the first-party SecureMedia module, then the app that imports it. This checks source coverage. The iOS 27 build and [embedded product checks](#release-build-checks) separately verify the actual private binaries.
 

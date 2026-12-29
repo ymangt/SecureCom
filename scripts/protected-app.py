@@ -64,13 +64,28 @@ def distribution(folder):
     require(sha256("".join(entries).encode()).hexdigest() == PINS["distributionSHA256"], "distribution inventory")
 
 
+def references(digest, archive, guide):
+    """Check public references even on CI runners without the private ZIP."""
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest), "distribution manifest")
+    name = f"SecureMedia-v0.5-{digest[:12]}.zip"
+    row = re.fullmatch(r"([0-9a-f]{64})  " + re.escape(name) + r"\n?", archive)
+    require(row, "archive checksum or name")
+    label = "**Current SecureMedia distribution**"
+    current = [line for line in guide.splitlines() if line.startswith(label)]
+    require(current == [f"{label} `{digest[:12]}`"], "current distribution in the protected audio guide")
+    return row[1]
+
+
+def archive_digest():
+    return references(PINS["distributionSHA256"], (PACKAGE / "archive.sha256").read_text(),
+                      (ROOT / "docs/protected-audio.md").read_text())
+
+
 def prepare(archive):
     # Compare the archive before parsing names or extracting any data. The
     # independent digest of the contents binds it to the approved SDK recipe.
     data = archive.read_bytes()
-    expected, name = (PACKAGE / "archive.sha256").read_text().strip().split("  ")
-    require(name == f"SecureMedia-v0.5-{PINS['distributionSHA256'][:12]}.zip"
-            and sha256(data).hexdigest() == expected, "archive digest")
+    require(sha256(data).hexdigest() == archive_digest(), "archive digest")
     if DIST.exists() or DIST.is_symlink():
         distribution(DIST)
         return
@@ -203,6 +218,8 @@ if __name__ == "__main__":
     application_boundary(ROOT / "SecureCom")
     if args.command == "prepare":
         prepare(args.zip)
+    else:
+        archive_digest()
     distribution(DIST)
     if args.command == "embedded":
         embedded(args.app, args.sdk)
