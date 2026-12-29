@@ -20,6 +20,7 @@ const baseline = {
     'scripts/diagnostic-score.test.mjs': 1,
     'scripts/diagnostic-attempt.test.mjs': 12,
     'scripts/initial-audio.test.mjs': 8,
+    'scripts/monitor-audio.test.mjs': 7,
     'ProtectedMediaHarness/Mandatory/markers.test.mjs': 6,
     'ProtectedMediaHarness/Mandatory/receipts.test.mjs': 17,
     'ProtectedMediaHarness/Integrated/ledger.test.mjs': 41,

@@ -294,6 +294,13 @@ async function test({id,label,role,launch},methods) {
     closeSync(out);
     const [code]=await once(proc,'exit');
     const output=readFileSync(log,'utf8');
+    // Disposable comparison logs can contain the verification words and
+    // must be deleted. Preserve only fixed test locations on failure.
+    if (action==='compare' && code!==0) {
+        const locations=[...output.matchAll(/TwoSimulatorCallTests\.swift:(\d{1,5}): error:/g)];
+        const lines=[...new Set(locations.map(match=>match[1]))];
+        console.error(label,'comparison stopped',lines.length?'at source line '+lines.join(','):'outside an assertion');
+    }
     assert(code===0 && output.includes('TEST EXECUTE SUCCEEDED') &&
         methods.every(method=>output.includes(method+"]' passed")), 'Check the private '+label+' test log');
     console.log(label,methods.join(', '),'passed');

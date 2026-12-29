@@ -25,7 +25,7 @@ final class SimulatorMicrophoneTests: XCTestCase {
     func testInitialAudioOnInstalledSimulator() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let run = env["SC_INITIAL_AUDIO"] else { throw XCTSkip("Opt-in two-simulator audio check") }
-        guard let name = env["SC_AUDIO_CASE"], let scenario = Scenario(rawValue: name),
+        guard let name = env["SC_AUDIO_CASE"],
               let label = env["SC_AUDIO_SIDE"], ["A", "B"].contains(label),
               let role = env["SC_ROLE"].flatMap(Person.init(rawValue:)),
               let initiator = env["SC_INITIATOR"].flatMap(Person.init(rawValue:)),
@@ -53,13 +53,21 @@ final class SimulatorMicrophoneTests: XCTestCase {
             FileManager.default.fileExists(atPath: folder.appendingPathComponent(other + "-" + step + ".json").path)
         }
         let model = SecureComApp.sharedModel
+        guard let enrollment = model.enrollment,
+              enrollment.server.absoluteString == "http://127.0.0.1:18787",
+              enrollment.person == role else { throw Check.setup }
+        if env["SC_MANUAL_AUDIO"] == "yes" {
+            guard env["SC_ALLOW_LOCAL_MICROPHONE"] == nil else { throw Check.setup }
+            try await exerciseMonitoring(name, role:role, initiator:initiator, enrollment:enrollment, folder:folder,
+                                         peer:peer, record:record)
+            return
+        }
+        guard let scenario = Scenario(rawValue: name) else { throw Check.setup }
         let releasesInput = scenario == .cold || scenario == .warm
         let permission = AVAudioApplication.shared.recordPermission
         let granted = permission == .granted
         guard permission == (scenario == .denied ? .denied : .granted),
-              !granted || env["SC_ALLOW_LOCAL_MICROPHONE"] == "yes",
-              model.enrollment?.server.absoluteString == "http://127.0.0.1:18787",
-              model.enrollment?.person == role else { throw Check.setup }
+              !granted || env["SC_ALLOW_LOCAL_MICROPHONE"] == "yes" else { throw Check.setup }
         try await waitFor("foreground comparison", until: start + .seconds(15)) {
             model.canStart && model.peerVerified && model.stop == nil && model.audioPhase == .off
         }
@@ -68,6 +76,22 @@ final class SimulatorMicrophoneTests: XCTestCase {
         if role == initiator { await model.start() }
         try await waitFor("incoming call", until: start + .seconds(23)) { model.canApprove }
         guard let id = model.state.callID else { throw Check.setup }
+        func verifyShutdown() async throws -> CallEndReason {
+            try await waitFor("call and local shutdown", until: .now + .seconds(8)) {
+                guard model.stop != .retry else { throw Check.shutdown }
+                return model.state.ended && model.stage == .idle && model.stop == nil &&
+                    !model.awaitingEndConfirmation && !model.closureUnconfirmed && model.audioPhase == .off &&
+                    model.audioProgress.latest == nil && model.monitor == nil
+            }
+            guard let reason = model.state.termination?.reason, let receipt = model.lastRetirement,
+                  !model.audioReadyForPresentation else { throw Check.shutdown }
+            try record("closed", ["off": true, "reason": reason.rawValue,
+                                  "checkpoint": receipt.checkpoint, "outcome": receipt.outcome,
+                                  "generation": receipt.generation, "released": receipt.released,
+                                  "sealed": receipt.sealed, "sent": receipt.sent,
+                                  "received": receipt.received, "inserted": receipt.inserted])
+            return reason
+        }
         defer {
             if model.active && model.state.callID == id { model.endCall(id) }
         }
@@ -99,7 +123,7 @@ final class SimulatorMicrophoneTests: XCTestCase {
             var atStart: InitialAudioSample?
             let setup = ContinuousClock.now
             var stopAt: ContinuousClock.Instant?
-            try await waitFor("authenticated post-activation progress", until: setup + .seconds(12)) {
+            func progressed() throws -> Bool {
                 guard model.active, model.stage == .accepted, model.stop == nil else {
                     if scenario == .replacement { return true }
                     throw Check.refused
@@ -138,7 +162,7 @@ final class SimulatorMicrophoneTests: XCTestCase {
                         "permission": true
                     ])
                 }
-                guard let before = atStart, progress.hasDuplexProgress,
+                guard let before = atStart, progress.hasDuplexProgress, model.audioReadyForPresentation,
                       sample.sent >= before.sent + 2, sample.received >= before.received + 2,
                       sample.inserted >= before.inserted + 2 else { return false }
                 // Keep only route availability. Device names, port identifiers
@@ -149,26 +173,29 @@ final class SimulatorMicrophoneTests: XCTestCase {
                       !route.inputs.isEmpty, !route.outputs.isEmpty else { throw Check.refused }
                 try record("progress", ["sent": sample.sent, "received": sample.received,
                                         "inserted": sample.inserted, "render": sample.playout,
-                                        "inputRoute": true, "outputRoute": true])
+                                        "inputRoute": true, "outputRoute": true, "monitored": true])
                 return true
             }
-            if releasesInput {
-                guard let stopAt else { throw Check.refused }
-                try await waitFor("other receiver", until: stopAt) { peer("progress") }
-                if role == initiator { model.endCall(id) }
-            } else {
-                guard atStart == nil else { throw Check.earlyInput }
-                try record("refused")
+            do {
+                try await waitFor("authenticated post-activation progress", until: setup + .seconds(12), progressed)
+                if releasesInput {
+                    guard let stopAt else { throw Check.refused }
+                    try await waitFor("other receiver", until: stopAt) { peer("progress") }
+                    if role == initiator { model.endCall(id) }
+                } else {
+                    guard atStart == nil else { throw Check.earlyInput }
+                    try record("refused")
+                }
+            } catch {
+                // Keep the original failure and obtain both the local drain
+                // and the service end before XCTest tears down its host.
+                if model.active { model.endCall(id) }
+                _ = try await verifyShutdown()
+                throw error
             }
         }
-        try await waitFor("call and local shutdown", until: .now + .seconds(8)) {
-            guard model.stop != .retry else { throw Check.shutdown }
-            return model.state.ended && model.stage == .idle && model.stop == nil &&
-                !model.awaitingEndConfirmation && model.audioPhase == .off && model.audioProgress.latest == nil
-        }
-        guard let reason = model.state.termination?.reason,
-              reason == (releasesInput ? .hungUp : .canceled) else { throw Check.shutdown }
-        try record("closed", ["off": true, "reason": reason.rawValue])
+        let reason = try await verifyShutdown()
+        guard reason == (releasesInput ? .hungUp : .canceled) else { throw Check.shutdown }
     }
 }
 #endif

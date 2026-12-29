@@ -5,6 +5,9 @@ import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {verifyEndpoint, verifyFiles, verifyRun} from './verify-initial-audio.mjs';
 
+const quiet = {checkpoint:'accepted',outcome:'closed',generation:0,released:false,
+    sealed:0,sent:0,received:0,inserted:0};
+
 function sample() {
     const step = {generation:1,capture:false,system:false,render:false,sent:4,received:3,inserted:0,probes:3};
     return {
@@ -13,7 +16,9 @@ function sample() {
         input:{ms:21,probeSends:4,probeReceives:3,sealed:4,cutoffReceived:3,confirmed:true,
             beforeCapture:false,beforeSystem:false,beforeRender:false,beforeInserted:0,
             sent:4,received:3,inserted:0,permission:true},
-        progress:{ms:120,sent:7,received:7,inserted:3,render:true,inputRoute:true,outputRoute:true},closed:{ms:260,off:true,reason:"hungUp"}
+        progress:{ms:120,sent:7,received:7,inserted:3,render:true,inputRoute:true,outputRoute:true,monitored:true},
+        closed:{ms:260,off:true,reason:"hungUp",checkpoint:'released',outcome:'closed',generation:1,
+            released:true,sealed:8,sent:8,received:8,inserted:4}
     };
 }
 
@@ -22,6 +27,10 @@ test('application evidence keeps pre-input, both post-cutoff directions and conf
     check(sample());
     for (const [key,field,value,reason] of [
         ['closed','reason','canceled',/terminal action/],
+        ['closed','released',false,/retired release/],['closed','checkpoint','unexpected',/retirement checkpoint/],
+        ['closed','generation',2,/retired generation/],['closed','outcome','unexpected',/retirement outcome/],
+        ['closed','sealed',7,/count/],['closed','received',6,/count/],['closed','inserted',2,/count/],
+        ['progress','monitored',false,/authenticated monitoring/],
         ['stage-6','system',true,/input barrier/],['stage-6','capture',true,/capture barrier/],
         ['stage-6','render',true,/render barrier/],['stage-6','inserted',1,/early insertion/],
         ['stage-10','generation',2,/generation/],['stage-10','system',false,/input barrier/],
@@ -62,10 +71,11 @@ test('the endpoint checker rejects unrelated data, even with enough progress',()
 });
 
 test('denied and replaced attempts cannot claim any input',()=>{
-    const off={ready:{ms:1,permission:false},accepted:{ms:3,off:true},denied:{ms:4,off:true},closed:{ms:5,off:true,reason:"canceled"}};
+    const off={ready:{ms:1,permission:false},accepted:{ms:3,off:true},denied:{ms:4,off:true},closed:{ms:5,off:true,reason:"canceled",...quiet}};
     verifyEndpoint('denied',off);
     assert.throws(()=>verifyEndpoint('denied',{...off,input:sample().input}),/unexpected input/);
     const replacement={...off,ready:{ms:1,permission:true},joining:{ms:3},refused:{ms:4},
+        closed:{...off.closed,generation:1,checkpoint:'activation',sealed:4,sent:4,received:3},
         'stage-6':{...sample()['stage-6'],ms:4}};
     delete replacement.denied;
     verifyEndpoint('replacement',replacement);

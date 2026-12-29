@@ -12,10 +12,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {createService} from '../Backend/server.mjs';
 import {createMedia} from '../Backend/media.mjs';
 import {verifyFiles} from './verify-initial-audio.mjs';
+import {observeCall, secondsFor, verifyMonitoring} from './monitor-audio.mjs';
 
 process.umask(0o077);
 const [work, option] = process.argv.slice(2);
-assert(['--denied-only','--microphone'].includes(option));
+const localInput = ['--microphone','--microphone-reversed'].includes(option);
+assert(localInput || ['--denied-only','--monitor-smoke','--monitor-faults','--monitor-startup','--sustained'].includes(option));
 assert(realpathSync(work) === work && dirname(work) === resolve('build') &&
     /^AudioSetup\.[A-Za-z0-9]{8}$/.test(basename(work)) && !(statSync(work).mode & 0o077));
 const execute = (cmd,...args)=>execFileSync(cmd,args,{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -61,17 +63,22 @@ async function probe(dir, device, scenario, initiator) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('TEST_RUNNER_')));
     Object.assign(env, {TEST_RUNNER_SC_ROLE:device.role, TEST_RUNNER_SC_AUDIO_SIDE:device.side,
         TEST_RUNNER_SC_AUDIO_CASE:scenario, TEST_RUNNER_SC_INITIAL_AUDIO:dir, TEST_RUNNER_SC_INITIATOR:initiator});
-    if (option==='--microphone') env.TEST_RUNNER_SC_ALLOW_LOCAL_MICROPHONE='yes';
+    if (localInput && scenario!=='denied') env.TEST_RUNNER_SC_ALLOW_LOCAL_MICROPHONE='yes';
+    if (Object.hasOwn(secondsFor,scenario)) {
+        assert(!localInput);
+        env.TEST_RUNNER_SC_MANUAL_AUDIO='yes';
+    }
     const method = 'testInitialAudioOnInstalledSimulator';
     const log = join(dir,device.side+'.log');
     await run('xcodebuild',['-xctestrun',spec,'-destination','id='+device.id,'-parallel-testing-enabled','NO',
         '-collect-test-diagnostics','never','-resultBundlePath',join(dir,device.side+'.xcresult'),
-        '-only-testing:SecureComTests/SimulatorMicrophoneTests/'+method,'test-without-building'],log,env);
+        '-only-testing:SecureComTests/SimulatorMicrophoneTests/'+method,'test-without-building'],log,env,
+        100000 + (secondsFor[scenario] ?? 0)*1000);
     const output = readFileSync(log,'utf8');
     assert(output.includes('TEST EXECUTE SUCCEEDED') && output.includes(method+"]' passed"),'test did not run');
 }
 
-function serviceFor(scenario, apiKey, apiSecret) {
+function serviceFor(scenario, apiKey, apiSecret, observer) {
     // Opening is idempotent. Two callers can share one in-flight open or
     // open the same room serially. Count distinct rooms and issued identities.
     const rooms = new Set(), identities = new Set();
@@ -108,27 +115,35 @@ function serviceFor(scenario, apiKey, apiSecret) {
         if (!byClient.has(auth)) byClient.set(auth,{tokens:0,grants:0,renewals:0});
         const client = byClient.get(auth);
         if (path==='token') client.tokens++;
-        if (path!=='state') return;
+        if (path==='presence') observer?.presence(client,req,res);
+        if (path!=='state' && !(observer && path==='token')) return;
         const end = res.end.bind(res);
         res.end = (bytes,...options)=>{
             if (res.statusCode===200 && bytes) {
                 const state = JSON.parse(bytes);
+                if (path==='token') {
+                    observer.issued(client,state.participant,state.presenceID);
+                    return end(bytes,...options);
+                }
                 if (state.audioLeaseRenewed) client.renewals++;
                 if (state.audioSessionCurrent && state.audioPresenceReady) client.grants++;
                 // Replace the actual session after probes, before either
                 // phone can observe a pair of ACTIVE controls. Let the
                 // in-flight read finish late to exercise the real race.
-                if (scenario==='replacement' && !replacement && client.grants===2 && state.audioPresenceReady) {
+                if (!replacement && ((scenario==='replacement' && client.grants===2 && state.audioPresenceReady)
+                    || (scenario==='replaced' && state.audioLeaseRenewed))) {
                     replacement = service.handle('/token',{protocol:'sc3',suite:'0002',callID:state.callID,
                         requestID:randomUUID(),presence:'v1',recovery:'v1',audioLease:'v2'},auth)
                         .then(value=>{ replaced=Boolean(value.recoveryID); },()=>{ replaced=false; })
                         .finally(()=>{ if (!res.destroyed) end(bytes,...options); });
                     return res;
                 }
+                if (observer?.intercept(client,state,res,(success=true)=>end(success?bytes:undefined,...options))) return res;
             }
             return end(bytes,...options);
         };
     });
+    observer?.start(rooms,identities);
     return {service, async results() {
         await replacement;
         // Snapshot before cleanup. A shutdown initiated by the runner cannot
@@ -143,11 +158,13 @@ function serviceFor(scenario, apiKey, apiSecret) {
     }};
 }
 
-async function runPair(scenario, initiator, apiKey, apiSecret) {
+async function runPair(scenario, initiator, apiKey, apiSecret, host) {
     const dir = mkdtempSync(join(work,scenario+'-'));
-    const {service, results} = serviceFor(scenario,apiKey,apiSecret);
-    const restart = scenario==='cold';
-    const granted = scenario!=='denied';
+    const observer = host && observeCall({scenario,dir,host,apiKey,apiSecret,initiator});
+    assert.equal(Boolean(observer),Object.hasOwn(secondsFor,scenario));
+    const {service, results} = serviceFor(scenario,apiKey,apiSecret,observer);
+    const restart = scenario==='cold' || (scenario==='short' && option==='--monitor-startup');
+    const granted = localInput && scenario!=='denied';
     console.log('Checking',scenario,initiator,'initiates');
     try {
         service.server.listen(18787,'127.0.0.1');
@@ -173,12 +190,15 @@ async function runPair(scenario, initiator, apiKey, apiSecret) {
         const launchToCallMs = firstCall === undefined ? null : firstCall-launched;
         const completed = executions.every(e=>e.status==='fulfilled');
         const verdict = {...result,completed,restart,bootToLaunchMs,launchToCallMs};
+        if (observer) verdict.observer = {...await observer.finish(),initiator};
         writeFileSync(join(dir,'outcome.json'),JSON.stringify(verdict)+'\n',{flag:'wx'});
         for (const d of devices) verifyPermission(d,granted);
         assert(completed,'Check the private '+scenario+' test logs');
-        verifyFiles(dir);
+        if (observer) verifyMonitoring(dir);
+        else verifyFiles(dir);
         console.log(scenario,'passed');
     } finally {
+        await observer?.finish();
         await service.shutdown(3000);
         service.server.closeAllConnections();
     }
@@ -211,9 +231,23 @@ async function main() {
             } catch { /* The local listener has not bound yet. */ }
             await delay(50);
         }
-        await runPair('replacement','Mark',key,secret);
-        await runPair('cold','John',key,secret);
-        await runPair('warm','John',key,secret);
+        if (localInput) {
+            const caller = option==='--microphone' ? 'John' : 'Mark';
+            await runPair('replacement',caller==='John'?'Mark':'John',key,secret);
+            await runPair('cold',caller,key,secret);
+            await runPair('warm',caller,key,secret);
+        } else if (option==='--monitor-startup') {
+            for (const caller of ['John','Mark']) {
+                await runPair('short',caller,key,secret,host);
+                await runPair('refusal',caller,key,secret,host);
+            }
+        } else {
+            const scenarios = option==='--monitor-smoke' ? ['short'] :
+                option==='--monitor-faults' ? ['denial','replaced','stall','expiry'] : ['minute','faults','soak'];
+            for (const scenario of scenarios) {
+                for (const caller of ['John','Mark']) await runPair(scenario,caller,key,secret,host);
+            }
+        }
     } finally {
         host.kill('SIGTERM');
         const kill = setTimeout(()=>host.kill('SIGKILL'),4000);
@@ -224,7 +258,10 @@ async function main() {
 }
 
 for (const signal of ['SIGTERM','SIGINT']) process.once(signal,()=>{
-    for (const child of children) child.kill('SIGTERM');
+    for (const child of children) {
+        if (child.spawnfile===serverPath) child.kill('SIGCONT');
+        child.kill('SIGTERM');
+    }
     process.exit(1);
 });
 await main();

@@ -3,9 +3,9 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-if [[ $# != 1 || ( $1 != --denied-only && $1 != --microphone ) ]]; then
-    echo "Usage: bash scripts/test-initial-audio.sh --denied-only | --microphone" >&2
-    echo "Only --microphone permits short local calls using the Mac microphone and speakers." >&2
+if [[ $# != 1 || ! $1 =~ ^--(denied-only|microphone|microphone-reversed|monitor-smoke|monitor-faults|monitor-startup|sustained)$ ]]; then
+    echo "Usage: bash scripts/test-initial-audio.sh --denied-only | --microphone | --microphone-reversed | --monitor-smoke | --monitor-faults | --monitor-startup | --sustained" >&2
+    echo "Only --microphone and --microphone-reversed permit short local calls with the Mac microphone and speakers." >&2
     exit 2
 fi
 bash scripts/node.sh --version >/dev/null
@@ -46,7 +46,11 @@ for slot in A B; do
     xcrun simctl create "SecureCom-${work##*/}-sim$slot" "com.apple.CoreSimulator.SimDeviceType.$kind" \
         com.apple.CoreSimulator.SimRuntime.iOS-27-2 >"$work/sim$slot"
     xcrun simctl bootstatus "$(cat "$work/sim$slot")" -b >"$work/initial-boot-$slot.log"
+    # Finish first-boot provisioning separately before UI enrollment. Cold
+    # calls still reboot both enrolled devices together with no warm-up.
+    if [[ $slot = A ]]; then xcrun simctl shutdown "$(cat "$work/simA")"; fi
 done
+xcrun simctl bootstatus "$(cat "$work/simA")" -b >"$work/return-boot-A.log"
 dd="$work/ui-developer"
 app="$dd/Build/Products/Debug-iphonesimulator/SecureCom.app"
 build_suite() {
@@ -72,7 +76,10 @@ build_suite SecureComPaired SecureComSmokeTests
 bash scripts/node.sh scripts/release-check.mjs app developer "$app" "$work/app.json"
 snapshot verified
 for action in enroll compare; do
-    bash scripts/node.sh scripts/test-call-attempt.mjs "$work" developer "$action" >"$work/$action.log" 2>&1
+    bash scripts/node.sh scripts/test-call-attempt.mjs "$work" developer "$action" >"$work/$action.log" 2>&1 || {
+        grep -E '^[AB] comparison stopped (at source line [0-9,]+|outside an assertion)$' "$work/$action.log" || true
+        exit 1
+    }
     echo "Verified disposable $action"
 done
 build_suite SecureComChecks SecureComTests

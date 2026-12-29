@@ -4,7 +4,7 @@ import {readFileSync, readdirSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-function onlyFields(row, fields) {
+export function onlyFields(row, fields) {
     const allowed = new Set(fields.split(' '));
     assert(row && typeof row === 'object' && !Array.isArray(row) &&
         Object.keys(row).every(k=>allowed.has(k)), 'unexpected field in counters');
@@ -13,11 +13,31 @@ function onlyFields(row, fields) {
 const checkpointFields = {
     ready:'ms permission', accepted:'ms off', denied:'ms off', joining:'ms', refused:'ms',
     input:'ms probeSends probeReceives sealed cutoffReceived confirmed beforeCapture beforeSystem beforeRender beforeInserted sent received inserted permission',
-    progress:'ms sent received inserted render inputRoute outputRoute', closed:'ms off reason'
+    progress:'ms sent received inserted render inputRoute outputRoute monitored',
+    closed:'ms off reason checkpoint outcome generation released sealed sent received inserted'
 };
 const stageFields = 'ms generation capture system render sent received probes inserted';
 
-function requireCount(n, lower = 0) {
+export function verifyRetirement(closed, generation, released, last) {
+    onlyFields(closed, checkpointFields.closed);
+    assert.equal(closed.off, true, 'local retirement');
+    assert.equal(closed.generation, generation, 'retired generation');
+    assert.equal(closed.released, released, 'retired release state');
+    assert(['fresh','handshake','confirming','accepting','accepted','matching','matched','tracking','binding',
+        'arming','probes','ready','refreshing','activating','receipt','confirmed','released','connection',
+        'publication','peerTrack','subscription','senderSource','initialTransport','attachment','attachmentMatch',
+        'arm','probe','activation',
+        'release','renewal'].includes(closed.checkpoint), 'retirement checkpoint');
+    assert(['closed','cancelled','interrupted','busy','stage','room','track','grant','attachment','timeout',
+        'engine','progress','state','expired','channel','approval','control','media','recovery','operation']
+        .includes(closed.outcome), 'retirement outcome');
+    for (const key of ['sent','received','inserted']) requireCount(closed[key], last?.[key] ?? 0);
+    requireCount(closed.sealed, closed.sent);
+    assert(closed.inserted <= closed.received && (released || closed.inserted===0), 'retired insertions');
+    if (generation===0) assert(closed.received===0 && closed.sealed===0, 'unexpected media');
+}
+
+export function requireCount(n, lower = 0) {
     assert(Number.isSafeInteger(n) && n >= lower, 'missing or invalid count');
 }
 
@@ -70,6 +90,7 @@ export function verifyEndpoint(scenario, steps) {
         if (scenario === 'denied') assert(denied.off === true && !joining && !refused, 'permission');
         else assert(scenario === 'replacement' && !denied && refused && joining &&
             stages.some(key=>Number(key.slice(6)) >= 5), 'replacement after probes');
+        verifyRetirement(closed,scenario==='denied'?0:1,false,last);
         return;
     }
     assert(!denied && !refused && steps['stage-10'], 'release');
@@ -95,8 +116,10 @@ export function verifyEndpoint(scenario, steps) {
     requireCount(progress.inserted, input.inserted + 2);
     requireCount(progress.received, Math.max(progress.inserted, input.received + 2));
     assert.equal(progress.render, true, 'renderer admission');
+    assert.equal(progress.monitored, true, 'authenticated monitoring');
     assert(progress.inputRoute === true && progress.outputRoute === true, 'system audio route');
     assert(progress.ms - input.ms < 4000, 'startup deadline');
+    verifyRetirement(closed,1,true,progress);
 }
 
 export function verifyRun(result) {
@@ -147,14 +170,19 @@ export function verifyRun(result) {
 }
 
 export function verifyFiles(dir) {
-    const data = name=>JSON.parse(readFileSync(join(dir,name),'utf8'));
-    const result = data('outcome.json');
+    const result = JSON.parse(readFileSync(join(dir,'outcome.json'),'utf8'));
     verifyRun(result);
+    return verifyHosted(dir,result,(_,steps)=>verifyEndpoint(result.scenario,steps));
+}
+
+export function verifyHosted(dir, result, verifySide) {
+    const data = name=>JSON.parse(readFileSync(join(dir,name),'utf8'));
     const files = readdirSync(dir);
     const root = basename(dirname(resolve(dir)));
     assert(basename(dir).startsWith(result.scenario+'-'), 'scenario directory');
     for (const name of files) {
-        assert(name === 'outcome.json' || /^[AB](?:\.(?:log|boot|xcresult)|-[\w-]+\.json)$/.test(name),
+        assert(name === 'outcome.json' || (name==='removed.json' && result.scenario==='refusal') ||
+            /^[AB](?:\.(?:log|boot|xcresult)|-[\w-]+\.json)$/.test(name),
             'unexpected evidence');
     }
     for (const label of ['A','B']) {
@@ -175,7 +203,7 @@ export function verifyFiles(dir) {
         for (const name of files) {
             if (name.startsWith(label+'-') && name.endsWith('.json')) steps[name.slice(2,-5)] = data(name);
         }
-        verifyEndpoint(result.scenario, steps);
+        verifySide(label,steps);
     }
     return result.scenario;
 }
