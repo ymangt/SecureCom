@@ -148,7 +148,9 @@ async function signaling(mode) {
 function endpoint(slot,initiator,target) {
     const program=slot===3?resolve(work,'protected-client'):binary;
     check([target,approvalPort].every(n=>Number.isInteger(n) && n>=1024 && n<=65535),'fixture ports');
-    const proc=spawn('xcrun',['simctl','spawn',id,program,String(slot),String(initiator),String(target),String(approvalPort)],{timeout:48000});
+    const proc=spawn('xcrun',['simctl','spawn',id,program,String(slot),String(initiator),String(target),String(approvalPort)],{
+        timeout:48000,env:{...process.env,SIMCTL_CHILD_SC_STOP_TIMING:stopChecks && observed?'1':'0'}
+    });
     children.add(proc);
     proc.stdin.on('error',()=>{});
     proc.stderr.resume();
@@ -806,7 +808,7 @@ async function trial(mode,initiator,first) {
         if(observed) {
             await sleep(210);
             const result=audit(output.map(o=>o.records),Buffer.concat(recordsSFU.splice(0)),
-                Buffer.concat(headers.splice(0)),output[0].generation);
+                Buffer.concat(headers.splice(0)),output[0].generation,stopChecks);
             for(const row of result.totals) {
                 // Capture describes the sender. Render callbacks describe
                 // the other device. Neither count is an Opus packet count.

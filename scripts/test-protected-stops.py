@@ -73,6 +73,17 @@ def inspect(rows, endpoints):
                      "heldAtSource", "queueDrops", "sealAttempts", "gateRefusals", "submitted", "sealed",
                      "unsent", "sent", "serverWrites", "received", "inserted", "withheld", "unreceived",
                      "irregular")), "packet totals")
+        timing = row.get("timing")
+        require(isinstance(timing, dict) and set(timing) == {"all", "missing", "localOverlap"},
+                "stop timing")
+        for key, field in (("all", "sent"), ("missing", "unreceived")):
+            counts = timing[key]
+            require(isinstance(counts, dict) and set(counts) == {"before", "overlap", "after"}
+                    and all(type(n) is int and n >= 0 for n in counts.values())
+                    and sum(counts.values()) == row[field], "handoff coverage")
+        require(all(n <= timing["all"][label] for label, n in timing["missing"].items())
+                and type(timing["localOverlap"]) is int
+                and 0 <= timing["localOverlap"] <= row["sent"], "handoff order")
         g, slot = row["g"], row["slot"]
         tx, rx = endpoints[slot-1], endpoints[2-slot]
         require(row["captureCallbacks"] == tx["callbacks"][g-1]["captureCallbacks"] and
@@ -112,6 +123,10 @@ def verify(folder):
         if arm != "external":
             endpoints = samples(lines, mode)
             inspect(rows, endpoints)
+            for row in rows:
+                if row["unreceived"]:
+                    print("Unmatched sends relative to peer stop", pair, mode,
+                          "generation", row["g"], "slot", row["slot"], row["timing"]["missing"], flush=True)
             if status == 0:
                 require(reader["positions"](lines[-2], pair) == [ep["final"] for ep in endpoints],
                         "retirement and terminal counters")

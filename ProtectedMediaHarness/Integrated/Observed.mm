@@ -6,18 +6,31 @@
 #endif
 #include "../../SecureMedia/Native/Gate.hpp"
 #include <mach/mach_time.h>
+#include <cstdlib>
 
 extern "C" int sc_fixture_has_input(unsigned);
 extern "C" void sc_fixture_observe(unsigned, unsigned, unsigned, const uint8_t*, size_t,
-                                   const uint8_t*, size_t, uint64_t);
+                                   const uint8_t*, size_t, uint64_t, uint64_t, uint64_t);
+extern "C" void sc_fixture_stopped(unsigned, uint64_t, uint64_t);
 namespace protected_audio {
 static std::atomic<unsigned> generations{0};
 class ObservedGate {
     const unsigned generation=++generations, local;
     Gate inner;
-    void observe(unsigned kind, Bytes a={}, Bytes b={}, uint64_t started=0) {
+    // The separate stop comparison places both clients on one simulator.
+    // Record the call interval, never assume which instant inside it won.
+    const bool timed=[] {
+        auto flag=std::getenv("SC_STOP_TIMING");
+        return flag && flag[0]=='1' && !flag[1];
+    }();
+    uint64_t stamp() const { return timed ? mach_continuous_time() : 0; }
+    void stopped(uint64_t start) const {
+        if (timed) sc_fixture_stopped(generation,start,stamp());
+    }
+    void observe(unsigned kind, Bytes a={}, Bytes b={}, uint64_t started=0,
+                 uint64_t first=0, uint64_t last=0) {
         sc_fixture_observe(generation,local,kind,a.data(),a.size(),b.data(),b.size(),
-                           started ? mach_continuous_time()-started : 0);
+                           started ? mach_continuous_time()-started : 0,first,last);
     }
 public:
     ObservedGate(Bytes tx, Bytes rx, unsigned slot, uint64_t end, Clock now, RealtimeFence* fence)
@@ -41,8 +54,14 @@ public:
     }
     template<class Action> bool send(Bytes wire,uint32_t ssrc,Action action) {
         bool complete=false;
-        auto result=inner.send(wire,ssrc,[&]{ return complete=action(); });
-        observe(result ? 4 : complete ? 5 : 6, wire);
+        uint64_t first=0, last=0;
+        auto result=inner.send(wire,ssrc,[&]{
+            first=stamp();
+            complete=action();
+            last=stamp();
+            return complete;
+        });
+        observe(result ? 4 : complete ? 5 : 6, wire, {}, 0, first, last);
         return result;
     }
     size_t open(Bytes wire, Output out, uint64_t entered) {
@@ -57,10 +76,23 @@ public:
         observe(result ? 9 : complete ? 10 : 11);
         return result;
     }
-    void stop(Reason reason=Reason::stopped) { inner.stop(reason); }
-    bool beginPause() { return inner.beginPause(); }
+    void stop(Reason reason=Reason::stopped) {
+        auto start=stamp();
+        inner.stop(reason);
+        stopped(start);
+    }
+    bool beginPause() {
+        auto start=stamp();
+        if (!inner.beginPause()) return false;
+        stopped(start);
+        return true;
+    }
     bool finishPause() { return inner.finishPause(); }
-    void invalidate() { inner.invalidate(); }
+    void invalidate() {
+        auto start=stamp();
+        inner.invalidate();
+        stopped(start);
+    }
     bool beginEncoded(uint64_t entered) {
         bool ok=inner.beginEncoded(entered);
         observe(14);

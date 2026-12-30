@@ -50,7 +50,8 @@ test('package checkpoint needs matching receipts and a prior decoder insertion o
 });
 
 // A miniature successful run with independent fields at all three boundaries.
-function run(edit=()=>{},external=false) {
+function run(edit=()=>{},external=false,{timed=false,recover=false,inspect}={}) {
+    const count=timed?4:3;
     const clients=[[],[]], relay=[], sockets=[];
     const row=(kind,id,ordinal=0,us=0)=>{
         const b=Buffer.alloc(42);
@@ -63,11 +64,11 @@ function run(edit=()=>{},external=false) {
     };
     for(let i=0;i<2;++i) clients[i].push(row(1,88));
     for(let i=0;i<2;++i) {
-        for(let j=0;j<3;++j) {
+        for(let j=0;j<count;++j) {
             const id=i*10+j+1;
             clients[i].push(row(2,id,j,j+10),row(4,id));
-            clients[1-i].push(row(j===2?7:8,id,0,20));
-            if(j===2) clients[1-i].push(row(9,id));
+            clients[1-i].push(row(j>=2?7:8,id,0,20));
+            if(j>=2) clients[1-i].push(row(9,id));
             const h=Buffer.from([128,111,0,j,0,0,0,30*j,0,0,0,i+1]);
             sockets.push(h);
             for(const k of [7,1,2]) {
@@ -80,7 +81,7 @@ function run(edit=()=>{},external=false) {
             }
         }
     }
-    for(const c of clients) for(let j=0;j<3;++j) c.push(row(14,0),row(16,0));
+    for(const c of clients) for(let j=0;j<count;++j) c.push(row(14,0),row(16,0));
     if(external) {
         const indicator=Buffer.alloc(39,88);
         indicator[0]=8;
@@ -98,8 +99,44 @@ function run(edit=()=>{},external=false) {
         edit(pair,relay,sockets);
         return auditPackage(Buffer.concat(relay),Buffer.concat(sockets),[pair]);
     }
+    if(timed) {
+        for(const [i,c] of clients.entries()) {
+            let sent=0;
+            clients[i]=c.flatMap(b=>{
+                if(b[1]!==4) return [b];
+                const t=10*++sent;
+                return [b,stamp(18,t,t+1)];
+            });
+            if(recover) {
+                const next=clients[i].map(row=>{
+                    const b=Buffer.from(row);
+                    b[0]=2;
+                    if(b[1]===18) {
+                        for(const p of [2,10]) b.writeBigUInt64BE(b.readBigUInt64BE(p)+200n,p);
+                    } else if([2,4,7,8,9].includes(b[1])) b.fill(b[10]+20,10);
+                    return b;
+                });
+                clients[i].push(...next);
+            }
+            clients[i].push(stamp(19,100,110));
+            if(recover) clients[i].push(stamp(19,300,310,2));
+        }
+        if(recover) {
+            relay.push(...relay.map(r=>{
+                const b=Buffer.from(r);
+                b.writeUInt32BE(b.readUInt32BE(1)+2,1);
+                return b.fill(b[7]+20,7);
+            }));
+            sockets.push(...sockets.map(h=>{
+                const b=Buffer.from(h);
+                b.writeUInt32BE(b.readUInt32BE(8)+2,8);
+                return b;
+            }));
+        }
+    }
     edit(clients,relay,sockets);
-    const result=audit(clients.map(a=>Buffer.concat(a)),Buffer.concat(relay),Buffer.concat(sockets),1);
+    const result=audit(clients.map(a=>Buffer.concat(a)),Buffer.concat(relay),Buffer.concat(sockets),recover?2:1,timed);
+    inspect?.(result);
     requireComplete(result);
     return result;
 }
@@ -172,3 +209,76 @@ for(const [description,change] of [
     ['missing ingress',(_p,_r,s)=>s.pop()],
     ['truncated ingress',(_p,_r,s)=>s.push(s[0].subarray(0,11))],
 ]) test('public package check refuses '+description,()=>assert.throws(()=>run(change,true),e=>!!e.receiptStage));
+
+// Use ticks that would lose precision if the reader converted them to Number.
+function stamp(kind,start,end,generation=1) {
+    const row=Buffer.alloc(42);
+    row[0]=generation;
+    row[1]=kind;
+    row.writeBigUInt64BE((1n<<60n)+BigInt(start),2);
+    row.writeBigUInt64BE((1n<<60n)+BigInt(end),10);
+    return row;
+}
+function lastSend(c) { return c.findLastIndex(b=>b[1]===18); }
+
+test('stop clocks preserve both directions and never enter the report',()=>{
+    const result=run(undefined,false,{timed:true});
+    for(const t of result.totals) {
+        assert.deepEqual(t.timing,{all:{before:4,overlap:0,after:0},
+            missing:{before:0,overlap:0,after:0},localOverlap:0});
+    }
+    assert(!JSON.stringify(result).includes('1152921504606'));
+});
+for(const [start,end,when] of [
+    [38,39,'before'],[39,40,'overlap'],[40,42,'overlap'],[41,43,'overlap'],[42,43,'after']
+]) test('an unmatched tail still fails when the handoff is '+when+' the peer stop at '+start,()=>{
+    let examined=false;
+    assert.throws(()=>run(c=>{
+        c[0][lastSend(c[0])]=stamp(18,start,end);
+        c[1][c[1].length-1]=stamp(19,40,41);
+        c[1]=c[1].filter(b=>![7,9].includes(b[1]) || b[10]!==4);
+    },false,{timed:true,inspect:({totals:[tx,rx]})=>{
+        assert.equal(tx.timing.missing[when],1);
+        assert.equal(tx.unreceived,1);
+        assert.equal(rx.unreceived,0);
+        assert.equal(tx.sent,tx.serverWrites);
+        assert.equal(tx.received,tx.sent-1);
+        examined=true;
+    }}),{receiptStage:'downstream-gap'});
+    assert(examined);
+});
+test('local stop overlapping a handoff is distinct from a later start',()=>{
+    const r=run(([a])=>{a[a.length-1]=stamp(19,41,42);},false,{timed:true});
+    assert.equal(r.totals[0].timing.localOverlap,1);
+    assert.equal(r.totals[1].timing.localOverlap,0);
+});
+test('recovery checks each handoff against its own generation',()=>{
+    const {totals}=run(undefined,false,{timed:true,recover:true});
+    assert.deepEqual(totals.map(t=>[t.g,t.slot,t.timing.all.before]),[[1,1,4],[1,2,4],[2,1,4],[2,2,4]]);
+});
+for(const [name,stage,edit] of [
+    ['a stop before the first return','stop-chronology',a=>a[a.length-1]=stamp(19,109,310,2)],
+    ['a reused clock from the previous call','old-generation',a=>a[lastSend(a)]=stamp(18,40,41,2)],
+    ['a missing final stop','stop-count',a=>a.pop()],
+]) test('recovery rejects '+name,()=>{
+    assert.throws(()=>run(([a])=>edit(a),false,{timed:true,recover:true}),{receiptStage:stage});
+});
+for(const [name,stage,edit] of [
+    ['undeclared generation','late-or-invalid',a=>a[0][0]++],
+    ['missing handoff','send-clock',a=>a.splice(lastSend(a),1)],
+    ['mixed generation','send-clock',a=>a[lastSend(a)][0]++],
+    ['extra handoff','late-or-invalid',a=>a.splice(lastSend(a),0,stamp(18,39,40))],
+    ['zero clock','clock-fields',a=>a[lastSend(a)].writeBigUInt64BE(0n,2)],
+    ['reversed interval','clock-fields',a=>a[lastSend(a)]=stamp(18,50,49)],
+    ['unexpected payload','clock-fields',a=>a.at(-1)[41]++],
+    ['duplicate stop','stop-order',a=>a.push(a.at(-1))],
+    ['missing stop','stop-count',a=>a.pop()],
+    ['event after footer','stop-trailer',a=>a.push(a[0])],
+    ['send after local stop','after-local-stop',a=>a[lastSend(a)]=stamp(18,111,112)],
+    ['opened after peer stop','opened-after-stop',a=>{
+        a[lastSend(a)]=stamp(18,34,35);
+        a[a.length-1]=stamp(19,38,39);
+    }],
+]) test('stop comparison rejects '+name,()=>{
+    assert.throws(()=>run(([a])=>edit(a),false,{timed:true}),{receiptStage:stage});
+});

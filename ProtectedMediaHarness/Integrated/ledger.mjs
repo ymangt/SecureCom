@@ -1,4 +1,4 @@
-// Only fixed-size digests and counters leave the synthetic simulator.
+// Only fixed-size digests, counters and optional stop timings leave the synthetic simulator.
 // The server reports its own observations after hop decryption. Neither
 // keys nor media payloads belong in this driver or its failure messages.
 import {RelayReceipts,SocketReceipts} from '../Mandatory/receipts.mjs';
@@ -10,17 +10,59 @@ function require(ok,stage) {
         throw failure;
     }
 }
-function parse(data) {
+// These are monotonic ticks on a single simulator. Compare them without
+// converting to Number. Neither the ticks nor packet digests enter the report.
+function interval(data,offset) {
+    const start=data.readBigUInt64BE(offset+2),end=data.readBigUInt64BE(offset+10);
+    require(start>0n && end>=start && data.subarray(offset+18,offset+42).every(b=>b===0),'clock-fields');
+    return {start,end};
+}
+
+function parse(data,timed,generations) {
     require(Buffer.isBuffer(data) && data.length && data.length%42===0 && data.length<=42*24000,'length');
-    const rows=[];
+    const rows=[],stops=[];
     for(let i=0;i<data.length;i+=42) {
         const g=data[i],kind=data[i+1],ordinal=data.readUInt32BE(i+2),us=data.readUInt32BE(i+6);
-        require(g>=1 && g<=8 && [1,2,3,4,6,7,8,9,11,12,13,14,15,16].includes(kind),'late-or-invalid');
+        if(timed && kind===19) {
+            require(g===stops.length+1 && g<=generations,'stop-order');
+            const stop=interval(data,i);
+            require(!stops.length || stops.at(-1).end<=stop.start,'stop-chronology');
+            stops.push(stop);
+            continue;
+        }
+        require(!stops.length,'stop-trailer');
+        require(g>=1 && g<=generations && [1,2,3,4,6,7,8,9,11,12,13,14,15,16].includes(kind),'late-or-invalid');
         require((kind===2 || ordinal===0) && us!==0xffffffff &&
             (us===0 || [2,3,7,8,12,13].includes(kind)),'fields');
-        rows.push({g,kind,ordinal,us,id:data.toString('hex',i+10,i+42)});
+        const row={g,kind,ordinal,us,id:data.toString('hex',i+10,i+42)};
+        if(timed && kind===4) {
+            i+=42;
+            require(data[i]===g && data[i+1]===18,'send-clock');
+            row.handoff=interval(data,i);
+        }
+        rows.push(row);
     }
-    return rows;
+    require(!timed || stops.length===generations,'stop-count');
+    return {rows,stops};
+}
+
+// The two stop intervals need not overlap. Equality is ambiguous. A handoff
+// completed before the peer stopped can still be in transit at that stop.
+// Keep the original downstream verdict regardless of the classification.
+function order(sent,passages,local,peer,g,opened) {
+    const own=local[g-1],other=peer[g-1];
+    const all={before:0,overlap:0,after:0},missing={...all};
+    let localOverlap=0;
+    for(const {id,handoff} of sent) {
+        require(g===1 || handoff.start>=local[g-2].end,'old-generation');
+        require(handoff.start<=own.end,'after-local-stop');
+        if(handoff.end>=own.start) localOverlap++;
+        const when=handoff.end<other.start?'before':handoff.start>other.end?'after':'overlap';
+        require(when!=='after' || !opened.has(id),'opened-after-stop');
+        all[when]++;
+        missing[when]+=passages.get(id);
+    }
+    return {all,missing,localOverlap};
 }
 
 function percentiles(rows) {
@@ -49,9 +91,10 @@ function socketCapture(headers) {
     };
 }
 
-export function audit(evidence,server,headers,generations) {
-    const rows=evidence.map(parse);
-    require(rows.length===2 && Number.isInteger(generations) && generations>0 && generations<=8,'clients');
+export function audit(evidence,server,headers,generations,timed=false) {
+    require(evidence.length===2 && Number.isInteger(generations) && generations>0 && generations<=8,'clients');
+    const clients=evidence.map(data=>parse(data,timed,generations));
+    const rows=clients.map(c=>c.rows);
     const blanks=rows.flatMap(records=>records.filter(r=>r.kind===1).map(r=>Buffer.from(r.id,'hex').toString('base64')));
     const relay=new RelayReceipts();
     relay.begin(blanks);
@@ -104,6 +147,7 @@ export function audit(evidence,server,headers,generations) {
         const tail=sent.findIndex(r=>passages.get(r.id)>0);
         const tailOnly=tail<0 || sent.slice(tail).every(r=>passages.get(r.id)>0);
         const authorized=new Set(opened.map(r=>r.id));
+        const timing=timed?order(sent,passages,clients[slot].stops,clients[1-slot].stops,g,authorized):undefined;
         require(authorized.size===opened.length,'replayed-plaintext');
         for(const {id} of [...inserted,...only(1-slot,11)]) require(authorized.delete(id),'unauthorized-insert');
         require(!authorized.size && !only(1-slot,11).length,'missing-insert');
@@ -113,6 +157,7 @@ export function audit(evidence,server,headers,generations) {
         require(encoded===droppedBeforePacer+submitted && submitted===sealed.length && queueDrops>=0,'encoder-gap');
         totals.push({g,slot:slot+1,encoded,droppedBeforePacer,submitted,queueDrops,sealAttempts:sealed.length+dropped.length,gateRefusals:dropped.length,
             heldAtSource,tailOnly,
+            ...(timed?{timing}:{}),
             sealed:sealed.length,unsent:rejected.length,sent:sentOnce,serverWrites,
             irregular,unreceived:pending,received:received.length,withheld:withheld.length,inserted:inserted.length,
             sealUs:percentiles(sealed),openUs:percentiles(opened)});

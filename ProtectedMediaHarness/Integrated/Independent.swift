@@ -49,6 +49,18 @@ private struct Observations {
     var sessions=[UInt32:Session]()
     var rows=Data()
     var failed=false
+    var stops=[UInt32:(UInt64,UInt64)]()
+
+    // Only timed trials use these records. A send stamp immediately
+    // follows its digest under the same lock. Stop stamps form a trailer.
+    mutating func timing(_ generation: UInt32, _ kind: UInt8, _ first: UInt64, _ last: UInt64) {
+        guard first>0, last>=first, rows.count<42*24000 else { failed=true; return }
+        rows.append(UInt8(generation))
+        rows.append(kind)
+        withUnsafeBytes(of:first.bigEndian) { rows.append(contentsOf:$0) }
+        withUnsafeBytes(of:last.bigEndian) { rows.append(contentsOf:$0) }
+        rows.append(Data(count:24))
+    }
 
     mutating func observe(_ g: UInt32,_ slot: UInt32,_ kind: UInt32,
                           _ bytes:UnsafeRawBufferPointer,_ aux:UnsafeRawBufferPointer,_ ticks:UInt64) -> Bool {
@@ -117,10 +129,23 @@ private struct Observations {
 private let ledger=Mutex(Observations())
 @_cdecl("sc_fixture_observe")
 func record(_ g: UInt32,_ slot:UInt32,_ code:UInt32,
-            _ a:UnsafeRawPointer?,_ an:Int,_ b:UnsafeRawPointer?,_ bn:Int,_ ticks:UInt64) {
+            _ a:UnsafeRawPointer?,_ an:Int,_ b:UnsafeRawPointer?,_ bn:Int,_ ticks:UInt64,
+            _ first:UInt64,_ last:UInt64) {
     ledger.withLock { state in
         if !state.observe(g,slot,code,UnsafeRawBufferPointer(start:a,count:an),
-                          UnsafeRawBufferPointer(start:b,count:bn),ticks) { state.failed=true }
+                          UnsafeRawBufferPointer(start:b,count:bn),ticks) { state.failed=true; return }
+        if code == 4 && (first != 0 || last != 0) { state.timing(g,18,first,last) }
+    }
+}
+
+// Overlapping stops can return out of order. Take the earliest entry
+// and earliest return, not the most recent teardown notification.
+@_cdecl("sc_fixture_stopped")
+func recordStop(_ g: UInt32,_ first: UInt64,_ last: UInt64) {
+    ledger.withLock { state in
+        guard (1...8).contains(g), first>0, last>=first else { state.failed=true; return }
+        let prior=state.stops[g] ?? (first,last)
+        state.stops[g]=(min(first,prior.0),min(last,prior.1))
     }
 }
 
@@ -129,7 +154,11 @@ func finishEvidence() -> Data? {
         defer { state=Observations() }
         guard !state.failed, !state.rows.isEmpty, state.sessions.values.allSatisfy({ $0.pending.isEmpty })
         else { return nil }
-        return state.rows
+        for g in state.stops.keys.sorted() {
+            guard let (first,last)=state.stops[g] else { return nil }
+            state.timing(g,19,first,last)
+        }
+        return state.failed ? nil : state.rows
     }
 }
 
