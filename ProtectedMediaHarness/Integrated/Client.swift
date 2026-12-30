@@ -14,6 +14,11 @@ private enum Stop: Error {
     case missingEvidence, preRelease, noCapture, noRender, earlyCapture, earlyRender, admission
 }
 
+#if SC_SDK_PROBES
+@_silgen_name("sc_fixture_release_ticket") private func releaseTicket() -> UInt64
+@_silgen_name("sc_fixture_permissions") private func permissions(_ ticket: UInt64) -> UInt32
+#endif
+
 #if !SC_PACKAGE
 // Only the no-device fixture can observe synthetic mixed PCM. No real audio,
 // provisioned credentials, TLS secrets or exported media material enter this process.
@@ -24,15 +29,35 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var samples: [Float] = []
         var times: [UInt64] = []
         var recording = false
+        #if SC_SDK_PROBES
+        var ticket: UInt64 = 0
+        var firstExcursion: (UInt32,UInt32)?
+        #endif
     }
     private let state = Mutex(Reading())
+    #if SC_SDK_PROBES
+    func observeRelease(_ ticket: UInt64) { state.withLock { $0.ticket = ticket } }
+    var firstExcursion: [UInt32]? {
+        state.withLock { $0.firstExcursion }.map { [$0.0,$0.1] }
+    }
+    #endif
     func audioProcessingInitialize(sampleRate: Int, channels: Int) {}
     func audioProcessingRelease() {}
     func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
         let samples = UnsafeBufferPointer(start:audioBuffer.rawBuffer(forChannel:0),count:audioBuffer.frames)
         state.withLock { value in
             value.count += 1
-            if !value.measure && samples.contains(where:{ !$0.isFinite || abs($0) > 0.005 }) { value.early += 1 }
+            if !value.measure {
+                #if SC_SDK_PROBES
+                let before = permissions(value.ticket)
+                #endif
+                if samples.contains(where:{ !$0.isFinite || abs($0) > 0.005 }) {
+                    #if SC_SDK_PROBES
+                    if value.early == 0 { value.firstExcursion = (before, permissions(value.ticket)) }
+                    #endif
+                    value.early += 1
+                }
+            }
             if value.recording && value.times.count < 1500 {
                 value.width = audioBuffer.frames
                 value.times.append(DispatchTime.now().uptimeNanoseconds / 1000)
@@ -66,6 +91,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
 #endif
 
 @main private enum Client {
+    #if SC_SDK_PROBES
+    // Keep the first excursion available even when the final silence check throws.
+    private static let capture = Probe(), render = Probe()
+    #endif
     struct Request: Decodable {
         let cmd: String
         var data: Data?
@@ -88,6 +117,10 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var end: String?
         var evidence: Int?
         var retired: [StopSample]?
+        #if SC_SDK_PROBES
+        var checkpoint: String?
+        var permissions: [UInt32]?
+        #endif
     }
     struct StopSample: Encodable {
         let generation: UInt32
@@ -117,7 +150,21 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     }
     static func main() async {
         do { try await run() }
-        catch let failure as Stop { try? emit(Reply(phase:"invalid-" + String(describing:failure))); exit(1) }
+        catch let failure as Stop {
+            let phase = "invalid-" + String(describing:failure)
+            #if SC_SDK_PROBES
+            var refusal = Reply(phase:phase)
+            switch failure {
+            case .earlyCapture: refusal.permissions = capture.firstExcursion
+            case .earlyRender: refusal.permissions = render.firstExcursion
+            default: break
+            }
+            #else
+            let refusal = Reply(phase:phase)
+            #endif
+            try? emit(refusal)
+            exit(1)
+        }
         catch { try? emit(Reply(phase:"invalid")); exit(1) }
     }
 
@@ -174,7 +221,9 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
             records:signed.records,submitted:signed.submitted,now:1_800_000_000_000,waitRemaining:50000,
             leaseRemaining:34900,observedAt:signed.observedAt)
         #if !SC_PACKAGE
+        #if !SC_SDK_PROBES
         let capture = Probe(), render = Probe()
+        #endif
         let audio = AudioManager.shared
         try audio.setEngineAvailability(.none)
         try audio.setManualRenderingMode(true)
@@ -266,6 +315,12 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     guard capture.count > 0 else { throw Stop.noCapture }
                     guard render.count > 0 else { throw Stop.noRender }
                     try checkSilence()
+                    #if SC_SDK_PROBES
+                    let ticket = releaseTicket()
+                    guard ticket != 0 else { throw Stop.missingEvidence }
+                    capture.observeRelease(ticket)
+                    render.observeRelease(ticket)
+                    #endif
                     #endif
                     event = .release(grant())
                 case "poll": event = .poll
@@ -428,7 +483,8 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 let label = String(describing:error)
                 let safe = label.utf8.count <= 18 && label.allSatisfy(\.isLetter) ? label : "sdk"
                 #if SC_SDK_PROBES
-                try emit(Reply(phase:"refused-" + safe,blocks:await call.fixtureStatus()))
+                try emit(Reply(phase:"refused-" + safe,blocks:await call.fixtureStatus(),
+                               checkpoint:await call.retirement?.checkpoint))
                 #else
                 try emit(Reply(phase:"refused-" + safe))
                 #endif

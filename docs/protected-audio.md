@@ -199,6 +199,8 @@ Each test checks which endpoint actually ran the scheduling action. It records t
 
 The instrumented simulator clients check the input and output independently. Both must have callbacks before release. Each probe checks for early non-silent samples under the same lock that starts measurement. It also checks for early samples before discarding a generation or acknowledging a clean exit. A peer can close without reaching release, so a successful close alone does not establish that it had callbacks. The packaged consumer has no PCM probes.
 
+On the SDK simulator client, the [startup observer](../ProtectedMediaHarness/Integrated/Startup.mm) reads the current capture and playout permissions immediately before and after checking the first unexpected non-silent buffer. The driver logs only categories. An unobserved boundary has no release ticket yet. Closed, capture, render and both describe the permissions at each read. A raw render callback happens upstream of the final output check. Even two reads showing both permissions leave the original silence failure in place. A setup refusal also reports a named stage from a fixed list or `other`. No ticket, sample value or participant identifier appears in these observations.
+
 Use a private SDK probe build with the iOS 27.2 runtime. The [startup check](../scripts/test-protected-startup.py) creates its own iPhone SE simulator, runs the two-process recovery case immediately after boot completion and runs it once more on the same simulator. Neither call requests microphone access. Leave the Mac free of unrelated builds and simulator runs while measuring.
 
 ```bash

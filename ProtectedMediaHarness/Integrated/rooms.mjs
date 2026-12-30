@@ -264,7 +264,22 @@ async function trial(mode,initiator,first) {
             state[i]=result.phase;
             output[i]=result;
             if(old!==result.phase && process.env.SC_TRACE) console.log('phase',i+1,cmd,result.phase);
-            if(probes && result.phase.startsWith('refused')) console.log('retirement cause',result.blocks);
+            if(probes && result.phase.startsWith('refused')) {
+                console.log('retirement cause',result.blocks);
+                if(process.env.SC_STARTUP_CHECKS==='1') {
+                    const stages=['connection','publication','peerTrack','subscription','senderSource',
+                        'initialTransport','attachment','attachmentMatch','arm','probe','activation','release'];
+                    const stage=stages.includes(result.checkpoint)?result.checkpoint:'other';
+                    console.log('startup checkpoint',i+1,stage);
+                }
+            }
+            if(probes && ['invalid-earlyCapture','invalid-earlyRender'].includes(result.phase)) {
+                const pair=result.permissions;
+                const label=['unobserved','closed',null,'capture',null,'render',null,'both'];
+                check(Array.isArray(pair) && pair.length===2 &&
+                    pair.every(v=>Number.isSafeInteger(v) && label[v]),'missing evidence');
+                console.log('startup fence',i+1,result.phase,...pair.map(v=>label[v]));
+            }
             check(!result.phase.startsWith('refused') && !result.phase.startsWith('invalid'),'refusal');
             if(cmd==='activate') check(result.sealed>=2 && result.sealed===result.submitted &&
                 result.sealed===result.sent,'unsettled probe');

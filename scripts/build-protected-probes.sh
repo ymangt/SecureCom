@@ -24,6 +24,13 @@ tls="$work/tls/$sdk"
 driver=ProtectedMediaHarness/Integrated
 dest="$testdir/module"
 mkdir -p "$dest"
+# Link the simulator-only observation wrapper instead of a second Media.o.
+fw="$work/rtc/$sdk"
+xcrun clang++ -target "$target" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+    -std=c++20 -DSC_SDK_PROBES=1 -O2 -fvisibility=hidden -Wall -Wextra -Werror -fobjc-arc \
+    -I"$work/crypto" -isystem "$work/crypto/include" -isystem "$tls/public" \
+    -F"$fw" -isystem "$fw/LiveKitWebRTC.framework/Headers" \
+    -c "$driver/Startup.mm" -o "$dest/Startup.o"
 flags=(-sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" -swift-version 6 -warnings-as-errors
        -parse-as-library -O -whole-module-optimization -module-cache-path "$testdir/modules" -DSC_SDK_PROBES -package-name client_sdk_swift
        -I SecureMedia/Native -I "$p" -F "$p" -Xcc -fmodule-map-file="$maps/LKObjCHelpers.modulemap"
@@ -40,7 +47,7 @@ xcrun --sdk "$sdk" swiftc "${flags[@]}" -enable-library-evolution -module-name S
     SecureMedia/Approval/*.swift "${others[@]}" "$dest/Probes.swift" -o "$dest/Probes.o"
 xcrun --sdk "$sdk" swiftc "${flags[@]}" -I "$dest" -Xlinker -rpath -Xlinker "$p" \
     -framework LiveKitWebRTC -framework RustLiveKitFFI "$driver/Client.swift" scripts/peer-approval-fixture.swift \
-    SecureMedia/Approval/*.swift "$dest/Probes.o" "$src/PeerTLS.o" "$src/Media.o" \
+    SecureMedia/Approval/*.swift "$dest/Probes.o" "$src/PeerTLS.o" "$dest/Startup.o" \
     "$p"/{LKObjCHelpers,LiveKit,LiveKitFFI,CLiveKitProto,LiveKitNanopb}.o \
     "$src/libsframe.a" "$tls/libssl.a" "$tls/libcrypto.a" -lc++ -o "$work/sdk-probe-client"
 echo "Built isolated simulator SDK probes."
