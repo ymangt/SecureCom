@@ -470,18 +470,25 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         let pcm = data.withUnsafeBytes { Array($0.bindMemory(to:Int16.self)) }
         let baseline = capture.count
         let deadline = ContinuousClock.now.advanced(by:.seconds(12))
-        for index in 0..<blocks {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:960) else { throw Stop.input }
-            buffer.frameLength = 960
-            let block = index/7
-            for j in 0..<960 {
-                buffer.floatChannelData![0][j] = block < 50 ? Float(pcm[block*960+j])/32768 : 0
+        // The mixer starts its player on the first capture. Prepare the
+        // complete finite reference before starting it. Each call schedules
+        // at most 9,600 of the converter's 10,240 frames at 48 kHz.
+        let buffers = try stride(from:0,to:blocks,by:10).map { first in
+            let count = min(10, blocks-first)
+            let length = AVAudioFrameCount(count*960)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:length),
+                  let channel = buffer.floatChannelData?[0] else { throw Stop.input }
+            buffer.frameLength = length
+            for offset in 0..<count {
+                let block = (first+offset)/7
+                for j in 0..<960 {
+                    channel[offset*960+j] = block < 50 ? Float(pcm[block*960+j])/32768 : 0
+                }
             }
-            AudioManager.shared.mixer.capture(appAudio:buffer)
+            return buffer
         }
-        // Queue this finite reference without depending on a producer task
-        // waking between callbacks. Still observe the entire untrimmed input
-        // and receiver streams and enforce the original wall-clock limits.
+        for buffer in buffers { AudioManager.shared.mixer.capture(appAudio:buffer) }
+        // Measure all input and output, including scheduling delays.
         var next = ContinuousClock.now
         while capture.count < baseline + 2 * blocks {
             guard ContinuousClock.now < deadline else { throw Stop.delay }
