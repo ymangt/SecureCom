@@ -97,23 +97,7 @@ def inspect(rows, endpoints):
                      "heldAtSource", "queueDrops", "sealAttempts", "gateRefusals", "submitted", "sealed",
                      "unsent", "sent", "serverWrites", "received", "inserted", "withheld", "unreceived",
                      "irregular", "unwritten")) and type(row["tailOnly"]) is bool, "packet totals")
-        timing = row.get("timing")
-        require(isinstance(timing, dict) and set(timing) == {"all", "missing", "localOverlap", "lost"},
-                "stop timing")
-        for key, field in (("all", "sent"), ("missing", "unreceived")):
-            counts = timing[key]
-            require(isinstance(counts, dict) and set(counts) == {"before", "overlap", "after"}
-                    and all(type(n) is int and n >= 0 for n in counts.values())
-                    and sum(counts.values()) == row[field], "handoff coverage")
-        require(all(n <= timing["all"][label] for label, n in timing["missing"].items())
-                and type(timing["localOverlap"]) is int
-                and 0 <= timing["localOverlap"] <= row["sent"], "handoff order")
-        lost = timing["lost"]
-        require(all(set(frame) == {"beforeNs", "afterNs"} and all(type(n) is int for n in frame.values())
-                    and frame["beforeNs"]+frame["afterNs"] <= 0 for frame in lost) and
-                timing["missing"] == dict(before=sum(f["beforeNs"] > 0 for f in lost),
-                                          overlap=sum(max(f.values()) <= 0 for f in lost),
-                                          after=sum(f["afterNs"] > 0 for f in lost)), "lost frame times")
+        reader["check_handoffs"](row)
         require(row["delivery"] == delivery(row), "delivery result")
         g, slot = row["g"], row["slot"]
         tx, rx = endpoints[slot-1], endpoints[2-slot]
@@ -126,25 +110,25 @@ def inspect(rows, endpoints):
             require([row["sealed"], row["sent"]] == tx["final"][:2] and row["received"] == rx["final"][2]
                     and row["inserted"] == rx["final"][4] and probes >= 2
                     and probes <= row["withheld"] <= probes + discarded, "final endpoint snapshot")
+        # Irregular counts frames with zero or multiple writes. An explained
+        # tail can only contain zero-write or single-write frames.
+        repeated = row["irregular"] - row["unwritten"]
+        written = row["sent"] - row["unwritten"]
         require(row["encoded"] == row["submitted"] + row["droppedBeforePacer"] and
                 row["droppedBeforePacer"] == row["heldAtSource"] + row["queueDrops"] + row["gateRefusals"] and
                 row["sealAttempts"] == row["gateRefusals"] + row["sealed"] and
                 row["submitted"] == row["sealed"] == row["sent"] + row["unsent"] and
                 row["sent"] == row["received"] + row["unreceived"] and
                 row["unwritten"] <= min(row["irregular"], row["unreceived"]) and
-                (row["irregular"] > 0 or row["sent"] == row["serverWrites"]) and
+                row["irregular"] <= row["sent"] and (row["unreceived"] or row["tailOnly"]) and
+                (row["serverWrites"] >= written+repeated if repeated else row["serverWrites"] == written) and
                 row["received"] == row["withheld"] + row["inserted"] and row["inserted"] > 0 and
                 row["withheld"] >= 2, "stop accounting")
 
 
 def describe(row):
-    """Report every missing frame in milliseconds from the other phone's stop."""
-    times = []
-    for frame in row["timing"]["lost"]:
-        before, after = frame["beforeNs"]/1e6, frame["afterNs"]/1e6
-        times.append(f"finished {before:.3f} ms before it began" if before > 0 else
-                     f"started {after:.3f} ms after it finished" if after > 0 else "overlapped it")
-    return "; ".join(times)
+    """Preserve both signed distances, including overlap and sub-ms boundaries."""
+    return "; ".join(f"beforeNs={f['beforeNs']} afterNs={f['afterNs']}" for f in row["timing"]["lost"])
 
 
 def verify(folder):
@@ -152,6 +136,11 @@ def verify(folder):
     require(set(folder.iterdir()) == {*files, folder/"results.sha256"} and
             (folder/"results.sha256").read_text() == manifest(files), "stop outputs")
     require((folder/"inputs.sha256").read_text() == inputs(folder.parent), "stop inputs")
+    read_calls(folder)
+
+
+def read_calls(folder):
+    """Reconcile call records after the input and result inventories match."""
     results = json.loads((folder/"status.json").read_text())
     require(set(results) == {log.name for *_, log in jobs(folder)}, "case list")
     totals = {arm: Counter() for arm in ARMS}
@@ -194,6 +183,11 @@ def verify(folder):
             elif status == 0:
                 require(lines[-1] == f"trials 1 {pair[0]} {pair[1]}" and
                         lines[-2].startswith("duplex "+mode+" "), "immediate completion")
+                # The immediate ledger was checked above. Read the remaining
+                # barriers, both marker generations and terminal verdict as well.
+                lines.remove(audits[0])
+                report = dict(firstUs=[], lastUs=[], maxCallbackUs=0, trials=0)
+                reader["read_trials"](report, "immediate", pair, lines[:-1], {mode})
         elif status == 0:
             require(lines.pop() == f"trials 1 {pair[0]} {pair[1]}", "controlled completion")
             report = dict(frames=Counter(), silenceIndicators=Counter(), sealUs=[], openUs=[],

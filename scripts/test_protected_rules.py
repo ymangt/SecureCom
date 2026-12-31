@@ -1,11 +1,13 @@
-"""Check the End, restart and early sound verdicts on made-up records. No simulator or service."""
+"""Check setup, End, restart and early sound on synthetic records. No simulator or service."""
 from collections import Counter
 from pathlib import Path
 import runpy
+from tempfile import TemporaryDirectory
 import unittest
 
 HERE = Path(__file__).resolve().parent
 report = runpy.run_path(str(HERE/"report-protected-matrix.py"))
+offer = runpy.run_path(str(HERE/"test-protected-offer.py"))
 stops = runpy.run_path(str(HERE/"test-protected-stops.py"))
 restart = runpy.run_path(str(HERE/"test-protected-restart.py"))
 
@@ -33,6 +35,32 @@ def call(labels=50, longest=7000, last=50_000, received=890, verdict="duplex"):
                   "    at trial (file:///rooms.mjs:1:1)", "", "Node.js v26.15.1"]
 
 
+class SetupTests(unittest.TestCase):
+    def test_refusal_needs_the_responders_checkpoint_once_after_retirement(self):
+        with TemporaryDirectory() as scratch:
+            log = Path(scratch)/"pending.log"
+            for caller, peer in (("1","2"), ("2","1")):
+                phases = [f"phase {caller} start handshake", f"phase {peer} start handshake",
+                          f"phase {caller} wire confirming", f"phase {peer} wire accepting",
+                          f"phase {caller} wire accepted", f"phase {peer} wire accepted",
+                          f"phase {caller} grant matching", f"phase {peer} grant matching",
+                          f"phase {caller} wire binding", f"phase {peer} wire tracking",
+                          f"phase {peer} wire refused-timeout"]
+                for stage in ("senderSource", "initialTransport"):
+                    checkpoint = f"startup checkpoint {peer} {stage}"
+                    def read(records):
+                        log.write_text("\n".join([*phases, *records, "Error: refusal"]))
+                        offer["verify_phases"](log, caller, "1", "pending",
+                                               lambda suffix, value: value is None, refusal_stage=stage)
+                    cause = "retirement cause 1"
+                    read([cause, checkpoint])
+                    for changed in ([cause], [checkpoint, cause], [cause, checkpoint, checkpoint],
+                                    [cause, f"startup checkpoint {caller} {stage}"],
+                                    [cause, f"startup checkpoint {peer} other"]):
+                        with self.subTest(records=changed), self.assertRaisesRegex(SystemExit, "publisher order"):
+                            read(changed)
+
+
 class ImmediateStopTests(unittest.TestCase):
     def test_limits_at_the_boundary(self):
         for before, after, expected in ((400_000, -600_000, "explained"), (400_001, -600_000, "unexplained"),
@@ -52,6 +80,40 @@ class ImmediateStopTests(unittest.TestCase):
         self.assertEqual(stops["delivery"](row(near, irregular=1, unwritten=1)), "explained")
         self.assertEqual(stops["delivery"](row(near, irregular=1)), "unexplained")
         self.assertEqual(stops["delivery"](row(irregular=1)), "unexplained")
+
+    def test_unwritten_tail_still_needs_the_other_server_writes(self):
+        callbacks = [dict(captureCallbacks=2, renderCallbacks=3)]
+        endpoints = [dict(generation=1, callbacks=callbacks, final=[5, 5, 4, 2, 2, 0]) for _ in range(2)]
+        counts = dict(before=4, overlap=1, after=0)
+        missing = dict(before=0, overlap=1, after=0)
+        record = row((-1100, -2600), irregular=1, unwritten=1)
+        record["timing"].update(all=counts, missing=missing, localOverlap=1)
+        record.update(g=1, captureCallbacks=2, renderCallbacks=3, encoded=5, droppedBeforePacer=0,
+                      heldAtSource=0, queueDrops=0, sealAttempts=5, gateRefusals=0, submitted=5, sealed=5,
+                      unsent=0, sent=5, serverWrites=4, received=4, inserted=2, withheld=2, unreceived=1,
+                      delivery="explained")
+        rows = [dict(record, slot=slot) for slot in (1, 2)]
+        stops["inspect"](rows, endpoints)
+        for writes in (0, 3, 5, 6):
+            with self.subTest(writes=writes), self.assertRaisesRegex(SystemExit, "stop accounting"):
+                stops["inspect"]([dict(rows[0], serverWrites=writes), rows[1]], endpoints)
+
+    def test_both_distances_stay_visible_even_inside_the_stop(self):
+        text = stops["describe"](row((400_000, -520_003), (-670_000, -9)))
+        for number in ("400000", "-520003", "-670000", "-9"):
+            self.assertIn(number, text)
+
+    def test_missing_times_cannot_contradict_delivery_or_move_between_categories(self):
+        timing = dict(all=dict(before=2, overlap=1, after=0), missing=dict(before=1, overlap=0, after=0),
+                      localOverlap=0, lost=[dict(beforeNs=12, afterNs=-20)])
+        entry = dict(sent=3, unreceived=1, timing=timing)
+        report["check_handoffs"](entry)
+        for change in (dict(unreceived=0), dict(timing=timing | dict(lost=[])),
+                       dict(timing=timing | dict(localOverlap=4)),
+                       dict(timing=timing | dict(missing=dict(before=0, overlap=1, after=0))),
+                       dict(timing=timing | dict(lost=[dict(beforeNs=20, afterNs=-12)]))):
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "handoff times"):
+                report["check_handoffs"](entry | change)
 
     def test_planned_coverage_matches_the_case_list(self):
         found = {arm: [0, 0] for arm in stops["ARMS"]}

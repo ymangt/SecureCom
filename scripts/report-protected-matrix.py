@@ -82,6 +82,28 @@ def inputs_for(work, group):
             *(ROOT/"scripts"/p for p in scripts), ROOT/"Backend/media.mjs", ROOT/"Backend/package-lock.json"]
 
 
+def check_handoffs(row):
+    """Reconcile both timing histograms with the ledger, including zero losses."""
+    timing = row.get("timing")
+    reason = "handoff times"
+    require(isinstance(timing, dict) and set(timing) == {"all", "missing", "localOverlap", "lost"}, reason)
+    for key, field in (("all", "sent"), ("missing", "unreceived")):
+        counts = timing[key]
+        require(isinstance(counts, dict) and set(counts) == {"before", "overlap", "after"}
+                and all(type(n) is int and n >= 0 for n in counts.values())
+                and sum(counts.values()) == row[field], reason)
+    require(all(n <= timing["all"][label] for label, n in timing["missing"].items())
+            and type(timing["localOverlap"]) is int and 0 <= timing["localOverlap"] <= row["sent"], reason)
+    lost = timing["lost"]
+    require(isinstance(lost, list) and len(lost) == row["unreceived"] and
+            all(isinstance(frame, dict) and set(frame) == {"beforeNs", "afterNs"}
+                and all(type(n) is int for n in frame.values())
+                and frame["beforeNs"]+frame["afterNs"] <= 0 for frame in lost) and
+            timing["missing"] == dict(before=sum(f["beforeNs"] > 0 for f in lost),
+                                      overlap=sum(max(f.values()) <= 0 for f in lost),
+                                      after=sum(f["afterNs"] > 0 for f in lost)), reason)
+
+
 def receipts(report, group, mode, summary):
     rows = summary["totals"]
     expected = [(g, s) for g in range(1, 3 if mode in RECOVERED else 2) for s in (1, 2)]
@@ -96,17 +118,16 @@ def receipts(report, group, mode, summary):
                 (group != "observed" or row["withheld"] >= 2), "probe coverage")
         if group == "observed":
             fields += ["sealAttempts", "heldAtSource", "queueDrops", "gateRefusals", "sealed", "unsent",
-                       "serverWrites", "withheld", "irregular", "unreceived", "captureCallbacks", "renderCallbacks"]
+                       "serverWrites", "withheld", "irregular", "unwritten", "unreceived", "captureCallbacks", "renderCallbacks"]
             require(row.get("captureCallbacks", 0) > 0 and row.get("renderCallbacks", 0) > 0, "callbacks")
             require(row["tailOnly"] is True and row["sealAttempts"] == row["gateRefusals"]+row["sealed"] and
                     row["heldAtSource"] > 0 and row["droppedBeforePacer"] ==
                     row["queueDrops"]+row["heldAtSource"]+row["gateRefusals"] and
                     row["submitted"] == row["sealed"] == row["unsent"]+row["sent"] and
                     row["sent"] == row["serverWrites"] == row["withheld"]+row["inserted"] and
-                    row["irregular"] == row["unreceived"] == 0, "frame dispositions")
-            timing = row.get("timing", {})
-            require(sum(timing.get("all", {}).values()) == row["sent"] and timing["lost"] == [] and
-                    row["delivery"] == "complete", "handoff times")
+                    row["irregular"] == row.get("unwritten") == row["unreceived"] == 0, "frame dispositions")
+            check_handoffs(row)
+            require(row["delivery"] == "complete", "handoff times")
             for field in ("sealUs", "openUs"):
                 times = row[field]
                 require(len(times) == 3 and all(type(t) is int for t in times) and 0 <= times[0] <= times[1] <= times[2], "timings")

@@ -186,12 +186,22 @@ def tests(source, group):
             _, _, raw = original.splitlines()[0].split(" ",2)
             fields = ["encoded", "received", "inserted", "slot", "g"]
             if group == "observed":
-                fields += ["queueDrops", "unreceived", "irregular", "serverWrites", "sealAttempts",
+                fields += ["queueDrops", "unreceived", "irregular", "unwritten", "serverWrites", "sealAttempts",
                            "captureCallbacks", "renderCallbacks"]
                 reject("inconsistent tail", original.replace('"tailOnly":true','"tailOnly":false',1))
                 for reason, field, value in [("missing handoff times", "timing", {}), ("allowed tail", "delivery", "explained")]:
                     result = json.loads(raw)
                     result["totals"][0][field] = value
+                    reject(reason, original.replace(raw, json.dumps(result),1), expected="handoff times")
+                for reason, key, value in [
+                    ("missing handoff marked delivered", "missing", dict(before=1, overlap=0, after=0)),
+                    ("negative handoff count", "all", dict(before=json.loads(raw)["totals"][0]["sent"]+1,
+                                                             overlap=-1, after=0)),
+                    ("invalid overlap", "localOverlap", True), ("extra overlap", "localOverlap", 10**9),
+                    ("unknown handoff category", "missing", dict(before=0, overlap=0, unknown=0)),
+                ]:
+                    result = json.loads(raw)
+                    result["totals"][0]["timing"][key] = value
                     reject(reason, original.replace(raw, json.dumps(result),1), expected="handoff times")
             else:
                 fields += ["unobservedAtClose", "ingress", "checkpoint"]
