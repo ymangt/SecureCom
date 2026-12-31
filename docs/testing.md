@@ -22,7 +22,7 @@ Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/instal
 
 The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs, public test selection and local build reuse. This job uses the standard Intel Mac runner with the pinned x64 Node archive. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
 
-The Phase 3.2 selection accounts for 338 executions. Node runs 256 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 53, including setup refusals, shutdown accounting, restart playback and early sound. The groups intentionally overlap. Count the live backend and collector checks separately.
+The Phase 3.2 selection accounts for 340 executions. Node runs 256 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 55, including setup refusals, shutdown accounting, [restart playback and elapsed time](protected-audio.md#calls-after-a-restart) and early sound. The groups intentionally overlap. Count the live backend and collector checks separately.
 
 ## Public Apple tests
 

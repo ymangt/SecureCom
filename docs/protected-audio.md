@@ -227,6 +227,21 @@ The runner deletes only the temporary simulator. It keeps the boot log, both tri
 
 The [restart test](../scripts/test-protected-restart.py) creates its own iPhone SE simulator and makes one call to turn it into a used one. It then restarts the simulator eight times, alternating between a 30-second wait and an immediate call. Each restart makes a first call and a next call. The runner refuses to start unless the Mac is on power and idle with no other simulator or build running. Once it has started, every call counts and none is repeated.
 
+Use the current [SDK probe client](../scripts/build-protected-probes.sh). For this test only, the [simulator client](../ProtectedMediaHarness/Integrated/RestartScheduling.hpp) requests the ordinary application scheduling role for itself. The controller launches the pinned local server with `/usr/sbin/taskpolicy -a` for the same reason. These command-line processes compete with iOS startup work after a restart. Both exit after each call. The app, library, WebRTC clock and simulator services stay unchanged.
+
+At the start of each synthetic feed, the manual audio thread requests interactive quality of service so that the encoder can inherit priority. The feed also depends on WebRTC's network and worker threads. The fixture temporarily raises their priority for the feed and releases both overrides on success or error. The client fails the measurement if it cannot confirm the application role, renderer setting, unique worker pair or successful cleanup. A change to WebRTC's thread names requires review.
+
+The [standalone simulator test](../ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp) checks both generations, queue inheritance, absent and duplicate workers, unrelated threads and early-exit cleanup. To run it on an existing test simulator, set `id` to that simulator’s UDID.
+
+```bash
+xcrun --sdk iphonesimulator clang++ -target arm64-apple-ios27.0-simulator -std=c++20 \
+  -DSC_SDK_PROBES=1 -Wall -Wextra -Werror ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp \
+  -o "$w/restart-scheduling-test"
+xcrun simctl spawn "$id" "$w/restart-scheduling-test"
+```
+
+Run the restart schedule separately on a quiet Mac with no simulators booted.
+
 ```bash
 python3.13 -B scripts/test-protected-restart.py --run "$w"
 # Set restart to the private restart directory printed by the runner.
@@ -236,6 +251,8 @@ python3.13 -B scripts/test-protected-restart.py --verify "$restart"
 Every waited call and every next call must meet the original playback limits. A call made at once records its playback timing as deferred to v0.6 phones, whether or not it met the limits, and is never counted as a pass. The first call on the new simulator is preparation and records its timing in the same way. Any other failure in these calls still fails the test.
 
 Use `--verify` with the exact inputs that produced the run, including the original reader scripts. When reviewing an earlier run with newer rules, verify the original input and result hashes first. Record the newer interpretation separately and keep the original manifests intact.
+
+Check the audio windows and the elapsed time separately. Counting 10 ms windows can miss a pause that affects both participants. Each `markerSpanUs` row identifies a generation and sender, then gives the elapsed microseconds from first to last detected marker at that source and its peer. The restart check requires both spans in 6.86–7.15 seconds, including on immediate calls. Their difference must equal the change from first to last delay on the next `markerLatencyUs` row. The separate checks on individual tones and delays still apply. A missing span or a slow shared clock cannot be deferred as a receiver timing issue.
 
 Only receiver timing can be deferred. A stretched label can be the sole timing miss. Require all 50 labels in the correct order and band, at least four confident windows per label, valid source and callback measurements, nonnegative delays and both directions in each generation. Check the permission readings, retirement and final counters even on a timing miss. A marker error with no measured timing miss fails. The summary keeps the receiver slots and the two signed send-minus-receive differences in sender order, including the preparation call.
 
@@ -307,6 +324,14 @@ On the original simulator build all four waited first calls and eight next calls
 One isolated 17-call run resumed manual audio at normal intervals after a missed wakeup. The 68 receiver sequences contained all 3,400 labels in order. All four waited first calls and eight next calls met the playback limits. One immediate call measured 7.24 seconds of audio against the 7.15-second limit. Timing on all four immediate calls remains deferred. Two final snapshots each had one unmatched send.
 
 Counting 10 ms audio windows excludes stalls between callbacks. On one immediate call the longest receiver sequence measured 7.12 seconds in audio windows, while the first and last detected receiver timestamps were up to 8.47 seconds apart. The source also slowed down. This fixture used a different simulator framework and cannot qualify the distributed build or establish the cause of the original sequence failure.
+
+### Simulator scheduling results
+
+On 31 December 2026 UTC the [restart check](#calls-after-a-restart) used the original distributed framework. Scheduling the renderer alone could keep the source on time while delivery still stalled. In a paired diagnostic the longest interval between sends was 73 ms at the endpoint with temporary worker overrides and 190 ms at the other endpoint. The latter direction had one stretched tone.
+
+With both endpoints using the revised fixture, all 17 calls met the original limits and the additional elapsed-time check. All 3,400 receiver labels were present in order. Receiver spans were 6.959–7.038 seconds. The maximum measured first or last delay was 92.417 ms. Final counts agreed in all 34 directions, with 14,177 sends and 14,177 receives. Ordinary cold and warm startup also passed with restart scheduling disabled.
+
+These measurements apply to this simulator run. Immediate restart timing on physical phones remains a separate check. The earlier failed calls retain their original results.
 
 ### Original Phase 1B baseline
 
