@@ -163,6 +163,8 @@ python3.13 -B scripts/test-protected-repeats.py "$w" "$FIXTURE_SIMULATOR_ID"
 python3.13 -B scripts/test-protected-repeats.py --verify "$repeats"
 ```
 
+Build the observer and use the controller from the same revision. In `markers` and `recover`, the observer requests [scheduling for each synthetic feed](#calls-after-a-restart) after release. The controller requires confirmation and increasing callback timestamps for both input and playout. An old client or controller fails this check. The direct client, ordinary SDK probes, packaged consumer and external verifier retain their existing behavior. Keep the original signal, order, timing and delivery checks in every run.
+
 The [driver](../ProtectedMediaHarness/Integrated/rooms.mjs) also accepts explicit scenario names for a narrow rerun. The [ledger](../ProtectedMediaHarness/Integrated/ledger.mjs) keeps only counts and timing summaries in its output. Its per-frame joins and marker measurements use synthetic material in memory. The production library exposes no digest stream, key observer or test source. Each matrix group fingerprints its inputs and retains private verdicts. Preserve failed runs. A later finite-input run cannot establish the fate of a packet from an earlier abrupt shutdown.
 
 The [packet checks](../ProtectedMediaHarness/Integrated/PacketTests.cpp) use the pinned WebRTC packet writer and parser. They change timestamps, sequence numbers and source identifiers across a forwarding hop, exercise retries, and verify that clear Opus closes playback. The [separate host control](../scripts/test-protected-classifier.mjs) sends known clear Opus and known SFrame to the keyless observer. A valid-looking header alone cannot establish confidentiality or integrity.
@@ -227,17 +229,19 @@ The runner deletes only the temporary simulator. It keeps the boot log, both tri
 
 The [restart test](../scripts/test-protected-restart.py) creates its own iPhone SE simulator and makes one call to turn it into a used one. It then restarts the simulator eight times, alternating between a 30-second wait and an immediate call. Each restart makes a first call and a next call. The runner refuses to start unless the Mac is on power and idle with no other simulator or build running. Once it has started, every call counts and none is repeated.
 
-Use the current [SDK probe client](../scripts/build-protected-probes.sh). For this test only, the [simulator client](../ProtectedMediaHarness/Integrated/RestartScheduling.hpp) requests the ordinary application scheduling role for itself. The controller launches the pinned local server with `/usr/sbin/taskpolicy -a` for the same reason. These command-line processes compete with iOS startup work after a restart. Both exit after each call. The app, library, WebRTC clock and simulator services stay unchanged.
+Use the current [SDK probe client](../scripts/build-protected-probes.sh). The restart client and the [independent observer](../scripts/build-observed-client.sh) both request the [ordinary application scheduling role](../ProtectedMediaHarness/Integrated/RestartScheduling.hpp) when they play a measured synthetic signal. Only the restart schedule also launches the pinned local server with `/usr/sbin/taskpolicy -a` and records the separate elapsed-time rows. Both client processes exit after each call. The app, library, WebRTC clock and simulator services stay unchanged.
 
 At the start of each synthetic feed, the manual audio thread requests interactive quality of service so that the encoder can inherit priority. The feed also depends on WebRTC's network and worker threads. The fixture temporarily raises their priority for the feed and releases both overrides on success or error. The client fails the measurement if it cannot confirm the application role, renderer setting, unique worker pair or successful cleanup. A change to WebRTC's thread names requires review.
 
-The [standalone simulator test](../ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp) checks both generations, queue inheritance, absent and duplicate workers, unrelated threads and early-exit cleanup. To run it on an existing test simulator, set `id` to that simulator’s UDID.
+The [standalone simulator test](../ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp) checks both generations through the Swift bridge, queue inheritance, absent and duplicate workers, unrelated threads and early-exit cleanup. To check both fixture builds on an existing test simulator, set `id` to that simulator’s UDID.
 
 ```bash
-xcrun --sdk iphonesimulator clang++ -target arm64-apple-ios27.0-simulator -std=c++20 \
-  -DSC_SDK_PROBES=1 -Wall -Wextra -Werror ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp \
-  -o "$w/restart-scheduling-test"
-xcrun simctl spawn "$id" "$w/restart-scheduling-test"
+for fixture in SC_SDK_PROBES SC_OBSERVER; do
+  xcrun --sdk iphonesimulator clang++ -target arm64-apple-ios27.0-simulator -std=c++20 \
+    -D"$fixture"=1 -Wall -Wextra -Werror ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp \
+    -o "$w/scheduling-$fixture" || exit 1
+  xcrun simctl spawn "$id" "$w/scheduling-$fixture" || exit 1
+done
 ```
 
 Run the restart schedule separately on a quiet Mac with no simulators booted.
