@@ -1,8 +1,8 @@
-# Eight-call development regression
+# Eight-call regression for the v0.4 audio path
 
-Use `bash scripts/test-fast.sh` after local changes. Run these eight calls for changes that affect both apps. Keep the full 40 on a release candidate or when investigating intermittent behavior. One clean example per case provides less reliability evidence than ten repetitions.
+**Historical baseline.** These scenarios expect Live and Join Audio. The current v0.5 interface stops at peer acceptance. Use the [current test guide](testing.md#choose-a-check) for v0.5 and the [Phase 3.2 record](release-v0.5.md) for protected audio results.
 
-Follow the [release setup](diagnostics.md#repeatable-release-measurements) first. Both commands use the enrolled simulator pair, local backend, microphone and visible Device Hub windows. They update the selected apps in place. Choose one command.
+The [December 23 source and setup](https://github.com/ymangt/SecureCom/blob/e0fc1c8118c1079ba4e2ec822efebd282a3f7234/docs/diagnostics.md#repeatable-release-measurements) match this campaign. Both commands update enrolled simulators in place and use the microphone, local backend and visible Device Hub windows. Choose one command. The shorter run covers each case once. Use repeated blocks for intermittent behavior.
 
 ```sh
 # Development timing baseline on the dedicated simulator pair
@@ -70,7 +70,7 @@ E has no grant. F has no rejoin, and its idle timing includes a cold launch. Bot
 
 ## Pre-v0.5 baseline from December 23, 2026
 
-**Use the fresh eight-call run for v0.5 comparisons.** The command above completed in 328.33 seconds including startup. All eight calls passed, including four verified app-switcher exits, three deliberate rejoins and one hangup while the caller was absent. All 92 acceptance checks passed. The 411 populated fields matched the prior eight calls by case, variant, label and phone. App images matched across runs. All expected internal intervals were present. Standard remains external only.
+The fresh batch took 328.33 seconds including startup. All eight calls and 92 acceptance checks passed. Four app-switcher exits led to three deliberate rejoins and one hangup while the caller was absent. The two batches used matching app images and populated the same 411 fields. Standard supplies external observations only.
 
 | Measurement | Prior eight | Fresh eight |
 | --- | ---: | ---: |
@@ -81,35 +81,14 @@ E has no grant. F has no rejoin, and its idle timing includes a cold launch. Bot
 | Post-tap queries exceeding one second | 22 / 34 | 0 / 34 |
 | Reported event drops | 0 | 0 |
 
-Four screen queries timed out during initial boot before the first dial. All 40 transitions were observed. The remaining delayed reading was the returning phone’s idle screen in F. It relaunched 1,875 ms after revocation, logged its enabled control at 3,827–3,888 ms and was observed idle at 4,416 ms. The final query took 336 ms, but the observation window was 2,318 ms wide. Keep that flag and the startup timeouts visible.
+Four screen queries timed out before dialing. All 40 transitions were observed. The delayed reading in F spanned 2,318 ms during relaunch. A separate one-button fixture also showed slow post-tap reads. The fresh boot and shorter polling gap changed together, so these batches cannot isolate their individual effects.
 
-**Diagnosis.** A separate one-button SwiftUI fixture reproduced the post-tap slowdown without SecureCom, audio or the backend. After repeated accessibility queries, two of eight post-tap reads exceeded one second even after relaunching the fixture. After restarting the same simulator, none exceeded one second in the same sequence. Both label and point taps exhibited extra post-tap latency. This isolates a simulator-session effect. The trace cannot distinguish AXe internals from CoreSimulator or iOS accessibility work. Separately, the prior 220 ms polling gap could make two ordinary reads span more than 1,500 ms on rejoin. The fresh session and shorter gap were used together in the final batch. One run cannot assign each change a share of the improvement or guarantee it will persist in a 40-call run.
-
-To reproduce the comparison, match screen observations by scenario, variant, participant and transition. Count `Delayed` on each side of each matched pair. Report missing and unmatched observations separately. Of 22 matches, two were delayed in the original visible four-call control and none in the new run. The prior eight-call run had ten delays on those same transitions.
+For comparisons, match scenario, variant, participant and transition. Count delayed, unavailable and unmatched observations separately. See [the visible Device Hub control](call-test-strategy.md#evidence-comparison).
 
 ## Earlier simulator validation on December 23, 2026
 
-**The completed batch passed all eight scenarios in 339.68 seconds** including revalidation. The earlier 40-call run took 31 minutes 42 seconds. The shorter run sampled each case once. That comparison excludes warm-up, previous attempts and investigation time.
+The earlier completed eight-call batch took 339.68 seconds, including revalidation. All applicable performance checks passed. A strict offline replay of the original 40 reports preserved their measurements and verdicts. Those same reports supplied the limits above.
 
-| Run order | Seconds | Passed checks | Populated fields | Delayed / total transitions |
-| --- | ---: | ---: | ---: | ---: |
-| C Diagnostics | 32.19 | 12 | 59 | 1 / 4 |
-| D Diagnostics | 52.51 | 12 | 71 | 1 / 7 |
-| E Diagnostics | 23.76 | 12 | 25 | 0 / 2 |
-| F Diagnostics | 48.02 | 12 | 56 | 2 / 5 |
-| B Diagnostics | 57.02 | 12 | 71 | 3 / 7 |
-| A Standard | 34.29 | 10 | 31 | 2 / 4 |
-| B Standard | 55.68 | 10 | 39 | 3 / 7 |
-| A Diagnostics | 36.05 | 12 | 59 | 2 / 4 |
+Keep earlier attempts separate. A checker initially mistook signing for room access. Three retained records passed after correction. A busy collector port stopped another setup before dialing. In two interrupted batches a packet observation straddled the pause boundary or shared its timestamp. Both remain inconclusive. None contributed a call to the completed batch.
 
-All eight passed the applicable performance checks. The private reports contained 411 populated phone fields across 260 rows, 3,392 events, zero reported drops and 441 completed screen reads with none unavailable. All four app-switcher swipes produced process exit and peer pause. Three ended with deliberate rejoin. F ended before relaunch. The instrumented pauses in D, F and B had 10, 6 and 11 flat outgoing samples respectively. A force quit still leaves the final log tail unknown on that process.
-
-**Data comparison.** The four shared cases matched the [previous visible block](call-test-strategy.md#evidence-comparison) on all 200 populated fields by case, build variant, label and phone, all 44 acceptance checks, file types, source coverage, event types and warning counts. Only six displayed measurement values were identical. C and D also matched all 59 and 71 applicable fields after reversing roles. E and F have different end conditions. The Standard binary matched the earlier block. The instrumented image changed between batches. The driver verified one consistent image per variant within this batch.
-
-**Screen timing was less precise than in the earlier block.** Ten of 22 shared transitions were delayed, up from two. Four were initial Live, two were return to Live and four were idle. In the December 21 campaign, 89 of 220 transitions were delayed, ranging from three to fourteen per four-call block. No transition was missing. Use the recorded quality labels when comparing times. This does not establish a change in app latency.
-
-**Earlier attempts are separate.** An early E checker treated signing success as room access. After correcting it, the three retained records passed offline. A setup attempt stopped before dialing because a prior isolated helper held the collector port. Two other batches stopped at a pause boundary. In B the first outgoing sample shared the millisecond of the pause. In F, a one-packet change spanned the boundary, with the earlier sample about 69 ms before the pause. Both remain inconclusive. The reader still rejects these cases. No interrupted batch contributed a call to the completed eight.
-
-The original 40 saved reports passed a separate strict offline replay with identical trial measurements and verdicts. They also passed the new limits. These are the same reports used to set the baseline. The 40 calls were not repeated live.
-
-See the [v0.5 acceptance plan](e2ee-acceptance.md) for protected-media evidence beyond the simulator baseline.
+[Original per-case timings and limitations](https://github.com/ymangt/SecureCom/blob/7169e29b776ff301341bcf339ca1558b6b18d52f/docs/expanded-campaign.md#earlier-simulator-validation-on-december-23-2026) · [v0.5 acceptance criteria](e2ee-acceptance.md)

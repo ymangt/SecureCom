@@ -1,6 +1,8 @@
 # Protected audio integration
 
-The private [SecureMedia](../SecureMedia) library connects the Phase 1A peer channel to encrypted audio in LiveKit. The [app](approval-service.md#initial-audio-authorization) uses one protected owner for approval, the TLS handshake and initial audio. Its public controls still stop at peer acceptance. The [hosted app check](testing.md#initial-protected-audio) exercises the operating system microphone path separately from the synthetic pipeline, publication and recovery tests below. Neither establishes speech quality on physical phones.
+[SecureMedia](../SecureMedia) uses the authenticated peer connection to protect audio sent through LiveKit. The [app](approval-service.md#initial-audio-authorization) keeps the microphone off at peer acceptance. Only opt-in simulator tests continue into [brief system input](testing.md#initial-protected-audio) or [sustained synthetic audio](testing.md#sustained-protected-audio).
+
+[Build a candidate](#reproduce-a-candidate) · [Test the media path](#exercise-the-boundaries) · [Verify the distribution](#simulator-measurements-for-the-selected-build) · [Results by build](release-v0.5.md)
 
 ## Where the audio goes
 
@@ -163,7 +165,7 @@ python3.13 -B scripts/test-protected-repeats.py "$w" "$FIXTURE_SIMULATOR_ID"
 python3.13 -B scripts/test-protected-repeats.py --verify "$repeats"
 ```
 
-Build the observer and use the controller from the same revision. In `markers` and `recover`, the observer requests [scheduling for each synthetic feed](#calls-after-a-restart) after release. The controller requires confirmation and increasing callback timestamps for both input and playout. An old client or controller fails this check. The direct client, ordinary SDK probes, packaged consumer and external verifier retain their existing behavior. Keep the original signal, order, timing and delivery checks in every run.
+Build the observer and use the controller from the same revision. In `markers` and `recover`, the observer requests [scheduling for each synthetic feed](#calls-after-a-restart) after release. The controller requires confirmation and increasing callback timestamps for both input and playout. An old client or controller fails this check. The direct client, ordinary SDK probes, packaged consumer and external verifier retain their existing behavior. Keep the original signal, order, timing and delivery checks in every run. See [observer playback results](release-v0.5.md#observer-playback).
 
 The [driver](../ProtectedMediaHarness/Integrated/rooms.mjs) also accepts explicit scenario names for a narrow rerun. The [ledger](../ProtectedMediaHarness/Integrated/ledger.mjs) keeps only counts and timing summaries in its output. Its per-frame joins and marker measurements use synthetic material in memory. The production library exposes no digest stream, key observer or test source. Each matrix group fingerprints its inputs and retains private verdicts. Preserve failed runs. A later finite-input run cannot establish the fate of a packet from an earlier abrupt shutdown.
 
@@ -299,81 +301,20 @@ A pass requires the command to succeed and end with `trials 1 2 2`. Look for the
 
 The fast suite checks this identifier and the [archive name](../Vendor/ProtectedApp/archive.sha256) against the [distribution manifest](../Vendor/ProtectedMedia.json). Local preparation checks the ZIP against its separate full SHA-256 and verifies the extracted inventory. Release checks compare the embedded frameworks with that distribution.
 
-This Phase 3.2 distribution supersedes the Phase 3.1 build `deecbf4ed964` and the initial microphone build `b2e7dbb52433`. The Phase 2 package was `7f92c1cb3d7c`. The [Phase 2.1 recheck](pairing.md#package-recheck) and [Phase 2.2 recheck](pairing.md#phase-22-recheck) each covered 996 scenarios, including the additional grant and replacement controls. The measurements below preserve the original Phase 1B baseline.
+Use the [verification record](release-v0.5.md#earlier-evidence-by-build) to match a measurement to the build and reader that produced it. The app, timing observer and packaged consumer run different checks.
 
 ### Phase 3.2 package and startup
 
-Two independent builds matched on 268 files, six framework slices and the archive. Only the simulator and device SecureMedia binaries changed from the earlier Phase 3.2 checkpoint. The public interface stayed the same. The package verifier rejected all 26 altered inputs.
-
-All 1,152 cases passed the five-group matrix across four caller and approval orders. The receiver recovered 3,200 markers. All 137 altered reports were rejected. The independent observer matched 11,379 sends, server writes and receives. The external observer matched 1,861. Across the 184 immediate-close snapshots in the other three groups, 20,219 seals and sends corresponded to 20,217 receives at close. Both differences occurred in direct calls. The additional 64 refusal cases and 30 repeated trials passed, including 1,200 receiver markers and 11,492 matched sends.
-
-In a separate instrumented startup comparison, four calls immediately after restarting the same SE simulator missed playback deadlines. The independent observer matched all 6,691 sends in those calls to server writes and receives. The first call on that new simulator and all five warm calls passed. These results show why the reader evaluates frame delivery and on-time playout separately. The comparison used a temporary timing observer, with no changes to app scheduling, marker limits or audio settings.
-
-With the selected SDK client, all eight immediate and warm trials on four fresh SE simulators passed. A fifth SE passed its first two calls and every warm control, but two of three calls immediately after restarting it missed playback requirements. One stretched a marker. The other identified only 198 of 200 receiver labels and exceeded the duration and latency limits. A settled 17 Pro control passed, giving 15 of 17 overall. A separate timing run also stopped once during attachment before playback measurement. Twelve shorter setup checks subsequently passed without identifying the failed binding condition.
-
-A simulator-only experiment limited the rate at which the manual renderer caught up after a scheduling delay. It eliminated rapid callback bursts but still failed three of four immediate restart trials. The original loop failed four of four in that comparison. All eight warm controls passed. The experiment is excluded from this build. Keep the original timing requirements and record fresh boot, restart and warm outcomes separately.
-
-In the final matched shutdown run, all 18 controlled cases matched 2,795 sends to writes and receives. Eight of nine immediate stops passed strict delivery. In the remaining case the server wrote the final frame and the receiver had no matching observation by close. Both clients reported retirement. Completing a local stop does not establish delivery of every frame.
-
-A separate 108-call comparison varied caller order and delayed the pause handshake. Three of 36 immediate endings in the original observer missed one final receive each. The timed observer matched all sends in 36 immediate and 36 controlled calls. One immediate call had a sealed frame with no successful send. The timed calls do not explain the three earlier differences. No delay was added to hangup and no failed delivery was reclassified.
-
-A separate 20-call synthetic comparison varied which participant paused first. All four simultaneous cases and four controlled endings matched every send. With requests staggered by 2, 8 or 24 ms, seven of twelve calls failed strict delivery. All ten unmatched sends went toward the participant asked to pause first. In five of the seven cases, the last successful send handoff began after the other participant’s gate had completed its pause operation. One handoff overlapped that operation and one finished just before it. This demonstrates an ordering that can produce an unmatched send. It cannot establish what happened to a frame in a different call.
-
-On 31 December 2026 UTC the [updated checks](#calls-after-a-restart) ran on the same distribution. The stricter reader verified the saved 1,152 matrix cases and 3,200 receiver labels and rejected 151 altered reports. All 41 stop cases passed. All 40 immediate directions delivered every sent frame.
-
-On the original simulator build all four waited first calls and eight next calls met the playback limits. One immediate call met the limits and two had timing-only misses. In the other immediate call receiver 2 detected 52 runs for 50 source labels, with two order errors and a 442.440 ms final delay. The final delay in the opposite direction was 487.502 ms. The sequence failed independently of the timing deferral. The preparation call also recorded 423 sends against 422 peer receives in one direction. The totals alone cannot explain that difference.
+The selected package supersedes the Phase 3.1 build `deecbf4ed964` and initial microphone build `b2e7dbb52433`. Two independent builds matched on 268 files, six framework slices and the archive. The package verifier rejected 26 altered inputs. See [setup, media and shutdown results](release-v0.5.md#media-and-shutdown).
 
 ### Separate simulator clock experiment
 
-One isolated 17-call run resumed manual audio at normal intervals after a missed wakeup. The 68 receiver sequences contained all 3,400 labels in order. All four waited first calls and eight next calls met the playback limits. One immediate call measured 7.24 seconds of audio against the 7.15-second limit. Timing on all four immediate calls remains deferred. Two final snapshots each had one unmatched send.
-
-Counting 10 ms audio windows excludes stalls between callbacks. On one immediate call the longest receiver sequence measured 7.12 seconds in audio windows, while the first and last detected receiver timestamps were up to 8.47 seconds apart. The source also slowed down. This fixture used a different simulator framework and cannot qualify the distributed build or establish the cause of the original sequence failure.
+A temporary framework demonstrated why elapsed time matters when both ends stall. Its results cannot qualify the distributed framework. See the [experiment and corrected measurements](release-v0.5.md#restart-timing).
 
 ### Simulator scheduling results
 
-On 31 December 2026 UTC the [restart check](#calls-after-a-restart) used the original distributed framework. Scheduling the renderer alone could keep the source on time while delivery still stalled. In a paired diagnostic the longest interval between sends was 73 ms at the endpoint with temporary worker overrides and 190 ms at the other endpoint. The latter direction had one stretched tone.
-
-With both endpoints using the revised fixture, all 17 calls met the original limits and the additional elapsed-time check. All 3,400 receiver labels were present in order. Receiver spans were 6.959–7.038 seconds. The maximum measured first or last delay was 92.417 ms. Final counts agreed in all 34 directions, with 14,177 sends and 14,177 receives. Ordinary cold and warm startup also passed with restart scheduling disabled.
-
-These measurements apply to this simulator run. Immediate restart timing on physical phones remains a separate check. The earlier failed calls retain their original results.
+The [restart schedule](#calls-after-a-restart) and [observer playback](release-v0.5.md#observer-playback) use separate selections. Keep fresh boot, immediate restart, waited restart and warm calls distinct. The [original trial notes](https://github.com/ymangt/SecureCom/blob/7169e29b776ff301341bcf339ca1558b6b18d52f/docs/protected-audio.md#phase-32-package-and-startup) preserve the earlier failures, pause comparisons and experimental limits.
 
 ### Original Phase 1B baseline
 
-The 26 December 2026 UTC run used distribution `ee1723b94363`. The five groups passed all **972 two-party scenarios** with both caller roles and both approval orders. The two endpoints ran on one isolated simulator. The direct, SDK callback and independently observed groups recovered all **3,200 receiver labels**. Relative to their input timestamps, the first labels arrived after 32.8–72.8 ms and the last after 31.1–59.5 ms. The largest recorded callback gap was 20.4 ms. These tests do not measure a physical microphone or speaker.
-
-### Controlled endings
-
-The independent verifier compares authenticated plaintext with the original compressed audio in memory. It runs only in the observed build. The packaged client uses its public API. The external server checks packet structure and counts without a media key. These two groups exercise separate calls.
-
-| Measurement | Independent verifier | Packaged client and keyless server |
-| --- | ---: | ---: |
-| Two-party scenarios | 24 | 20 |
-| Sender and generation combinations | 56 | 48 |
-| Encoded frames | 12,320 | 2,441 |
-| Dropped before pacing | 1,004 | 605 |
-| Submitted for pacing | 11,316 | 1,836 |
-| Protected sends | 11,316 | 1,836 |
-| Successful server writes of those frames | 11,316 | 1,836 |
-| Corresponding receiver observations | 11,316 | 1,836 |
-| Decoder insertions | 10,664 | 1,265 |
-| Missing protected observations at close | 0 | 0 |
-| Server silence indicators written | 130 | 141 |
-| Failed writes of server silence indicators | 0 | 0 |
-
-The observed build accounted for all 1,004 pre-pacing drops. The synthetic source held 296 callbacks, the gate refused 706, and the queue dropped two. Every sealed frame had a completed send. The receiver withheld 652 protected frames, including probes and early arrivals. Every decoder insertion in this group was traced to a successful authenticated open.
-
-The packaged client saw 571 more receive events than decoder insertions. Its external observer cannot classify every local decision. No further sends occurred after the final matched checkpoints. Server silence indicators are separate from peer SFrames.
-
-For the 56 observed sender and generation combinations, the range of per-frame medians was 8–24 µs for sealing and 7–16 µs for opening. The corresponding ranges for the 99th percentiles were 21–110 µs and 13–52 µs. The measurements include simulator instrumentation and exclude the handshake. They do not predict iPhone battery use or end-to-end call latency.
-
-### Immediate hangup
-
-The other three groups stop without waiting for delivery. They read final counters when local shutdown returns. The table includes only successful duplex cases and only the final generation of each. A protected frame can still be waiting to be sent, and a sent frame can still be in transit when the receiver stops. The last three columns sum positive differences separately for each sender. A receive surplus can include duplicate arrivals. No opposing differences cancel.
-
-| Group | Duplex cases | Seals | Sends | Receive events | Seals over sends | Sends over receives | Receives over sends |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Direct | 92 | 11,776 | 11,774 | 11,772 | 2 | 2 | 0 |
-| SDK callbacks | 4 | 3,330 | 3,330 | 3,330 | 0 | 0 | 0 |
-| Packaged | 88 | 5,293 | 5,290 | 5,288 | 3 | 2 | 0 |
-
-Across 184 such endings, five encrypted frames had no counted successful send. Four sends had no matching receiver count at close. No direction showed a surplus of receives. These snapshots cannot locate individual frames. Revocation does not wait for delivery. The historical run with 552 unmatched observations also lacks retained per-packet identifiers. Later calls cannot establish the fate of those packets.
+The [December 26 measurements](https://github.com/ymangt/SecureCom/blob/7169e29b776ff301341bcf339ca1558b6b18d52f/docs/protected-audio.md#original-phase-1b-baseline) cover distribution `ee1723b94363`, including the separate controlled and immediate endings. The [Phase 2.1](pairing.md#package-recheck) and [Phase 2.2](pairing.md#phase-22-recheck) rechecks cover `7f92c1cb3d7c`. Use those results only for the named packages.

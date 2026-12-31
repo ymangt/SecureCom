@@ -1,14 +1,12 @@
 # v0.5 audio acceptance plan
 
-**Phase 1A is complete.** The [isolated peer tests](testing.md#isolated-swift-fixtures) verified mutual authentication, encrypted control messages and directional key exports with disposable identities. OpenSSL and BoringSSL interoperated in both caller roles. Those early tests ran outside the app.
+**Current scope.** The installed app authenticates the peer and stops with audio off. Opt-in tests exercise [initial system input](testing.md#initial-protected-audio) and [sustained synthetic calls](testing.md#sustained-protected-audio). See the [verified revisions and outstanding work](release-v0.5.md). No professional security audit has been performed.
 
-**Phase 1B uses signed suite `0002`.** The [integrated library](protected-audio.md) binds SFrame keys to the Phase 1A channel and checks activation, protected audio and retirement on a local simulator pair. See the [format comparison](frame-comparison.md) and [earlier prototype](sframe-prototype.md) for the selection evidence. Keep the app, backend and real audio acceptance work below separate from this synthetic qualification. The [installed app](approval-service.md) completes peer authentication with the same package. Public controls stop before opening media. The [Phase 3.1 hosted check](testing.md#initial-protected-audio) can continue the accepted attempt through system input and local teardown. The [Phase 3.2 checks](testing.md#sustained-protected-audio) exercise sustained progress, check-ins, outages and termination using the same media package with manual input on two simulators. User-facing Live, explicit mute, automatic recovery and physical-device acceptance remain outside that evidence.
-
-Independent human review is optional. The Phase 1A evidence includes AI review, primary sources, interoperability tests and failure cases. No professional security audit has been performed. The integration and release checks below still apply.
+The [isolated peer tests](testing.md#isolated-swift-fixtures) checked interoperability between OpenSSL and BoringSSL in both caller roles. Signed suite `0002` uses that channel to derive sender keys for [SFrame](protected-audio.md). The [format comparison](frame-comparison.md) and [prototype](sframe-prototype.md) explain the selection. The checklist below also covers work beyond the current simulator milestone.
 
 ## Security follow-up
 
-Repeat the hosted [Swift and mobile checks](testing.md#swift-security-checks) on the development branch after the app changes are pushed. Test enrollment on a fresh simulator, including secure entry and rejection of keyboard extensions. Confirm that observation IDs still correlate requests without affecting authorization.
+Review the [Swift and mobile checks](testing.md#swift-security-checks) on each pull request update. Test enrollment on a fresh simulator, including secure entry and rejection of keyboard extensions. Confirm that observation IDs still correlate requests without affecting authorization.
 
 Before deployment, record decisions on the following items and the tests that support them.
 
@@ -18,9 +16,9 @@ Before deployment, record decisions on the following items and the tests that su
 | Compromised phones | On signed test phones, check system keyboard selection with a third-party keyboard installed. Evaluate server-verified App Attest for enrollment, including unsupported devices, unavailable service and replayed assertions. Document the policy for suspected jailbreaks and the limits of endpoint trust. |
 | App inspection and tampering | Retain server-side approval checks and verify that release builds exclude developer tooling and secrets. Decide whether a specific tampering risk warrants additional runtime checks. Test false positives and recovery before enforcing a block. |
 
-## Available before v0.5
+## Synthetic audio controls
 
-Run `bash scripts/test-fast.sh`. The [fixture tests](../scripts/synthetic-audio.test.mjs) exercise both directions, reduced gain, swapped sources, silence, truncated and extra samples, and losses at the beginning, middle and end. They also check that the shared [diagnostics schema](../Backend/evidence.mjs) rejects synthetic sensitive fields. Test the command-line path entirely in memory with
+Run `bash scripts/test-fast.sh`. The [fixture tests](../scripts/synthetic-audio.test.mjs) exercise both directions, reduced gain, swapped sources, silence, truncated and extra samples, and losses at the beginning, middle and end. They also check that the shared [diagnostics schema](../Backend/evidence.mjs) rejects synthetic sensitive fields. To check direction A in memory, run both commands in the same shell.
 
 ```sh
 set -o pipefail
@@ -33,7 +31,7 @@ These are fixture thresholds. Before using a codec, characterize delay, padding,
 
 The [reader 3 assertions](../scripts/assertions-v3.mjs) include an offline milestone check. Its synthetic ledger scopes both endpoints to one call, generation and pair of launch epochs. Missing, delayed or inapplicable required milestones cannot pass. A definite ordering violation fails. This is separate from optional latency measurements and delayed screen observations. Existing reports have no protected-media ledger and cannot establish an E2EE verdict. See the [isolated Swift fixtures](testing.md#isolated-swift-fixtures).
 
-## Required when v0.5 is implemented
+## Release acceptance checklist
 
 Use disposable test identities, a local service and a separate test target with the pinned SDK. Leave production audio capture and Standard Release free of test hooks. Give each row a pass, fail or inconclusive verdict. Require evidence from both directions and block release on missing proof.
 

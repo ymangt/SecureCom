@@ -1,6 +1,6 @@
 # Set up a two-simulator call
 
-> **v0.5 · Phase 3.1.** Verify each other’s phones and complete the peer handshake. The regular controls keep audio off and never ask for microphone permission. Only the [opt-in hosted check](testing.md#initial-protected-audio) exercises system input. The [automated test](testing.md#two-simulator-smoke-test) uses new temporary simulators.
+> **v0.5 · Approval and peer verification.** The regular controls keep audio off and never request microphone permission. The [paired test](testing.md#two-simulator-smoke-test) uses disposable simulators. Separate app tests exercise [brief system input](testing.md#initial-protected-audio) and [sustained synthetic audio](testing.md#sustained-protected-audio).
 
 [SecureCom](../README.md) · [Diagnostics controls](diagnostics.md#managed-workflow) · [Automated tests](testing.md)
 
@@ -10,7 +10,7 @@ Run commands from the repository root. If you already have an enrolled pair, kee
 
 Use a Mac with Xcode 27 and two iPhone simulators running iOS 27 or later. The reviewed package was built with Xcode 27.3. [Prepare the matching private archive](approval-service.md#prepare-the-app) before building the app. Install the pinned Node.js runtime locally before starting the backend or building Diagnostics. The installer verifies the archive checksum and leaves your global installation unchanged.
 
-[Check the local LiveKit build](livekit-server.md) before starting either launcher. The launcher starts the media service even though the app makes no media requests in this phase. For Terminal, set `SECURECOM_LIVEKIT_BIN` to the verified executable. Keep the services on loopback and leave TCP ports 8787 and 7880 and UDP port 7882 free.
+[Check the local LiveKit build](livekit-server.md) before starting either launcher. The launcher starts the media service even though the regular controls make no media requests. For Terminal, set `SECURECOM_LIVEKIT_BIN` to the verified executable. Keep the services on loopback and leave TCP ports 8787 and 7880 and UDP port 7882 free.
 
 ```sh
 bash scripts/install-node.sh

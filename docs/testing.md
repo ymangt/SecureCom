@@ -1,28 +1,27 @@
 # Verify SecureCom
 
-> **v0.5 · Phase 3.2.** The [app check](#two-simulator-smoke-test) exercises the public controls through peer acceptance with audio off. A separate [hosted check](#initial-protected-audio) continues the same attempt into protected audio. [Sustained calls](#sustained-protected-audio) check monitoring, expiry and shutdown with synthetic input. The [service checks](approval-service.md#reproduce-the-checks) cover HTTP, the isolated SDK consumer, Mac packaging and both enrollment profiles. Live UI, recovery and release campaign instructions still describe v0.4.
+[Phase 3.2 results](release-v0.5.md) · [Simulator setup](simulator-setup.md) · [Diagnostics](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
 
-[SecureCom](../README.md) · [Simulator setup](simulator-setup.md) · [Diagnostics runbook](diagnostics.md#managed-workflow) · [Hardware checklist](diagnostics-hardware.md)
+## Choose a check
 
-Run commands from the repository root after [installing the prerequisites](simulator-setup.md#prerequisites). Choose the check that answers your question.
+Run commands from the repository root. Start with the [pinned tools](../README.md#run-locally). The first three entries work from a public checkout. The installed-app tests also need the [private package](approval-service.md#prepare-the-app) and verified local server.
 
-| Question | Check |
-| --- | --- |
-| Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
-| Which Apple checks run here and on GitHub? | See [public Apple tests](#public-apple-tests) and [local build options](#local-build-options). |
-| Do both apps handle approval, cancellation and failure? | Run the [disposable pair](#two-simulator-smoke-test). Keep the [v0.4 campaign](expanded-campaign.md) for comparison. |
-| Can both simulator apps start protected audio and stop? | [Initial protected audio](#initial-protected-audio) |
-| Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
-| Do the backend, call model and collector handle edge cases? | [Backend and Swift tests](#backend-and-swift-tests) |
-| Do the controls fit at large text sizes? | [Accessibility checks](#accessibility-checks) |
+| Goal | Entry point | What to expect |
+| --- | --- | --- |
+| [Fast regression](#fast-functional-checks) | [`bash scripts/test-fast.sh`](../scripts/test-fast.sh) | Node and Python tests on macOS. No simulator or microphone. |
+| [Apple sign-off](#public-apple-tests) | [`bash scripts/test-local-apple.sh`](../scripts/test-local-apple.sh) | Export a clean commit, then check Mac, app, simulator capacity and native code. |
+| [One Apple suite](#public-apple-tests) | [`bash scripts/test-public-apple.sh app`](../scripts/test-public-apple.sh) | Use `app`, `mac`, `capacity` or `native`. See the isolation requirements below. |
+| [Two disposable simulators](#two-simulator-smoke-test) | [`bash scripts/test-call-attempt.sh`](../scripts/test-call-attempt.sh) | Enroll, compare, approve and end. Both microphones stay off. |
+| [Audio and shutdown](#initial-protected-audio) | [`bash scripts/test-initial-audio.sh --denied-only`](../scripts/test-initial-audio.sh) | Start with denial. System input [requires permission](#initial-protected-audio). [Sustained tests](#sustained-protected-audio) use synthetic input. |
+| [Release inputs](#release-build-checks) | [`bash scripts/node.sh scripts/release-check.mjs sources`](../scripts/release-check.mjs) | Check tracked inputs, package pins and checkout cleanliness. Verify built products separately. |
+
+For a specific issue, see [service checks](approval-service.md#reproduce-the-checks), [Swift and backend tests](#backend-and-swift-tests), [accessibility](#accessibility-checks) or [recording a call](simulator-setup.md#record-a-call). The [v0.4 campaign](expanded-campaign.md) covers the earlier Live and recovery controls.
 
 ## Fast functional checks
 
-Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [functional workflow](../.github/workflows/fast.yml) runs the same command on pull requests and pushes to `main`. It also supports a manual run. All service fixtures use disposable local data. No private SDK, enrollment store, simulator or microphone is required.
+Run `bash scripts/test-fast.sh` with the [project Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [GitHub workflow](../.github/workflows/fast.yml) runs the same command for pull requests and pushes to `main`. It uses an Intel Mac and the pinned x64 Node archive.
 
-The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs, public test selection and local build reuse. This job uses the standard Intel Mac runner with the pinned x64 Node archive. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
-
-The Phase 3.2 selection accounts for 343 executions. Node runs 256 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 58, including local Apple suite selection, setup refusals, shutdown accounting, [restart playback and elapsed time](protected-audio.md#calls-after-a-restart) and early sound. The groups intentionally overlap. Count the live backend and collector checks separately.
+The [Node runner](../scripts/run-fast.mjs) checks each file, repeats the peer tests with suite `0002` and selects only offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, protected inputs, Apple suite selection, local build reuse and media evidence rules. The runners reject missing, failed, skipped or unfinished tests and unexpected totals. Review the expected counts when changing either suite. The [verification record](release-v0.5.md#github-checks) gives the breakdown for the tested revision.
 
 ## Public Apple tests
 
@@ -55,11 +54,9 @@ The full app imports a private SecureMedia package. The paired call also require
 
 ## Local build options
 
-For ordinary changes run the focused regression and its positive control first. Aim for 30 seconds to three minutes of feedback. A change to an evidence reader can use a retained run before scheduling another call.
+Run the affected regression and its positive control first. Replay saved evidence before scheduling another call when changing a reader.
 
-Use `SC_BUILD_JOBS=3` before the build or test command to reduce compiler concurrency. The supported values are 2, 3 and 4. Unset it for the original defaults, including ten WebRTC and eight OpenSSL workers. This option can lengthen builds. Keep compilation separate from timing measurements and run paired checks serially.
-
-On one development Mac the three-worker build reduced average host CPU use from 66% to 49% for WebRTC and from 69% to 44% for OpenSSL. Elapsed times increased from 311 to 727 seconds and from 46 to 80 seconds respectively. The libraries matched byte for byte. These limits apply to compilation. Simulator provisioning can still use all available CPU.
+Use `SC_BUILD_JOBS=3` to limit compiler concurrency. Supported values are 2, 3 and 4. The full Apple runner defaults to three. Other builds use their own defaults when unset, including ten WebRTC and eight OpenSSL workers. Lower limits can lengthen builds. Run paired checks serially and keep compilation separate from timing measurements.
 
 For local iteration, reuse both verified Developer test products across runs.
 
@@ -68,11 +65,11 @@ SC_BUILD_JOBS=3 SC_REUSE_AUDIO_BUILD=1 bash scripts/test-initial-audio.sh --moni
 SC_BUILD_JOBS=3 SC_REUSE_AUDIO_BUILD=1 bash scripts/test-initial-audio.sh --monitor-startup
 ```
 
-The first matching run saves two signed product trees in the ignored `build/AudioProducts` directory. The [cache](../scripts/audio_build_cache.py) checks inputs, toolchain, SDK, build settings, test plans, file permissions and contents. A changed key requires a fresh build. A mismatched or damaged entry fails. Omit the reuse flag for a clean build, or move the affected cache entry aside while no tests are running. Reuse is disabled on CI. The runner always verifies the installed package and embedded slices, creates its own pair, enrolls it, compares identities and checks shutdown. No device, enrollment, approval or earlier call outcome is cached.
+The first matching run saves two signed products under the ignored `build/AudioProducts` directory. Reuse requires matching inputs, toolchain, SDK, settings, test plans, permissions and contents. A new key triggers a build. A damaged entry fails. Omit the flag for a clean build. Move a bad entry aside only while tests are idle.
 
-In a three-worker comparison, the fresh and reused smoke checks each included a permission denial and both caller orders. Reuse reduced CPU time in the test processes from 82 to 28 seconds and build preparation from 41 to 7 seconds. Total time fell from 180 to 172 seconds. Simulator boot and enrollment varied between runs, and host CPU usage still peaked at 100% in both.
+CI disables reuse. Each run still verifies the package and embedded slices, enrolls its own pair, compares identities and checks shutdown. Never reuse a device, enrollment, approval or verdict.
 
-Keep independent builds, package acceptance and release checks clean. Reuse verified dependency slices only when the matching inputs and tools are unchanged. Rebuild the affected slice and all consumers after a dependency, SDK or patch change. Repeat the [full sustained calls](#sustained-protected-audio) for a candidate. Their 32 minutes of call time exclude provisioning, enrollment and shutdown.
+Keep package acceptance and release builds clean. Rebuild affected dependency slices and consumers after changing the dependencies, SDK or patches. Repeat the full sustained calls for a candidate. Allow 32 minutes of call time plus provisioning, enrollment and shutdown. See [measured build trade-offs](https://github.com/ymangt/SecureCom/blob/7169e29b776ff301341bcf339ca1558b6b18d52f/docs/testing.md#local-build-options).
 
 ## Swift security checks
 
@@ -103,7 +100,7 @@ bash scripts/node.sh --test scripts/phone-readiness.test.mjs
 bash scripts/node.sh --test --test-name-pattern='^phone (profile binds|HTTPS limits|cleanup requests|restart preserves|collection and private|veto after)|^partial removal|^absent participants|^failed deletion|^slow cleanup|^shutdown expedites|^room cleanup can finish|^an unavailable backend|^backend controls reject|^standard launch uses no' Backend/test.mjs DiagnosticsCollector/test.mjs
 ```
 
-The cutoff check verifies the request sent to a simulated provider. The restart check models a fresh service instance reading the same disposable enrollment store while the old room remains in the provider fixture. Neither check establishes actual provider enforcement, crash behavior on a deployed service or audible shutdown. Leave hardware rows **Not Tested** until a signed run. Keep the full release regression and paired performance campaign in Group H. Include the blank `docs/phone-results.csv` and its consistency test when reviewing release inputs. Rerun the offline worksheet check on the clean candidate. Keep filled copies outside Git.
+The cutoff and restart checks use a simulated provider. Hardware rows stay **Not Tested** until a signed run. The [worksheet test](../scripts/phone-readiness.test.mjs) requires a blank [results template](phone-results.csv) that matches the checklist. Run it on the clean release candidate. Keep filled copies outside Git.
 
 ## Two-simulator smoke test
 
@@ -215,11 +212,11 @@ Measure the call from the first observed progress, even if writing its record wa
 
 Use `--legacy-combined-stop` after `scripts/monitor-audio.mjs` only when replaying earlier combined shutdown evidence. It cannot distinguish the local and remote delays. New runs always require separate observations.
 
-Keep retirement counts separate from acoustic evidence. A render callback measures engine activity. It cannot establish that someone heard a particular frame. These hosted runs make no claim about user-interface presentation, physical devices or network switching.
+A render callback measures engine activity. These tests cannot establish audible playback, user-interface behavior, physical-device performance or network switching.
 
 ## Release build checks
 
-From the Git root, run these checks without launching an app, starting a call or changing a simulator enrollment. The first two commands are for setup. The installer checks the pinned macOS archive and keeps Node under `build/Toolchain`. Keep that directory available to the local Mac app.
+Use a clean checkout for final verification. Set `archive` to the [verified archive](approval-service.md#prepare-the-app) before running the commands below from the repository root. They build the products without launching a call or changing enrollment. Keep `build/Toolchain` available to Mac Diagnostics.
 
 ```sh
 bash scripts/install-node.sh
@@ -271,7 +268,7 @@ python3 -B scripts/test_release_regression.py
 bash scripts/test-fast.sh
 ```
 
-For Group H use the [paired release driver](diagnostics.md#repeatable-release-measurements) on the verified candidate. Check both scenarios and both release variants. Keep performance measurements even if a trial fails security acceptance. Investigate inconclusive checks before accepting a replacement batch.
+The [paired release driver](diagnostics.md#repeatable-release-measurements) describes v0.4. For that campaign check both scenarios and both release variants, retain performance measurements even after a security failure and investigate inconclusive checks before accepting a replacement batch. Apply the [v0.5 acceptance checklist](e2ee-acceptance.md#release-acceptance-checklist) to the protected path.
 
 ## Backend and Swift tests
 
@@ -361,35 +358,10 @@ xcodebuild -project SecureCom.xcodeproj -scheme SecureComChecks -destination "id
 
 ## Verification record
 
-The current pass conditions are in the [two-simulator check](#two-simulator-smoke-test). The results below describe earlier versions with media enabled.
-
-### After the nine performance changes
-
-These results cover the code in `1971d97`. Skips are listed separately from passes.
-
-| Check | Passed | Skipped | Failed |
-| --- | ---: | ---: | ---: |
-| Node backend and collector, including service checks | 31 | 0 | 0 |
-| iOS call model and unit tests | 50 | 1 | 0 |
-| Mac controller, including local report validation | 12 | 4 | 0 |
-
-The skipped iOS case requires the private benchmark collector. The four skipped Mac cases require separate opt-in environments for recovery, simulator services or UI automation.
-
-[Tests 0007–0009](diagnostics-performance-followup.md) repeated the scenarios from 0004–0006 through Diagnostics. The harness used the Mac session’s start, stop and collection paths with UI automation on the simulators. These measurements are separate from the standalone smoke test above.
-
-The [iPhone screenshots in the README](../README.md) came from a separate Release call between two iPhone 17 Pro Max simulators on iOS 27.2. Mark called and hung up. John’s screen showed a locked room, then **Live** with his microphone on and audio arriving, then revoked access. The Release screens omit the Logs button, Recent Activity and the packet counter. LiveKit reported zero rooms, participants and active microphones after cleanup.
-
-### Last tested baseline
-
-This is the historical `v0.3.0-pre-observability` checkpoint. The accessibility and Release results below apply to that build.
-
-At [`86c43c3`](https://github.com/ymangt/SecureCom/commit/86c43c33727f0a279c983583651f2636e97e3af3), the simulator pair was an iPhone 18 Pro and an iPhone SE (3rd generation) on iOS 27.2. Earlier checks also used the iPhone 18 Pro Max.
-
-| Check | Observed result |
+| Revision | Evidence |
 | --- | --- |
-| Swift and backend tests | 42 Swift tests passed on each of three runs. All 10 backend tests passed. |
-| Accessibility | Both UI tests passed on the SE. They covered contrast, clipping, tap targets and maximum text size in portrait and landscape. |
-| Debug call | Incoming packet counts advanced on both simulators. Both screens showed revocation after hang-up. |
-| Release call | Both devices reported receiving audio. LiveKit counted two active microphone tracks during the call and zero rooms, participants and active microphones after hang-up. Debug controls were absent. |
+| [v0.5 development](release-v0.5.md) | Public automation, local Apple checks, installed apps, synthetic audio, failures and limits by build. |
+| [v0.4.0](release-v0.4.md) | Clean builds, targeted calls and the separate 40-call campaign. See the [measurements](diagnostics-performance-followup.md) and [collector experiments](diagnostics-experiments.md). |
+| [v0.3 and early diagnostics](https://github.com/ymangt/SecureCom/blob/v0.4.0/docs/testing.md#verification-record) | Historical automation, accessibility, call and screenshot evidence on the named revisions. |
 
-See the [diagnostics experiments](diagnostics-experiments.md) for separate collection checks. Signed builds, hardware-backed signing and audible speech on physical iPhones still require [device validation](diagnostics-hardware.md).
+Use [the current paired procedure](#two-simulator-smoke-test) for the approval-only interface. A successful v0.4 Live or rejoin test gives no evidence about the protected v0.5 audio path.
