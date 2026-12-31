@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+  SC_BUILD_JOBS: '3'
+
 # Same-repository heads already run on push. Forks get public inputs only.
 # Never coalesce a manual verification or cancel an in-flight main check.
 concurrency:
@@ -18,23 +22,20 @@ concurrency:
 jobs:
   public:
     if: github.event.repository.visibility == 'public' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
-    name: Public Apple / ${{ matrix.suite }}
+    name: Public Apple / mac and native
     runs-on: xcode-27
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        suite: [mac, app, native]
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
-      SC_BUILD_JOBS: '3'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           persist-credentials: false
+      - name: Check build policy and Mac Diagnostics
+        run: bash scripts/test-public-apple.sh mac
+      # Share one allocation. Still collect native results if a Mac check fails.
       - name: Prepare pinned Node and native test tools
-        if: matrix.suite == 'native'
+        id: native_tools
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           if ! command -v python3.13 >/dev/null; then
             for bin in "$RUNNER_TOOL_CACHE"/Python/3.13.*/arm64/bin; do
@@ -43,8 +44,22 @@ jobs:
           fi
           bash scripts/install-node.sh
           bash scripts/node.sh npm ci --prefix Backend --ignore-scripts --no-audit --no-fund
-      - name: Run selected public checks
-        run: bash scripts/test-public-apple.sh ${{ matrix.suite }}
+      - name: Run native and interoperability checks
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' }}
+        run: bash scripts/test-public-apple.sh native
+
+  # Run both configurations locally before sign-off. Manual comparisons use
+  # a separate machine so the app has its own clean simulator environment.
+  simulator:
+    if: github.event.repository.visibility == 'public' && github.event_name == 'workflow_dispatch'
+    name: Public Apple / app
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run public app checks in Debug and Release
+        run: bash scripts/test-public-apple.sh app
       - name: Measure paired simulator capacity after single-device tests
-        if: matrix.suite == 'app'
         run: bash scripts/test-public-apple.sh capacity

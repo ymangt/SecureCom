@@ -9,7 +9,7 @@ Run commands from the repository root after [installing the prerequisites](simul
 | Question | Check |
 | --- | --- |
 | Did a change break a local check? | Run `bash scripts/test-fast.sh` without a simulator. |
-| Which checks can run on GitHub? | See [public Apple tests](#public-apple-tests) and [local build options](#local-build-options). |
+| Which Apple checks run here and on GitHub? | See [public Apple tests](#public-apple-tests) and [local build options](#local-build-options). |
 | Do both apps handle approval, cancellation and failure? | Run the [disposable pair](#two-simulator-smoke-test). Keep the [v0.4 campaign](expanded-campaign.md) for comparison. |
 | Can both simulator apps start protected audio and stop? | [Initial protected audio](#initial-protected-audio) |
 | Which operation delayed a particular call? | [Record a Diagnostics test](simulator-setup.md#record-a-call) |
@@ -26,9 +26,20 @@ The Phase 3.2 selection accounts for 340 executions. Node runs 256 tests in the 
 
 ## Public Apple tests
 
-The [Apple workflow](../.github/workflows/apple.yml) uses standard [GitHub-hosted Macs](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) and the [Xcode 27 image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). It checks Xcode 27.3 build 27C47, reports machine capacity and creates only the iOS 27.2 simulators needed for that job. Branch pushes cover same-repository PR heads. Fork PRs use public inputs. Manual runs are available. The existing fast, dependency and CodeQL checks remain separate.
+**On GitHub**, the [Apple workflow](../.github/workflows/apple.yml) runs build policy, Mac Diagnostics and native checks on one [hosted Mac](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Sharing one machine avoids separate waits for each suite. A Mac test failure still fails the job. Native checks can continue if checkout and tool preparation succeeded. Branch pushes cover same-repository PR heads. Fork PRs use public inputs. Fast, dependency and CodeQL checks stay separate.
 
-Reproduce the jobs on an Apple silicon Mac in a clean checkout. Install the pinned Node runtime and locked backend dependencies before the native job. It also needs Python 3.13, GnuPG and CMake. The native scripts use fixed output paths, so run them in a separate checkout from any ongoing packaging or calls.
+**On the development Mac**, run the following checks after changing the app, its tests or simulator setup and before signing off a phase or release. Use the candidate revision in a clean checkout, with Xcode 27.3 build 27C47 and iOS 27.2. Run the commands in order, without competing simulator work.
+
+```bash
+bash scripts/test-public-apple.sh app &&
+  bash scripts/test-public-apple.sh capacity
+```
+
+Require all 45 tests in each configuration and confirmed cleanup. Record the revision, both results and the separate capacity outcome in the review. A green GitHub run alone cannot establish these results. The local command prints the private log directory, including the configuration log if Xcode fails. Keep earlier failures visible even when the local checks pass.
+
+For a hosted comparison, a manual Apple run adds the app and capacity steps on a separate [Xcode 27 runner](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). GitHub [enables manual runs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch) once the workflow is on the default branch.
+
+If a hosted runner never starts, record that separately from a build or test failure. Reproduce the affected selection on Apple silicon. Install the pinned Node runtime and locked backend dependencies before the native job. It also needs Python 3.13, GnuPG and CMake. The native scripts use fixed output paths, so run them in a separate checkout from any ongoing packaging or calls.
 
 | Command | Required result |
 | --- | --- |
