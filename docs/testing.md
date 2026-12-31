@@ -22,7 +22,7 @@ Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/instal
 
 The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs, public test selection and local build reuse. This job uses the standard Intel Mac runner with the pinned x64 Node archive. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
 
-The Phase 3.2 selection accounts for 307 executions. Node runs 246 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 32. The groups intentionally overlap. Count the live backend and collector checks separately.
+The Phase 3.2 selection accounts for 338 executions. Node runs 256 tests in the main group, 15 in the alternate profile and 14 offline collector cases. Python runs 53, including setup refusals, shutdown accounting, restart playback and early sound. The groups intentionally overlap. Count the live backend and collector checks separately.
 
 ## Public Apple tests
 
@@ -194,6 +194,8 @@ run=build/AudioSetup.XXXXXXXX
 bash scripts/node.sh scripts/verify-initial-audio.mjs "$run"/denied-*
 bash scripts/node.sh scripts/monitor-audio.mjs "$run"/{minute,faults,soak}-*
 ```
+
+Both installed-app readers compare each phone’s final receives with the other phone’s final sends. A surplus fails even if the earlier progress samples looked consistent or opposite differences cancel in the total. Record unmatched sends separately. These untimed counters cannot establish when or why a frame went missing.
 
 Each monitored endpoint reports when its test loop left the call, when it first saw a retired local engine, when the service reported the call ended and when cleanup was clear. The test samples all three conditions every 10 ms under one ten-second limit. The local engine can finish before or after the service reply. These observations include scheduling delay. They cannot establish the precise instant the hardware stopped. Each call still requires the provider's independent closure check.
 

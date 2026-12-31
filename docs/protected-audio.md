@@ -169,7 +169,7 @@ The [packet checks](../ProtectedMediaHarness/Integrated/PacketTests.cpp) use the
 
 The manual audio tests check the original [calibrated marker criteria](sframe-prototype.md) at both the input and the receiver. The [simulator fixture](../ProtectedMediaHarness/Integrated/Client.swift) prepares the complete synthetic reference before the first mixer submission starts the player. Each submission holds up to ten 20 ms blocks, at most 9,600 frames at 48 kHz. That fits the pinned mixer converter and reduces the risk of running out of queued input during a scheduling pause. The reference, trailing silence, ten-millisecond callback measurements and elapsed-time limits stay the same.
 
-Each direction must recover all 50 ordered labels in the correct band, with 4–19 confident 10 ms windows per label and a total of 6.86–7.15 seconds. First and last marker delays must each be between zero and 250 ms on the shared simulator clock. A single stretched label can fail even when the total duration passes. A failed sequence still fails the run after both clients return their evidence.
+Each direction must recover all 50 ordered labels in the correct band, with 4–19 confident 10 ms windows per label and a total of 6.86–7.15 seconds. First and last marker delays must each be between zero and 250 ms on the shared simulator clock. A single stretched label can fail even when the total duration passes. Check each generation separately. A count, order or band error fails even if there is also a [restart timing miss](#calls-after-a-restart).
 
 The [conformance fixture](../ProtectedMediaHarness/ProtectedVectors.cpp) links each build’s actual SFrame and OpenSSL static libraries. It reads 289 header examples and the [suite 5 example](https://www.rfc-editor.org/rfc/rfc9605.html#appendix-C.3) from a pinned public test file. It checks both directions, disabled suites, key replacement, metadata and tags. The example’s extended key ID and metadata are confined to this fixture. The call profile uses only IDs 1 and 2 with no external metadata.
 
@@ -189,7 +189,7 @@ Each immediate stop reports two results. Stopped always has to pass. Both phones
 | Explained tail | Only the last frames are missing. Each finished sending no more than 0.4 ms before the peer's stop began and started no later than 20 ms after it finished. Add any gap the test planned between the two stops to the second limit. | Allowed and recorded as missing |
 | Unexplained | Anything else, including a gap before a later received frame or a missing timestamp. | Fail |
 
-The first limit is the longest send to receive time measured on a settled simulator. The second is one audio frame. The [stop suite](../scripts/test-protected-stops.py) applies both limits again to the recorded times and prints the actual time for every missing frame. Controlled endings must deliver every frame. Direct, packaged and SDK clients have no such clocks in the matrix, so a missing receive at their close is a record only. A receive count above the peer's sends fails. Seven matrix scenarios that differed at close also run on the observer client, which has the clocks.
+The first limit is the longest send to receive time measured on a settled simulator. The second is one audio frame. The [stop suite](../scripts/test-protected-stops.py) rechecks both limits and reports both signed distances in nanoseconds for every missing frame. Even when the server wrote no copy of a missing frame, the write count for all other frames must reconcile. A repeated write cannot explain a tail. Controlled endings must deliver every frame. Direct, packaged and SDK clients have no such clocks in the matrix, so a missing receive at their close is a record only. A receive count above the peer's sends fails. Seven matrix scenarios that differed at close also run on the observer client, which has the clocks.
 
 [Native tests](../ProtectedMediaHarness/Integrated/GateTests.cpp) exercise key absence, deliberate clear Opus, replay, reordering, source binding, lifetime, counter exhaustion, stale workers, in-flight handoffs and the real-time fence. Sanitizers cover the host gate, harness and Cisco sources. The OpenSSL archive and full RTC application are outside that sanitizer claim. These checks complement the [acceptance plan](e2ee-acceptance.md) and [earlier synthetic measurements](sframe-prototype.md). They do not establish real microphone, speaker, route-change or physical interruption behavior.
 
@@ -205,7 +205,7 @@ The [publisher ordering check](../scripts/test-protected-offer.py) above copies 
 - Send the offer but keep reporting the initial identifier as unavailable. Record that an identifier did arrive underneath the fixture. Require the original subscription timeout and confirmed shutdown.
 - Keep the offer back. The pinned server sends a participant update that no longer matches the binding. Require the watcher to retire the gate and the endpoint to stop before probes.
 
-Each test checks which endpoint actually ran the scheduling action. It records the exit code and checks the steps on each phone independently. Both phones must accept and enter setup in order. A successful run needs both probe and receipt sequences, release and a clean close. A refusal needs exactly one matching retirement cause. A launch error or another refusal cannot satisfy the requested outcome. The fixture uses manual rendering only. Its changes stay out of the distributed SDK.
+Each test checks which endpoint actually ran the scheduling action. It records the exit code and checks the steps on each phone independently. Both phones must accept and enter setup in order. A successful run needs both probe and receipt sequences, release and a clean close. A refusal needs exactly one matching retirement cause, then the [expected checkpoint](#replay-startup-checks-offline) before the terminal error. A launch error or another refusal cannot satisfy the requested outcome. The fixture uses manual rendering only. Its changes stay out of the distributed SDK.
 
 ### First boot and next call
 
@@ -235,6 +235,10 @@ python3.13 -B scripts/test-protected-restart.py --verify "$restart"
 
 Every waited call and every next call must meet the original playback limits. A call made at once records its playback timing as deferred to v0.6 phones, whether or not it met the limits, and is never counted as a pass. The first call on the new simulator is preparation and records its timing in the same way. Any other failure in these calls still fails the test.
 
+Use `--verify` with the exact inputs that produced the run, including the original reader scripts. When reviewing an earlier run with newer rules, verify the original input and result hashes first. Record the newer interpretation separately and keep the original manifests intact.
+
+Only receiver timing can be deferred. A stretched label can be the sole timing miss. Require all 50 labels in the correct order and band, at least four confident windows per label, valid source and callback measurements, nonnegative delays and both directions in each generation. Check the permission readings, retirement and final counters even on a timing miss. A marker error with no measured timing miss fails. The summary keeps the receiver slots and the two signed send-minus-receive differences in sender order, including the preparation call.
+
 ### Replay startup checks offline
 
 Keep the successful startup pair and the three setup directories from the same build. Set `offer`, `publication` and `transport` to the result directories printed by the corresponding commands.
@@ -242,6 +246,8 @@ Keep the successful startup pair and the three setup directories from the same b
 ```bash
 python3.13 -B scripts/test-protected-startup-evidence.py "$startup" "$offer" "$publication" "$transport"
 ```
+
+Each scheduled refusal must show a single checkpoint for the responding endpoint after its retirement cause. A pending or withheld sender offer reports `senderSource`. An initial transport timeout or failure reports `initialTransport`. Successful schedules have no refusal checkpoint.
 
 The [replay test](../scripts/test-protected-startup-evidence.py) rechecks the originals before and after changing temporary copies. It checks for a failed first call hidden by a successful next call, altered timing or roles, missing receipts, conflicting shutdown results and progress attributed to the wrong phone. It needs no simulator, microphone or service. Use a new publisher run if your old records lack exit codes.
 
@@ -292,7 +298,15 @@ A separate 108-call comparison varied caller order and delayed the pause handsha
 
 A separate 20-call synthetic comparison varied which participant paused first. All four simultaneous cases and four controlled endings matched every send. With requests staggered by 2, 8 or 24 ms, seven of twelve calls failed strict delivery. All ten unmatched sends went toward the participant asked to pause first. In five of the seven cases, the last successful send handoff began after the other participant’s gate had completed its pause operation. One handoff overlapped that operation and one finished just before it. This demonstrates an ordering that can produce an unmatched send. It cannot establish what happened to a frame in a different call.
 
-On 31 December 2026 UTC the [updated checks](#calls-after-a-restart) ran on the same distribution. All 1,152 matrix cases passed with 3,200 receiver markers, and all 145 altered reports were rejected. The stop suite passed all 41 cases, and all 40 immediate directions delivered every frame. In the restart test, all four calls that waited 30 seconds and all eight next calls met the playback limits. Three of the four calls made at once missed them. Those stay deferred to v0.6 phones.
+On 31 December 2026 UTC the [updated checks](#calls-after-a-restart) ran on the same distribution. The stricter reader verified the saved 1,152 matrix cases and 3,200 receiver labels and rejected 151 altered reports. All 41 stop cases passed. All 40 immediate directions delivered every sent frame.
+
+On the original simulator build all four waited first calls and eight next calls met the playback limits. One immediate call met the limits and two had timing-only misses. In the other immediate call receiver 2 detected 52 runs for 50 source labels, with two order errors and a 442.440 ms final delay. The final delay in the opposite direction was 487.502 ms. The sequence failed independently of the timing deferral. The preparation call also recorded 423 sends against 422 peer receives in one direction. The totals alone cannot explain that difference.
+
+### Separate simulator clock experiment
+
+One isolated 17-call run resumed manual audio at normal intervals after a missed wakeup. The 68 receiver sequences contained all 3,400 labels in order. All four waited first calls and eight next calls met the playback limits. One immediate call measured 7.24 seconds of audio against the 7.15-second limit. Timing on all four immediate calls remains deferred. Two final snapshots each had one unmatched send.
+
+Counting 10 ms audio windows excludes stalls between callbacks. On one immediate call the longest receiver sequence measured 7.12 seconds in audio windows, while the first and last detected receiver timestamps were up to 8.47 seconds apart. The source also slowed down. This fixture used a different simulator framework and cannot qualify the distributed build or establish the cause of the original sequence failure.
 
 ### Original Phase 1B baseline
 
