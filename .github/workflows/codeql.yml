@@ -2,7 +2,7 @@ name: CodeQL for SecureCom
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   schedule:
     - cron: '41 7 * * 1'
@@ -21,8 +21,8 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # A branch with an open PR triggers both events. Limit simultaneous Mac requests.
-      max-parallel: 1
+      # Let Debug and Release start independently when two Macs are available.
+      max-parallel: 2
       matrix:
         configuration: [release, debug]
     env:

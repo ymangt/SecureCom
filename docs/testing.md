@@ -18,7 +18,7 @@ Run commands from the repository root after [installing the prerequisites](simul
 
 ## Fast functional checks
 
-Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [functional workflow](../.github/workflows/fast.yml) runs the same command on branch pushes and pull requests. It also supports a manual run. All service fixtures use disposable local data. No private SDK, enrollment store, simulator or microphone is required.
+Run `bash scripts/test-fast.sh` with the [pinned Node runtime](../scripts/install-node.sh), locked backend dependencies and Python 3. The [functional workflow](../.github/workflows/fast.yml) runs the same command on pull requests and pushes to `main`. It also supports a manual run. All service fixtures use disposable local data. No private SDK, enrollment store, simulator or microphone is required.
 
 The [Node runner](../scripts/run-fast.mjs) checks each file and group separately. It runs the main group, repeats the peer checks with suite `0002` and selects only the offline collector tests. The [Python runner](../scripts/run-fast.py) checks the release driver, package references, pinned inputs, public test selection and local build reuse. This job uses the standard Intel Mac runner with the pinned x64 Node archive. Missing tests, unexpected counts, failures, cancellations, skips and unfinished tests fail the run. When intentionally changing the suite, review its expected counts in the corresponding runner. Keep the [private binary checks](#release-build-checks) and paired runs separate.
 
@@ -38,7 +38,9 @@ For a focused check of a commit, append `app` (both configurations followed by c
 
 Record the revision, each result and confirmed simulator cleanup in the review. A green GitHub run alone cannot establish these results. Preserve failures and distinguish a runner that never started from a build or test failure.
 
-**On GitHub**, fast tests, CodeQL, mobile and dependency scans still run automatically. The [Xcode 27 workflow](../.github/workflows/apple.yml) is an optional manual comparison because hosted capacity has been unreliable. Choose `all`, `mac-native` or `app`. GitHub [enables manual runs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch) once the workflow is on the default branch.
+**On GitHub**, the fast tests, [Swift CodeQL](../.github/workflows/codeql.yml) and [mobile and dependency scans](../.github/workflows/security.yml) run once per pull request update, including drafts, and on pushes to `main`. On a development branch, open a draft pull request to get these checks automatically. GitHub manages JavaScript, TypeScript and Python CodeQL separately.
+
+The [Xcode 27 workflow](../.github/workflows/apple.yml) is an optional manual comparison because hosted capacity has been unreliable. Choose `all`, `mac-native` or `app`. GitHub [enables manual runs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatch) once the workflow is on the default branch.
 
 | Command | Required result |
 | --- | --- |
@@ -78,7 +80,7 @@ The [Swift workflow](../.github/workflows/codeql.yml) runs Debug and Standard Re
 
 GitHub [requires an older toolchain for traced Swift builds](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/). The Swift analysis jobs use macOS 26 and Xcode 26.5. The project still builds with Xcode 27 and targets iOS 27. To check compilation locally, run `bash .github/codeql/build-swift.sh debug` and then `bash .github/codeql/build-swift.sh release`. Both commands use temporary build directories. GitHub runs the queries.
 
-Each workflow runs one Mac job at a time. The [analysis build](../.github/codeql/build-swift.sh) resolves the independent SDK host’s pinned dependencies and prepares the overlay in a temporary copy. During tracing, it compiles the first-party SecureMedia module, then the app that imports it. This checks source coverage. The iOS 27 build and [embedded product checks](#release-build-checks) separately verify the actual private binaries.
+Debug and Release can run in parallel when GitHub has two Macs available. The [analysis build](../.github/codeql/build-swift.sh) resolves the independent SDK host’s pinned dependencies and prepares the overlay in a temporary copy. During tracing, it compiles the first-party SecureMedia module, then the app that imports it. This checks source coverage. The iOS 27 build and [embedded product checks](#release-build-checks) separately verify the actual private binaries.
 
 While GitHub default setup handles JavaScript, TypeScript and Python, read the Swift results in Actions. GitHub [rejects custom CodeQL uploads under default setup](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/troubleshoot-sarif-uploads/default-setup-enabled). A branch check cannot clear an earlier failed configuration on `main`. For a future repository-wide migration, first land the workflow on the default branch, then switch off default setup and set the repository variable `SECURECOM_ADVANCED_CODEQL=true` together. Run the workflow on `main`, verify both Swift categories, JavaScript/TypeScript, Python and Actions, and only then review stale configurations. If migration fails, unset the variable and restore default setup.
 

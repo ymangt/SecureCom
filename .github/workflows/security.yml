@@ -2,7 +2,7 @@ name: Mobile and dependency security
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   schedule:
     - cron: '23 7 * * 1'
