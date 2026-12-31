@@ -220,7 +220,8 @@ def verify_transport(log, initiator, first, action):
         if not elapsed.isdecimal() or not lower <= int(elapsed) < 6_000_000:
             raise SystemExit("Unexpected initial transport duration")
     verify_phases(log, initiator, first, "delayed" if delayed else "failed" if failed else "pending",
-                  lambda suffix, value: value is None and not log.with_suffix(suffix).exists())
+                  lambda suffix, value: value is None and not log.with_suffix(suffix).exists(),
+                  refusal_stage="initialTransport")
 
 
 def verify_publication(log, initiator, first, action):
@@ -239,7 +240,7 @@ def verify_publication(log, initiator, first, action):
             or any(log.with_suffix(ext).exists() or log.with_suffix(ext).is_symlink()
                    for ext in (".identifier", ".retirement"))):
         raise SystemExit("Publication did not complete as scheduled")
-    verify_phases(log, initiator, first, "delayed", None)
+    verify_phases(log, initiator, first, "delayed", None, refusal_stage=None)
 
 
 def verify(log, initiator, first, action):
@@ -265,10 +266,10 @@ def verify(log, initiator, first, action):
     error = "Unexpected publisher order result in "+str(log)
     if log.is_symlink() or not log.is_file() or not matches(".exit", "0\n" if action == "delayed" else "1\n"):
         raise SystemExit(error)
-    verify_phases(log, initiator, first, action, matches)
+    verify_phases(log, initiator, first, action, matches, refusal_stage="senderSource")
 
 
-def verify_phases(log, initiator, first, action, matches):
+def verify_phases(log, initiator, first, action, matches, *, refusal_stage):
     error = "Unexpected publisher order result in "+str(log)
     # The two clients can interleave. Check each client's observed barriers
     # separately, including the command that admitted input or stopped it.
@@ -288,7 +289,7 @@ def verify_phases(log, initiator, first, action, matches):
                 raise SystemExit(error)
             reached[slot].add(state)
             phases[slot].append(command+" "+state)
-        elif line.startswith(("Error:", "retirement ", "termination ", "trials ")):
+        elif line.startswith(("Error:", "retirement ", "termination ", "trials ", "startup ")):
             outcomes.append(line)
 
     if action == "delayed":
@@ -300,7 +301,9 @@ def verify_phases(log, initiator, first, action, matches):
         # causes are stopped (1) after timeout and binding (4) after removal.
         reason = "participants" if action == "withheld" else None
         cause = "4" if action == "withheld" else "1"
-        ok = matches(".retirement", reason) and outcomes == ["retirement cause "+cause, "Error: refusal"]
+        responder = "2" if initiator == "1" else "1"
+        ok = matches(".retirement", reason) and outcomes == [
+            "retirement cause "+cause, f"startup checkpoint {responder} {refusal_stage}", "Error: refusal"]
     for slot, steps in phases.items():
         caller = slot == initiator
         expected = ["start handshake", "wire confirming" if caller else "wire accepting",

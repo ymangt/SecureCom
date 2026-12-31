@@ -105,6 +105,21 @@ def check_boot(source):
     print("Verified cold and warm startup and rejected changed timing, counts, roles, inputs and boot records.")
 
 
+def check_checkpoint(read, log, caller, stage):
+    text = log.read_text()
+    peer = "2" if caller == "1" else "1"
+    invalid = "Unexpected publisher order result"
+    if stage is None:
+        reject(read, invalid, log, f"startup checkpoint {peer} senderSource\n"+text)
+        return
+    expected = f"startup checkpoint {peer} {stage}\n"
+    other = "senderSource" if stage == "initialTransport" else "initialTransport"
+    for replacement in ("", expected*2, f"startup checkpoint {caller} {stage}\n",
+                        f"startup checkpoint {peer} {other}\n", f"startup checkpoint {peer} other\n"):
+        reject(read, invalid, log, altered(text, expected, replacement))
+    reject(read, invalid, log, expected+altered(text, expected, ""))
+
+
 def check_offer(source, caller, first, action):
     peer = "2" if caller == "1" else "1"
     original = source/f"{caller}{first}-{action}.log"
@@ -134,6 +149,7 @@ def check_offer(source, caller, first, action):
         reject(replay, invalid, log, text.splitlines()[0]+"\n")
         reject(replay, invalid, log, altered(text, f"phase {caller} grant matching",
                                             f"phase {peer} grant matching"))
+        check_checkpoint(replay, log, caller, None if action == "delayed" else "senderSource")
         if action == "delayed":
             reject(replay, invalid, log, "Error: refusal\n"+text)
             reject(replay, invalid, log, altered(text, "trials 1 "+caller, "trials 1 "+peer))
@@ -198,6 +214,7 @@ def check_scheduled(source, caller, first, action):
         text = log.read_text()
         reject(read, invalid, log, text.splitlines()[0]+"\n")
         refused = action.endswith(("-failed", "-pending"))
+        check_checkpoint(read, log, caller, "initialTransport" if refused else None)
         if refused:
             reject(read, invalid, log, altered(text, "retirement cause 1", "retirement cause 4"))
             reject(read, invalid, log, altered(text, "wire refused-", "wire probes\nwire refused-"))
