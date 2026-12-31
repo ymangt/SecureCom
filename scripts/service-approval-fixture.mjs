@@ -129,7 +129,8 @@ async function transport({requireCheck:check,write,read}) {
     const cases=[
         ...[16383,16384,16385].map(size=>({body:idle.padEnd(size)})),
         {body:Buffer.concat([Buffer.from(idle),Buffer.of(0xff)])},
-        {body:idle.replace('{','{"\\u0073uite":"0002",')},
+        // Duplicate "suite" with an escaped key in the outer object only.
+        {body:'{"\\u0073uite":"0002",'+idle.slice(1)},
         {body:idle.replace('false','1e0')},
         {body:JSON.stringify({ended:false,roomAccess:false,results:{}})},
         {body:idle.replace('"roomAccess":false','"roomAccess":true')},
