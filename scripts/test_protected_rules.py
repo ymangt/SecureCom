@@ -127,6 +127,44 @@ class ImmediateStopTests(unittest.TestCase):
 
 
 class RestartTests(unittest.TestCase):
+    def test_elapsed_time_catches_a_pause_shared_by_both_phones(self):
+        def timed(source, receiver):
+            rows = []
+            for line in call(last=150_640):
+                if line.startswith("markerLatencyUs 1 1 "):
+                    line = "markerLatencyUs 1 1 33346 150640"
+                    rows.append(f"markerSpanUs 1 1 {source} {receiver}")
+                elif line.startswith("markerLatencyUs "):
+                    rows.append(line.replace("markerLatencyUs", "markerSpanUs").replace("40000 50000", "6990000 7000000"))
+                rows.append(line)
+            return rows
+
+        # The detector saw 50 labels in order. Both clocks paused and the
+        # receiver was close enough to the late source to pass both delays.
+        slow = timed(8_357_079, 8_474_373)
+        self.assertEqual(restart["classify"]([s for s in slow if not s.startswith("markerSpanUs ")], 0), "passed")
+        for source, receiver in [(6_860_000, 6_977_294), (7_032_706, 7_150_000)]:
+            with self.subTest(source=source):
+                self.assertEqual(restart["clocked_call"](timed(source, receiver), 0), "passed")
+        for records in [slow, timed(6_859_999, 6_977_293), timed(7_032_707, 7_150_001)]:
+            with self.subTest(records=records[8]), self.assertRaisesRegex(SystemExit, "elapsed playback"):
+                restart["clocked_call"](records, 0)
+
+    def test_clocks_must_match_the_latency_of_each_direction_and_generation(self):
+        rows = []
+        for line in call():
+            if line.startswith("markerLatencyUs "):
+                rows.append(line.replace("markerLatencyUs", "markerSpanUs").replace("40000 50000", "6990000 7000000"))
+            rows.append(line)
+        self.assertEqual(restart["clocked_call"](rows, 0), "passed")
+        for bad in (call(), rows[:8]+rows[9:], rows[:8]+[rows[8]]+rows[8:],
+                    rows[:8]+[rows[10]]+rows[9:], rows[:8]+[rows[20]]+rows[9:],
+                    rows[:8]+[rows[8]+" 0"]+rows[9:],
+                    rows[:8]+[rows[8].replace("6990000", "6990001")]+rows[9:],
+                    rows[:8]+[rows[8].replace("6990000", "-1")]+rows[9:]):
+            with self.subTest(row=bad[8]), self.assertRaises(SystemExit):
+                restart["clocked_call"](bad, 0)
+
     def test_order_and_calls(self):
         kinds = [kind for _, kind, name in restart["CALLS"] if name == "next"]
         self.assertEqual(kinds, ["waited", "immediate"]*4)

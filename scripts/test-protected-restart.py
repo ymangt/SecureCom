@@ -62,7 +62,8 @@ def timing(lines):
         return [int(row[index]) for row in rows if len(row) > index and row[index].isdecimal()]
     result = dict(labels=numbers("markers", 2), receivers=numbers("markers", 1),
                   wrongSource=numbers("markers", 3), orderErrors=numbers("markers", 4),
-                  sequenceMs=numbers("markers", 5), firstUs=numbers("markerLatencyUs", 3),
+                  sequenceMs=numbers("markers", 5), sourceSpanUs=numbers("markerSpanUs", 3),
+                  receiverSpanUs=numbers("markerSpanUs", 4), firstUs=numbers("markerLatencyUs", 3),
                   lastUs=numbers("markerLatencyUs", 4), gapUs=max(numbers("callbackGapUs", 3), default=0),
                   permittedSound=[line for line in lines if line.startswith("permittedSound ")])
     snapshots = [s for s in lines if s.startswith(("duplex recover ", "playback recover "))]
@@ -146,6 +147,31 @@ def classify(lines, status):
     return "playback"
 
 
+def clocked_call(lines, status):
+    """A slow source can hide equally slow playback from the delay limits."""
+    # Match each elapsed interval to its own latency row. For a shared clock,
+    # receiver span - source span must equal final delay - first delay.
+    records, pairs = [], []
+    for i, line in enumerate(lines):
+        if not line.startswith("markerSpanUs "):
+            records.append(line)
+            continue
+        span = line.split()
+        delay = lines[i+1].split() if i+1 < len(lines) else []
+        require(len(span) == len(delay) == 5 and delay[:3] == ["markerLatencyUs", *span[1:3]]
+                and all(v.isdecimal() for v in span[3:]+delay[3:]), "restart clock records")
+        source, receiver = map(int, span[3:])
+        first, last = map(int, delay[3:])
+        require(receiver-source == last-first, "restart clock agreement")
+        # These independent first-to-last timestamps include pauses that the
+        # detector's count of 10 ms audio windows cannot see.
+        require(6_860_000 <= source <= 7_150_000 and 6_860_000 <= receiver <= 7_150_000,
+                "elapsed playback")
+        pairs.append(span[1:3])
+    require(pairs == [[g, slot] for g in "12" for slot in "12"], "restart clock coverage")
+    return classify(records, status)
+
+
 def judge(kind, call, result):
     """Excuse playback only in a call made at once. The first call on the new simulator is preparation."""
     if result == "failed" or call == "next" or kind == "waited":
@@ -184,7 +210,11 @@ def read_calls(dest):
         end = row["endNs"]
         name = f"{row['round']}-{row['call']}"
         lines = (dest/(name+".log")).read_text().splitlines()
-        verdict = judge(row["kind"], row["call"], classify(lines, row["exit"]))
+        try:
+            verdict = judge(row["kind"], row["call"], clocked_call(lines, row["exit"]))
+        except SystemExit as error:
+            print(name, str(error), flush=True)
+            verdict = "failed"
         if verdict == "failed":
             failed.append(name)
         print(name, row["kind"], verdict, json.dumps(timing(lines)), flush=True)
@@ -193,6 +223,13 @@ def read_calls(dest):
 
 def exercise(work):
     os.umask(0o077)
+    # An old client will silently ignore the new optional request field.
+    # Detect it before creating a device or using up the restart schedule.
+    client = (work/"sdk-probe-client").read_bytes()
+    require(all(name in client for name in (b"sc_fixture_begin_restart_transport", b"sc_fixture_end_restart_transport",
+                                            b"sc_fixture_restart_renderer")),
+            "restart fixture build")
+    del client
     state = quiet()
     if not is_quiet(state):
         raise SystemExit("Not started. The Mac is not quiet: "+json.dumps(state))
@@ -206,7 +243,7 @@ def exercise(work):
     (dest/"inputs.sha256").write_text(snapshot)
     (dest/"quiet.json").write_text(json.dumps(state)+"\n")
     env = {k:v for k,v in os.environ.items() if not k.startswith(("SC_", "SIMCTL_CHILD_", "TEST_RUNNER_"))}
-    env.update(SC_TEST_SUITE="0002", SC_FIRST="2", SC_INITIATOR="2", SC_SDK_PROBES="1",
+    env.update(SC_TEST_SUITE="0002", SC_FIRST="2", SC_INITIATOR="2", SC_SDK_PROBES="1", SC_RESTART_CLOCK="1",
                SC_TLS_ARCHIVES=str(work/"tls"), SC_PEER_BIN=str(work/"peer-checks"))
     # Never accept an existing device ID. Only delete the device we created.
     name = "SecureCom-"+dest.name
