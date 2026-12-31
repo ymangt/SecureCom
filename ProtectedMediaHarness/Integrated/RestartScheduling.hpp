@@ -1,7 +1,7 @@
 #pragma once
 #include <TargetConditionals.h>
-#if !TARGET_OS_SIMULATOR || !defined(SC_SDK_PROBES)
-#error "Only the disposable simulator SDK fixture may schedule a restart call"
+#if !TARGET_OS_SIMULATOR || defined(SC_PACKAGE) || (defined(SC_SDK_PROBES) == defined(SC_OBSERVER))
+#error "Only one disposable simulator audio fixture may schedule a feed"
 #endif
 #include <array>
 #include <cstring>
@@ -103,3 +103,16 @@ public:
     ~Transport() { finish(); }
 };
 }
+
+// Each fixture includes this bridge in exactly one translation unit. Keep
+// the original Swift linkage while sharing the same scoped implementation.
+#if defined(SC_SCHEDULING_BRIDGE)
+extern "C" void* sc_fixture_begin_restart_transport() {
+    return restart_fixture::Transport::begin().release();
+}
+extern "C" int sc_fixture_end_restart_transport(void* token) {
+    std::unique_ptr<restart_fixture::Transport> active(static_cast<restart_fixture::Transport*>(token));
+    return active && active->finish();
+}
+extern "C" int sc_fixture_restart_renderer() { return restart_fixture::renderer(); }
+#endif

@@ -2,6 +2,7 @@
 #ifdef NDEBUG
 #error Assertions are required
 #endif
+#define SC_SCHEDULING_BRIDGE 1
 #include "RestartScheduling.hpp"
 #include <cassert>
 #include <dispatch/dispatch.h>
@@ -33,11 +34,21 @@ void transport() {
     Worker network("network_thread 0x123"), other("worker_thread_test");
     int a=network.priority(), b=other.priority();
     assert(!Transport::begin()); // Missing worker.
+    assert(!sc_fixture_begin_restart_transport());
+    assert(!sc_fixture_end_restart_transport(nullptr));
     Worker worker("worker_thread 0x456");
     int c=worker.priority();
     {
         Worker duplicate("network_thread 0x789");
         assert(!Transport::begin());
+        assert(!sc_fixture_begin_restart_transport());
+        assert(network.priority()==a && other.priority()==b && worker.priority()==c);
+    }
+    // Exercise the same C entry points as the two Swift feeds in a recovery.
+    for (int generation=0; generation<2; ++generation) {
+        auto token=sc_fixture_begin_restart_transport();
+        assert(token && network.priority()>a && other.priority()==b && worker.priority()>c);
+        assert(sc_fixture_end_restart_transport(token)==1);
         assert(network.priority()==a && other.priority()==b && worker.priority()==c);
     }
     for (int i=0; i<2; ++i) {
@@ -52,6 +63,7 @@ void transport() {
 
 int main() {
     assert(!restart_fixture::renderer());
+    assert(!sc_fixture_restart_renderer());
     assert(restart_fixture::application());
     assert(restart_fixture::application()); // Second generation in the same process.
     transport();
@@ -65,7 +77,7 @@ int main() {
         assert(qos_class_self()==initial);
         assert(!pthread_setname_np("render_thread"));
         for (int generation=0; generation<2; ++generation) {
-            assert(restart_fixture::renderer());
+            assert(sc_fixture_restart_renderer()==1);
             assert(qos_class_self()==QOS_CLASS_USER_INTERACTIVE);
             dispatch_async_f(queue,&done,[](void* context) {
                 assert(qos_class_self()>=QOS_CLASS_USER_INITIATED);

@@ -5,17 +5,8 @@
 #error "Simulator SDK fixture only"
 #endif
 #include "../../SecureMedia/Native/Media.mm"
+#define SC_SCHEDULING_BRIDGE 1
 #include "RestartScheduling.hpp"
-
-// Only the command path starts and releases these scoped dependencies.
-extern "C" void* sc_fixture_begin_restart_transport() {
-    return restart_fixture::Transport::begin().release();
-}
-extern "C" int sc_fixture_end_restart_transport(void* token) {
-    std::unique_ptr<restart_fixture::Transport> active(static_cast<restart_fixture::Transport*>(token));
-    return active && active->finish();
-}
-extern "C" int sc_fixture_restart_renderer() { return restart_fixture::renderer(); }
 
 // Called off the audio thread, after confirmation and before asking for
 // release. The next ticket is useful only for asking the existing fence
