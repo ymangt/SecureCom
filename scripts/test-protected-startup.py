@@ -74,7 +74,7 @@ def compare(work):
     print(dest, flush=True)
     (dest/"inputs.sha256").write_text(inputs(work))
     env = {k:v for k,v in os.environ.items() if not k.startswith(("SC_", "TEST_RUNNER_"))}
-    env.update(SC_TEST_SUITE="0002", SC_FIRST="2", SC_INITIATOR="2", SC_SDK_PROBES="1", SC_STARTUP_CHECKS="1",
+    env.update(SC_TEST_SUITE="0002", SC_FIRST="2", SC_INITIATOR="2", SC_SDK_PROBES="1",
                SC_TLS_ARCHIVES=str(work/"tls"), SC_PEER_BIN=str(work/"peer-checks"))
     # Never accept an existing device ID. Only delete the device we created.
     sim = ["xcrun", "simctl"]

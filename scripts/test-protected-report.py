@@ -97,6 +97,23 @@ def tests(source, group):
 
         change("zero insert", prefix, lambda line:terminal(line,1,4,0))
         change("more sends than seals", prefix, lambda line:terminal(line,0,0,1))
+        if group in {"direct","package","sdk"}:
+            change("more receives than sends", prefix, lambda line:terminal(line,1,2,99999), "receive surplus")
+        if group == "sdk":
+            sound = "permittedSound 1 2 render 3 both both both"
+            def heard(line):
+                return lambda s:line+"\n"+s
+            for reason, line in [("sound with a closed permission", sound.replace("both both both", "both closed both")),
+                                 ("sound in the other direction", sound.replace("both both both", "both capture both")),
+                                 ("sound captured before the permission", sound.replace("render 3 both", "capture 3 render"))]:
+                change(reason, prefix, heard(line), "permitted sound")
+            first.write_text(original.replace(record(prefix), sound+"\n"+record(prefix), 1))
+            inventory.write_text(manifest.replace(sha256(original.encode()).hexdigest(),
+                                                   sha256(first.read_bytes()).hexdigest()))
+            if "11 1 2 render 3 both both both" not in read(root, group).get("permittedSound", []):
+                raise AssertionError("Lost permitted sound")
+            first.write_text(original)
+            inventory.write_text(manifest)
         if group in {"observed","external"}:
             change("extra terminal receipt", prefix, lambda line:terminal(line,1,2,99999))
             change("extra terminal seal", prefix, lambda line:terminal(line,0,0,99999))
@@ -172,6 +189,10 @@ def tests(source, group):
                 fields += ["queueDrops", "unreceived", "irregular", "serverWrites", "sealAttempts",
                            "captureCallbacks", "renderCallbacks"]
                 reject("inconsistent tail", original.replace('"tailOnly":true','"tailOnly":false',1))
+                for reason, field, value in [("missing handoff times", "timing", {}), ("allowed tail", "delivery", "explained")]:
+                    result = json.loads(raw)
+                    result["totals"][0][field] = value
+                    reject(reason, original.replace(raw, json.dumps(result),1), expected="handoff times")
             else:
                 fields += ["unobservedAtClose", "ingress", "checkpoint"]
             for field in fields:

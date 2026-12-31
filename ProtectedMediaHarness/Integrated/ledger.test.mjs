@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {audit, auditPackage, PackageCheckpoint, requireComplete} from './ledger.mjs';
+import {audit, auditPackage, delivery, PackageCheckpoint, requireComplete, requireStopped} from './ledger.mjs';
 
 function sample(a,b) {
     return [a,b].map((sent,i)=>({sealed:sent,submitted:sent,sent,received:i?a:b,inserted:1}));
@@ -50,8 +50,7 @@ test('package checkpoint needs matching receipts and a prior decoder insertion o
 });
 
 // A miniature successful run with independent fields at all three boundaries.
-function run(edit=()=>{},external=false,{timed=false,recover=false,inspect}={}) {
-    const count=timed?4:3;
+function run(edit=()=>{},external=false,{timed=false,recover=false,immediate=false,plannedMs,inspect,count=timed?4:3}={}) {
     const clients=[[],[]], relay=[], sockets=[];
     const row=(kind,id,ordinal=0,us=0)=>{
         const b=Buffer.alloc(42);
@@ -137,7 +136,8 @@ function run(edit=()=>{},external=false,{timed=false,recover=false,inspect}={}) 
     edit(clients,relay,sockets);
     const result=audit(clients.map(a=>Buffer.concat(a)),Buffer.concat(relay),Buffer.concat(sockets),recover?2:1,timed);
     inspect?.(result);
-    requireComplete(result);
+    if(immediate) requireStopped(result,plannedMs);
+    else requireComplete(result);
     return result;
 }
 test('every generated packet maps to its own sender, server and receiver',()=>{
@@ -225,13 +225,13 @@ test('stop clocks preserve both directions and never enter the report',()=>{
     const result=run(undefined,false,{timed:true});
     for(const t of result.totals) {
         assert.deepEqual(t.timing,{all:{before:4,overlap:0,after:0},
-            missing:{before:0,overlap:0,after:0},localOverlap:0});
+            missing:{before:0,overlap:0,after:0},localOverlap:0,lost:[]});
     }
     assert(!JSON.stringify(result).includes('1152921504606'));
 });
 for(const [start,end,when] of [
     [38,39,'before'],[39,40,'overlap'],[40,42,'overlap'],[41,43,'overlap'],[42,43,'after']
-]) test('an unmatched tail still fails when the handoff is '+when+' the peer stop at '+start,()=>{
+]) test('a controlled ending rejects an unmatched tail when the handoff is '+when+' the peer stop at '+start,()=>{
     let examined=false;
     assert.throws(()=>run(c=>{
         c[0][lastSend(c[0])]=stamp(18,start,end);
@@ -243,6 +243,7 @@ for(const [start,end,when] of [
         assert.equal(rx.unreceived,0);
         assert.equal(tx.sent,tx.serverWrites);
         assert.equal(tx.received,tx.sent-1);
+        assert.deepEqual(tx.timing.lost,[{beforeNs:40-end,afterNs:start-41}]);
         examined=true;
     }}),{receiptStage:'downstream-gap'});
     assert(examined);
@@ -281,4 +282,80 @@ for(const [name,stage,edit] of [
     }],
 ]) test('stop comparison rejects '+name,()=>{
     assert.throws(()=>run(([a])=>edit(a),false,{timed:true}),{receiptStage:stage});
+});
+
+// Lose frames from slot 1 only. Every other count, clock and receipt matches,
+// so that the immediate stop limits alone decide the result.
+const PEER=[50_000_000,50_100_000];
+function immediate({sends,lose=[4],plannedMs,edit,count}) {
+    let row;
+    const go=()=>run((c,relay,sockets)=>{
+        const at=c[0].flatMap((b,i)=>b[1]===18?[i]:[]).slice(-sends.length);
+        for(const [i,[start,end]] of sends.entries()) c[0][at[i]]=stamp(18,start,end);
+        c[0][c[0].length-1]=stamp(19,120_000_000,120_100_000);
+        c[1][c[1].length-1]=stamp(19,...PEER);
+        c[1]=c[1].filter(b=>![7,9].includes(b[1]) || !lose.includes(b[10]));
+        edit?.(c,relay,sockets);
+    },false,{timed:true,immediate:true,plannedMs,count,inspect:({totals})=>{row=totals[0];}});
+    return {go,row:()=>row};
+}
+function allowed(options,lost) {
+    const {go,row}=immediate(options);
+    go();
+    assert.equal(delivery(row(),options.plannedMs),'explained');
+    assert.deepEqual(row().timing.lost,lost);
+    // The missing frames never become deliveries.
+    assert.equal(row().unreceived,lost.length);
+    assert.equal(row().received,row().sent-lost.length);
+}
+function refused(options,why) {
+    const {go,row}=immediate(options);
+    assert.throws(go,{receiptStage:'downstream-gap'});
+    assert.equal(delivery(row(),options.plannedMs),'unexplained');
+    why?.(row());
+}
+
+test('an immediate stop with every frame delivered is complete',()=>{
+    const {go,row}=immediate({sends:[],lose:[]});
+    go();
+    assert.equal(delivery(row()),'complete');
+});
+test('an immediate stop allows a last frame up to 0.4 ms before the peer stop',()=>{
+    allowed({sends:[[49_500_000,49_600_000]]},[{beforeNs:400_000,afterNs:-600_000}]);
+    refused({sends:[[49_500_000,49_599_999]]},r=>assert.equal(r.timing.lost[0].beforeNs,400_001));
+});
+test('an immediate stop allows a last frame up to one frame after the peer stop',()=>{
+    allowed({sends:[[70_100_000,70_200_000]]},[{beforeNs:-20_200_000,afterNs:20_000_000}]);
+    refused({sends:[[70_100_001,70_200_000]]},r=>assert.equal(r.timing.lost[0].afterNs,20_000_001));
+});
+test('a planned gap extends only the limit after the peer stop',()=>{
+    allowed({sends:[[94_100_000,94_200_000]],plannedMs:24},[{beforeNs:-44_200_000,afterNs:44_000_000}]);
+    refused({sends:[[94_100_001,94_200_000]],plannedMs:24});
+    refused({sends:[[49_500_000,49_599_999]],plannedMs:24});
+});
+test('every frame in the tail has to meet the limits',()=>{
+    const last=[60_000_000,60_100_000];
+    allowed({sends:[[49_900_000,49_950_000],last],lose:[4,5],count:5},
+        [{beforeNs:50_000,afterNs:-200_000},{beforeNs:-10_100_000,afterNs:9_900_000}]);
+    refused({sends:[[40_000_000,40_100_000],last],lose:[4,5],count:5});
+});
+test('a gap before a later received frame is unexplained at any time',()=>{
+    refused({sends:[[49_800_000,49_850_000],[49_900_000,49_950_000]],lose:[3]},r=>assert.equal(r.tailOnly,false));
+});
+test('a tail frame the server never wrote is missing in the same way',()=>{
+    const sends=[[60_000_000,60_100_000]];
+    const remove=(_c,relay)=>{
+        for(let i=relay.length-1;i>=0;i--) if(relay[i][7]===4 && relay[i][0]!==7) relay.splice(i,1);
+    };
+    const {go,row}=immediate({sends,edit:remove});
+    go();
+    assert.equal(delivery(row()),'explained');
+    assert.deepEqual([row().sent,row().serverWrites,row().unwritten,row().unreceived],[4,3,1,1]);
+    // A second server write is not explained by either phone's stop.
+    refused({sends,edit:(_c,relay)=>relay.push(Buffer.from(relay.find(r=>r[7]===4 && r[0]===2)))});
+});
+test('a missing timestamp cannot explain a missing frame',()=>{
+    const row={unreceived:1,irregular:0,unwritten:0,tailOnly:true};
+    assert.equal(delivery(row),'unexplained');
+    assert.equal(delivery({...row,timing:{lost:[]}}),'unexplained');
 });

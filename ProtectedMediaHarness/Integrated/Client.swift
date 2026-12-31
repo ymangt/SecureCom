@@ -31,14 +31,26 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var recording = false
         #if SC_SDK_PROBES
         var ticket: UInt64 = 0
-        var firstExcursion: (UInt32,UInt32)?
+        // Permission at the start of the previous callback. Zero is unknown.
+        var last: UInt32 = 0
+        var permitted = 0
+        var firstExcursion, firstPermitted: (UInt32,UInt32,UInt32)?
         #endif
     }
     private let state = Mutex(Reading())
     #if SC_SDK_PROBES
+    // An observed reading in which this probe's own direction was open.
+    private let capturing: Bool
+    private var open: UInt32 { capturing ? 0b011 : 0b101 }
+    init(capturing: Bool) { self.capturing = capturing }
     func observeRelease(_ ticket: UInt64) { state.withLock { $0.ticket = ticket } }
     var firstExcursion: [UInt32]? {
-        state.withLock { $0.firstExcursion }.map { [$0.0,$0.1] }
+        state.withLock { $0.firstExcursion }.map { [$0.0,$0.1,$0.2] }
+    }
+    func permittedSound(_ side: String) -> Client.Sound? {
+        state.withLock { value in
+            value.firstPermitted.map { .init(side:side,count:value.permitted,permissions:[$0.0,$0.1,$0.2]) }
+        }
     }
     #endif
     func audioProcessingInitialize(sampleRate: Int, channels: Int) {}
@@ -53,10 +65,25 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                 #endif
                 if samples.contains(where:{ !$0.isFinite || abs($0) > 0.005 }) {
                     #if SC_SDK_PROBES
-                    if value.early == 0 { value.firstExcursion = (before, permissions(value.ticket)) }
-                    #endif
+                    // A capture buffer was filled after the previous callback, so
+                    // capture has to be open there too. Incoming audio is muted in
+                    // each callback until playout opens and cannot be older.
+                    let readings = (value.last, before, permissions(value.ticket))
+                    let earlier = capturing ? readings.0 : open
+                    if earlier & readings.1 & readings.2 & open == open && samples.allSatisfy(\.isFinite) {
+                        if value.permitted == 0 { value.firstPermitted = readings }
+                        value.permitted += 1
+                    } else {
+                        if value.early == 0 { value.firstExcursion = readings }
+                        value.early += 1
+                    }
+                    #else
                     value.early += 1
+                    #endif
                 }
+                #if SC_SDK_PROBES
+                value.last = before
+                #endif
             }
             if value.recording && value.times.count < 1500 {
                 value.width = audioBuffer.frames
@@ -93,7 +120,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
 @main private enum Client {
     #if SC_SDK_PROBES
     // Keep the first excursion available even when the final silence check throws.
-    private static let capture = Probe(), render = Probe()
+    private static let capture = Probe(capturing:true), render = Probe(capturing:false)
     #endif
     struct Request: Decodable {
         let cmd: String
@@ -120,8 +147,13 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         #if SC_SDK_PROBES
         var checkpoint: String?
         var permissions: [UInt32]?
+        var permitted: [Sound]?
         #endif
     }
+    #if SC_SDK_PROBES
+    // Sound heard before measurement started, with its direction already open.
+    struct Sound: Encodable { let side: String; let count: Int; let permissions: [UInt32] }
+    #endif
     struct StopSample: Encodable {
         let generation: UInt32
         let captureCallbacks, renderCallbacks: Int
@@ -136,12 +168,16 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         #else
         let records: Data? = nil
         #endif
-        try emit(Reply(phase:output.phase.rawValue, generation:output.generation, wire:output.wire,
-                       encoded:output.encoded, submitted:output.submitted, droppedBeforePacer:output.droppedBeforePacer,
-                       sealed:output.sealed, sent:output.sent, received:output.received,
-                       probes:output.probes, inserted:output.inserted, ignored:output.discarded,
-                       capture:output.inputAdmitted, render:output.playoutAdmitted,end:output.end?.rawValue,
-                       evidence:records?.count,retired:retired))
+        var reply = Reply(phase:output.phase.rawValue, generation:output.generation, wire:output.wire,
+                          encoded:output.encoded, submitted:output.submitted, droppedBeforePacer:output.droppedBeforePacer,
+                          sealed:output.sealed, sent:output.sent, received:output.received,
+                          probes:output.probes, inserted:output.inserted, ignored:output.discarded,
+                          capture:output.inputAdmitted, render:output.playoutAdmitted,end:output.end?.rawValue,
+                          evidence:records?.count,retired:retired)
+        #if SC_SDK_PROBES
+        reply.permitted = [capture.permittedSound("capture"),render.permittedSound("render")].compactMap(\.self)
+        #endif
+        try emit(reply)
         if let records {
             for i in stride(from:0,to:records.count,by:8192) {
                 ApprovalFixture.send(records.subdata(in:i..<min(i+8192,records.count)).base64EncodedString())

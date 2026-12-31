@@ -1,0 +1,140 @@
+"""Check the End, restart and early sound verdicts on made-up records. No simulator or service."""
+from collections import Counter
+from pathlib import Path
+import runpy
+import unittest
+
+HERE = Path(__file__).resolve().parent
+report = runpy.run_path(str(HERE/"report-protected-matrix.py"))
+stops = runpy.run_path(str(HERE/"test-protected-stops.py"))
+restart = runpy.run_path(str(HERE/"test-protected-restart.py"))
+
+
+def row(*lost, tail=True, irregular=0, unwritten=0):
+    frames = [dict(beforeNs=before, afterNs=after) for before, after in lost]
+    return dict(timing=dict(lost=frames), tailOnly=tail, irregular=irregular, unwritten=unwritten)
+
+
+def call(labels=50, longest=7000, last=50_000, received=890, verdict="duplex"):
+    """One two-generation SDK call. The changed values belong to generation 1, phone 2."""
+    lines = []
+    for generation in ("1", "2"):
+        for slot in ("1", "2"):
+            changed = (generation, slot) == ("1", "2")
+            lines += [f"source {slot} 50 0 0 7000 14", f"callbackGapUs {slot} input 15000 782",
+                      f"markers {slot} {labels if changed else 50} 0 0 {longest if changed else 7000} 12",
+                      f"callbackGapUs {slot} samples 15000 782"]
+        lines += [f"markerLatencyUs {generation} 1 40000 {last if generation == '1' else 50_000}",
+                  f"markerLatencyUs {generation} 2 40000 50000"]
+    lines.append(f"{verdict} recover 2 2 [ [ 900, 900, 890, 4, 870, 16 ], [ 890, 890, {received}, 4, 870, 16 ] ] [ 9, 9 ] 31000")
+    if verdict == "duplex":
+        return lines+["trials 1 2 2"]
+    return lines+["check stopped recover end [ 'closed', 'closed' ] ", "file:///rooms.mjs:1", "", "Error: marker sequence",
+                  "    at trial (file:///rooms.mjs:1:1)", "", "Node.js v26.15.1"]
+
+
+class ImmediateStopTests(unittest.TestCase):
+    def test_limits_at_the_boundary(self):
+        for before, after, expected in ((400_000, -600_000, "explained"), (400_001, -600_000, "unexplained"),
+                                        (-20_100_000, 20_000_000, "explained"), (-20_100_000, 20_000_001, "unexplained"),
+                                        (-50, -50, "explained")):
+            self.assertEqual(stops["delivery"](row((before, after))), expected)
+
+    def test_every_missing_frame_counts(self):
+        near, early = (1000, -2000), (9_000_000, -9_100_000)
+        self.assertEqual(stops["delivery"](row()), "complete")
+        self.assertEqual(stops["delivery"](row(near, near)), "explained")
+        self.assertEqual(stops["delivery"](row(early, near)), "unexplained")
+        self.assertEqual(stops["delivery"](row(near, tail=False)), "unexplained")
+
+    def test_server_writes(self):
+        near = (1000, -2000)
+        self.assertEqual(stops["delivery"](row(near, irregular=1, unwritten=1)), "explained")
+        self.assertEqual(stops["delivery"](row(near, irregular=1)), "unexplained")
+        self.assertEqual(stops["delivery"](row(irregular=1)), "unexplained")
+
+    def test_planned_coverage_matches_the_case_list(self):
+        found = {arm: [0, 0] for arm in stops["ARMS"]}
+        names = []
+        for arm, _, mode, log in stops["jobs"](Path("runs")):
+            found[arm][0] += 1
+            found[arm][1] += 4 if mode in report["RECOVERED"] else 2
+            names.append(log.name)
+        self.assertEqual({arm: tuple(n) for arm, n in found.items()}, stops["COVERAGE"])
+        self.assertEqual(len(names), len(set(names)))
+
+
+class RestartTests(unittest.TestCase):
+    def test_order_and_calls(self):
+        kinds = [kind for _, kind, name in restart["CALLS"] if name == "next"]
+        self.assertEqual(kinds, ["waited", "immediate"]*4)
+        self.assertEqual(len(restart["CALLS"]), 17)
+
+    def test_complete_call(self):
+        self.assertEqual(restart["classify"](call(), 0), "passed")
+        for change in (dict(labels=49), dict(longest=7160), dict(last=250_001)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                restart["classify"](call(**change), 0)
+
+    def test_only_playback_can_be_recorded(self):
+        late = call(longest=7330, last=374_792, verdict="playback")
+        self.assertEqual(restart["classify"](late, 1), "playback")
+        self.assertEqual(restart["timing"](late)["lastUs"], [374_792, 50_000, 50_000, 50_000])
+        listed = late[:2]+["unmatched marker ordinals / duration in blocks [", "  [ 29, 27, 448 ],", "]"]+late[2:]
+        self.assertEqual(restart["classify"](listed, 1), "playback")
+
+    def test_other_failures_still_block(self):
+        late = call(longest=7330, verdict="playback")
+        fence = "startup fence 1 invalid-earlyRender closed closed closed"
+        for lines, status in ((late[:-7]+["Error: refusal"], 1), ([fence]+late, 1), (late, 134), (late[1:], 1),
+                              ([s.replace("marker sequence", "terminal") for s in late], 1),
+                              (call(longest=7330, received=901, verdict="playback"), 1),
+                              (["startup checkpoint 2 attachment", "Error: refusal"], 1), ([], 1)):
+            with self.subTest(lines=lines[-3:], status=status):
+                self.assertEqual(restart["classify"](lines, status), "failed")
+
+    def test_only_a_call_made_at_once_is_excused(self):
+        judge = restart["judge"]
+        for kind, name in (("waited", "first"), ("waited", "next"), ("immediate", "next")):
+            self.assertEqual([judge(kind, name, r) for r in ("passed", "playback", "failed")],
+                             ["passed", "failed", "failed"])
+        for kind, label in (("immediate", "deferred to v0.6 phones"), ("new", "preparation")):
+            self.assertEqual([judge(kind, "first", r) for r in ("passed", "playback", "failed")],
+                             [label+", limits met", label+", limits missed", "failed"])
+
+    def test_quiet_start(self):
+        state = dict(bootedSimulators=0, builders=[], acPower=True, idlePercent=80.0)
+        self.assertTrue(restart["is_quiet"](state))
+        for change in (dict(bootedSimulators=1), dict(builders=["ninja"]), dict(acPower=False), dict(idlePercent=79.9)):
+            self.assertFalse(restart["is_quiet"](state | change))
+
+
+class EarlySoundTests(unittest.TestCase):
+    def read(self, line, group="sdk"):
+        data = dict(firstUs=[], lastUs=[], maxCallbackUs=0, trials=0, frames=Counter())
+        report["read_trials"](data, group, "22", [line, *call()[:-1]], {"recover"})
+        return data["permittedSound"]
+
+    def test_permitted_sound_is_recorded(self):
+        for line in ("permittedSound 1 2 render 22 both both both", "permittedSound 2 1 capture 1 capture both both",
+                     "permittedSound 1 2 render 1 capture both both", "permittedSound 1 2 render 1 unobserved render both"):
+            self.assertEqual(self.read(line), ["22 "+line.split(" ", 1)[1]])
+
+    def test_other_sound_is_refused(self):
+        for line in ("permittedSound 1 2 capture 1 closed both both", "permittedSound 1 2 capture 1 render both both",
+                     "permittedSound 1 2 render 1 both capture both", "permittedSound 1 2 render 1 both both closed",
+                     "permittedSound 1 2 render 1 invalid both both",
+                     "permittedSound 1 2 capture 1 both both unobserved", "permittedSound 1 2 render 0 both both both",
+                     "permittedSound 1 2 render 1 both both"):
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                self.read(line)
+        with self.assertRaises(SystemExit):
+            self.read("permittedSound 1 2 render 1 both both both", "direct")
+
+    def test_receive_surplus_is_refused(self):
+        with self.assertRaises(SystemExit):
+            restart["classify"](call(received=901), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

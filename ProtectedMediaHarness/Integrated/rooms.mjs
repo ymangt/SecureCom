@@ -14,7 +14,7 @@ import {ApprovalWindow} from '../../scripts/peer-tls-service.mjs';
 import {records} from '../../scripts/peer-tls-interop.mjs';
 import {suite} from '../../scripts/peer-tls-profile.mjs';
 import {syntheticAudio} from '../../scripts/synthetic-audio.mjs';
-import {audit,auditPackage,PackageCheckpoint,requireComplete} from './ledger.mjs';
+import {audit,auditPackage,delivery,PackageCheckpoint,requireComplete,requireStopped} from './ledger.mjs';
 import {decodeMarkers} from '../Mandatory/markers.mjs';
 
 const [work,id,...requested]=process.argv.slice(2);
@@ -27,6 +27,7 @@ check(!external || (packaged && !observed),'external scope');
 const receipts=observed||external;
 const stopChecks=process.env.SC_STOP_CHECKS==='1';
 check(!stopChecks || receipts,'stop observer required');
+const abrupt=process.env.SC_ABRUPT==='1';
 const probes=process.env.SC_SDK_PROBES==='1';
 const sdkEvents=('quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner '+
     'second-track wrong-source lost-track token-change token-grant-change token-kind-change token-room-change '+
@@ -56,7 +57,8 @@ const allowed=probes ? [...sdkCases,'token-before-watch','token-refresh-expiry',
 if(stopChecks) {
     check(!requested.includes('all'),'name each matched stop');
     allowed.push('delay-parking','delay-accepting','delay-binding','delay-probes',
-        'delay-receipt','hold-receipt','delay-ready');
+        'delay-receipt','hold-receipt','delay-ready','delay-confirming','delay-matching',
+        'delay-tracking','delay-activating','delay-pausing','delay-available');
 }
 const modes=requested.length===1 && requested[0]==='all' ? allowed : requested;
 check(modes.every(m=>allowed.includes(m)),'unsupported trial');
@@ -149,13 +151,14 @@ function endpoint(slot,initiator,target) {
     const program=slot===3?resolve(work,'protected-client'):binary;
     check([target,approvalPort].every(n=>Number.isInteger(n) && n>=1024 && n<=65535),'fixture ports');
     const proc=spawn('xcrun',['simctl','spawn',id,program,String(slot),String(initiator),String(target),String(approvalPort)],{
-        timeout:48000,env:{...process.env,SIMCTL_CHILD_SC_STOP_TIMING:stopChecks && observed?'1':'0'}
+        timeout:48000,env:{...process.env,SIMCTL_CHILD_SC_STOP_TIMING:observed?'1':'0'}
     });
     children.add(proc);
     proc.stdin.on('error',()=>{});
     proc.stderr.resume();
     const done=new Promise(finish=>proc.once('close',code=>{children.delete(proc);finish(code);}));
     const lines=createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+    let last;
     async function read() {
         const {done:closed,value}=await lines.next();
         if(closed) {
@@ -212,9 +215,27 @@ function endpoint(slot,initiator,target) {
             for(let i=0;i<n;i+=8192) (await bytes(Math.min(8192,n-i))).copy(result.records,i);
         }
         check(typeof result.phase==='string' && /^[a-zA-Z-]+$/.test(result.phase),'state');
+        last=result;
         return result;
     }
-    return {proc,done,read,write,bytes,command};
+    return {proc,done,read,write,bytes,command,get last() { return last; }};
+}
+
+// Categories only. A reading without a release ticket is unobserved.
+const fence=v=>['unobserved','closed',null,'capture',null,'render',null,'both'][v] ?? 'invalid';
+
+// A failed SDK run always names where each phone refused, whichever command it
+// was answering, along with the permissions around any early sound.
+function explain(slot,result) {
+    if(result?.phase.startsWith('refused-')) {
+        const stages=['connection','publication','peerTrack','subscription','senderSource',
+            'initialTransport','attachment','attachmentMatch','arm','probe','activation','release'];
+        console.log('startup checkpoint',slot,stages.includes(result.checkpoint)?result.checkpoint:'other');
+    }
+    if(['invalid-earlyCapture','invalid-earlyRender'].includes(result?.phase)) {
+        const readings=Array.isArray(result.permissions) && result.permissions.length===3?result.permissions:[0,0,0];
+        console.log('startup fence',slot,result.phase,...readings.map(fence));
+    }
 }
 
 async function trial(mode,initiator,first) {
@@ -266,21 +287,14 @@ async function trial(mode,initiator,first) {
             state[i]=result.phase;
             output[i]=result;
             if(old!==result.phase && process.env.SC_TRACE) console.log('phase',i+1,cmd,result.phase);
-            if(probes && result.phase.startsWith('refused')) {
-                console.log('retirement cause',result.blocks);
-                if(process.env.SC_STARTUP_CHECKS==='1') {
-                    const stages=['connection','publication','peerTrack','subscription','senderSource',
-                        'initialTransport','attachment','attachmentMatch','arm','probe','activation','release'];
-                    const stage=stages.includes(result.checkpoint)?result.checkpoint:'other';
-                    console.log('startup checkpoint',i+1,stage);
-                }
-            }
-            if(probes && ['invalid-earlyCapture','invalid-earlyRender'].includes(result.phase)) {
-                const pair=result.permissions;
-                const label=['unobserved','closed',null,'capture',null,'render',null,'both'];
-                check(Array.isArray(pair) && pair.length===2 &&
-                    pair.every(v=>Number.isSafeInteger(v) && label[v]),'missing evidence');
-                console.log('startup fence',i+1,result.phase,...pair.map(v=>label[v]));
+            if(probes && result.phase.startsWith('refused')) console.log('retirement cause',result.blocks);
+            if(probes && cmd==='release' && result.phase==='released') for(const sound of result.permitted) {
+                const readings=sound.permissions.map(fence);
+                // Only capture depends on the previous callback.
+                const needed=readings.slice(sound.side==='capture'?0:1);
+                check(['capture','render'].includes(sound.side) && sound.count>0 && readings.length===3 &&
+                    !readings.includes('invalid') && needed.every(v=>v===sound.side || v==='both'),'early input');
+                console.log('permittedSound',result.generation,i+1,sound.side,sound.count,...readings);
             }
             check(!result.phase.startsWith('refused') && !result.phase.startsWith('invalid'),'refusal');
             if(cmd==='activate') check(result.sealed>=2 && result.sealed===result.submitted &&
@@ -719,7 +733,7 @@ async function trial(mode,initiator,first) {
                 await finishBoth();
                 throw Error('checkpoint timeout');
             }
-            if(!observed || process.env.SC_ABRUPT==='1') return;
+            if(!observed || abrupt) return;
             // End the synthetic input, then wait for a stable send count and
             // all matching receives before stopping either endpoint.
             await both('drain');
@@ -808,7 +822,7 @@ async function trial(mode,initiator,first) {
         if(observed) {
             await sleep(210);
             const result=audit(output.map(o=>o.records),Buffer.concat(recordsSFU.splice(0)),
-                Buffer.concat(headers.splice(0)),output[0].generation,stopChecks);
+                Buffer.concat(headers.splice(0)),output[0].generation,true);
             for(const row of result.totals) {
                 // Capture describes the sender. Render callbacks describe
                 // the other device. Neither count is an Opus packet count.
@@ -818,24 +832,30 @@ async function trial(mode,initiator,first) {
                     after?.generation===row.g && before.captureCallbacks>0 && after.renderCallbacks>0,'terminal');
                 row.captureCallbacks=before.captureCallbacks;
                 row.renderCallbacks=after.renderCallbacks;
+                row.delivery=delivery(row);
             }
             console.log('audit',mode,JSON.stringify(result));
             for(const row of result.totals) {
                 check(row.withheld>=2,'invalid probes');
-                if(process.env.SC_ABRUPT!=='1') check(row.heldAtSource>0,'missing ledger');
+                if(!abrupt) check(row.heldAtSource>0,'missing ledger');
                 const final=output[row.slot-1];
                 if(row.g===final.generation) check(row.encoded===final.encoded &&
                     row.droppedBeforePacer===final.droppedBeforePacer && row.submitted===final.submitted &&
                     row.sent===final.sent && row.sealed===final.sealed &&
                     row.inserted===output[2-row.slot].inserted,'ledger mismatch');
             }
-            requireComplete(result);
+            (abrupt?requireStopped:requireComplete)(result);
         }
         const expectedMarkers=packaged?0:mode==='recover'?4:mode==='markers'?2:0;
-        check(markers.length===expectedMarkers && markers.every(Boolean),'marker sequence');
-        console.log('duplex',mode,initiator,first,output.map(counters),seq,clock()-1800000000000);
+        check(markers.length===expectedMarkers,'marker sequence');
+        // Everything else passed. Keep the closing counters of a call whose only
+        // failure is playback, without giving it the verdict of a complete call.
+        const played=markers.every(Boolean);
+        console.log(played?'duplex':'playback',mode,initiator,first,output.map(counters),seq,clock()-1800000000000);
+        check(played,'marker sequence');
     } catch(error) {
         if(error===expectedStop) return;
+        if(probes) for(const [i,p] of peers.entries()) explain(i+1,p.last);
         console.error('check stopped',mode,step,state,error.receiptStage??'');
         const safe=['unsettled probe','duplicate pause','extra response at close','missing barrier','receipt not delivered','stall','relay ordering','barrier timeout','refusal','early input','not released',
             'no decoder progress','invalid probes','manual rendering','empty playout','marker sequence',

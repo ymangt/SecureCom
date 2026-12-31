@@ -53,12 +53,17 @@ private struct Observations {
 
     // Only timed trials use these records. A send stamp immediately
     // follows its digest under the same lock. Stop stamps form a trailer.
+    // Write nanoseconds, so that the reader can apply limits in real time.
     mutating func timing(_ generation: UInt32, _ kind: UInt8, _ first: UInt64, _ last: UInt64) {
         guard first>0, last>=first, rows.count<42*24000 else { failed=true; return }
+        var scale=mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
         rows.append(UInt8(generation))
         rows.append(kind)
-        withUnsafeBytes(of:first.bigEndian) { rows.append(contentsOf:$0) }
-        withUnsafeBytes(of:last.bigEndian) { rows.append(contentsOf:$0) }
+        for ticks in [first,last] {
+            let ns=ticks*UInt64(scale.numer)/UInt64(scale.denom)
+            withUnsafeBytes(of:ns.bigEndian) { rows.append(contentsOf:$0) }
+        }
         rows.append(Data(count:24))
     }
 

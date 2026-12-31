@@ -197,6 +197,7 @@ function checkSources() {
         'scripts/test-protected-classifier.mjs','scripts/report-protected-matrix.py','scripts/test-protected-report.py',
         'scripts/archive-protected-call.py','scripts/test-protected-release.py','scripts/test-protected-repeats.py',
         'scripts/test-protected-startup.py','scripts/test-protected-offer.py','scripts/test-protected-startup-evidence.py',
+        'scripts/test-protected-restart.py','scripts/test_protected_rules.py',
         'scripts/test-protected-consent.sh','ProtectedMediaHarness/ConsentTests.swift',
         'scripts/test-protected-vectors.sh','ProtectedMediaHarness/ProtectedVectors.cpp',
         'ProtectedMediaHarness/ProtectedShutdown.cpp',

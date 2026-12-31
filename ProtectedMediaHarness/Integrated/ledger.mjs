@@ -10,8 +10,8 @@ function require(ok,stage) {
         throw failure;
     }
 }
-// These are monotonic ticks on a single simulator. Compare them without
-// converting to Number. Neither the ticks nor packet digests enter the report.
+// These are monotonic nanoseconds on a single simulator. Compare them without
+// converting to Number. Neither the clocks nor packet digests enter the report.
 function interval(data,offset) {
     const start=data.readBigUInt64BE(offset+2),end=data.readBigUInt64BE(offset+10);
     require(start>0n && end>=start && data.subarray(offset+18,offset+42).every(b=>b===0),'clock-fields');
@@ -48,10 +48,12 @@ function parse(data,timed,generations) {
 
 // The two stop intervals need not overlap. Equality is ambiguous. A handoff
 // completed before the peer stopped can still be in transit at that stop.
-// Keep the original downstream verdict regardless of the classification.
-function order(sent,passages,local,peer,g,opened) {
+// For each lost frame keep only its distance from the peer's stop. A positive
+// beforeNs finished ahead of that stop. A positive afterNs started behind it.
+function order(sent,missed,local,peer,g,opened) {
     const own=local[g-1],other=peer[g-1];
     const all={before:0,overlap:0,after:0},missing={...all};
+    const lost=[];
     let localOverlap=0;
     for(const {id,handoff} of sent) {
         require(g===1 || handoff.start>=local[g-2].end,'old-generation');
@@ -60,9 +62,11 @@ function order(sent,passages,local,peer,g,opened) {
         const when=handoff.end<other.start?'before':handoff.start>other.end?'after':'overlap';
         require(when!=='after' || !opened.has(id),'opened-after-stop');
         all[when]++;
-        missing[when]+=passages.get(id);
+        if(!missed.has(id)) continue;
+        missing[when]++;
+        lost.push({beforeNs:Number(other.start-handoff.end),afterNs:Number(handoff.start-other.end)});
     }
-    return {all,missing,localOverlap};
+    return {all,missing,localOverlap,lost};
 }
 
 function percentiles(rows) {
@@ -125,7 +129,7 @@ export function audit(evidence,server,headers,generations,timed=false) {
             source.add(r.id);
         }
         const passages=new Map();
-        let sentOnce=0,serverWrites=0,irregular=0;
+        let sentOnce=0,serverWrites=0,irregular=0,unwritten=0;
         for(const {id} of sent) {
             require(source.has(id) && !passages.has(id),'unknown-or-duplicate-send');
             socket.consume(null,inbound.get(id));
@@ -133,6 +137,7 @@ export function audit(evidence,server,headers,generations,timed=false) {
             require(delivery.copies>=0,'server-result');
             passages.set(id,delivery.copies);
             if(delivery.copies!==1) ++irregular;
+            if(!delivery.copies) ++unwritten;
             serverWrites+=delivery.copies;
             sentOnce++;
         }
@@ -143,11 +148,13 @@ export function audit(evidence,server,headers,generations,timed=false) {
             require(passages.get(id)>0,'receive-without-write');
             passages.set(id,passages.get(id)-1);
         }
-        const pending=Array.from(passages.values()).reduce((x,n)=>x+n,0);
-        const tail=sent.findIndex(r=>passages.get(r.id)>0);
-        const tailOnly=tail<0 || sent.slice(tail).every(r=>passages.get(r.id)>0);
+        // Count frames that never arrived, whether or not the server wrote them.
+        const arrived=new Set(received.map(r=>r.id));
+        const missed=new Set(sent.map(r=>r.id).filter(id=>!arrived.has(id)));
+        const tail=sent.findIndex(r=>missed.has(r.id));
+        const tailOnly=tail<0 || sent.slice(tail).every(r=>missed.has(r.id));
         const authorized=new Set(opened.map(r=>r.id));
-        const timing=timed?order(sent,passages,clients[slot].stops,clients[1-slot].stops,g,authorized):undefined;
+        const timing=timed?order(sent,missed,clients[slot].stops,clients[1-slot].stops,g,authorized):undefined;
         require(authorized.size===opened.length,'replayed-plaintext');
         for(const {id} of [...inserted,...only(1-slot,11)]) require(authorized.delete(id),'unauthorized-insert');
         require(!authorized.size && !only(1-slot,11).length,'missing-insert');
@@ -159,7 +166,7 @@ export function audit(evidence,server,headers,generations,timed=false) {
             heldAtSource,tailOnly,
             ...(timed?{timing}:{}),
             sealed:sealed.length,unsent:rejected.length,sent:sentOnce,serverWrites,
-            irregular,unreceived:pending,received:received.length,withheld:withheld.length,inserted:inserted.length,
+            irregular,unwritten,unreceived:missed.size,received:received.length,withheld:withheld.length,inserted:inserted.length,
             sealUs:percentiles(sealed),openUs:percentiles(opened)});
     }
     require(rows.every(records=>records.every(r=>r.g<=generations)),'unexpected-generation');
@@ -203,6 +210,28 @@ export class PackageCheckpoint {
     counts() { return {...this.#counts}; }
 }
 
+// An immediate stop never waits for delivery. Its last frames can still be in
+// transit when the other phone stops, or be sent before this phone stops too.
+// The transit limit is the measured send-to-receive time. The other limit is one
+// audio frame plus any gap the test itself planned between the two stops.
+const TRANSIT_NS=400_000, FRAME_NS=20_000_000;
+export function delivery(row,plannedMs=0) {
+    const {unreceived,irregular,unwritten,tailOnly,timing}=row;
+    if(!unreceived) return irregular?'unexplained':'complete';
+    const explained=tailOnly && irregular===unwritten && timing?.lost.length===unreceived &&
+        timing.lost.every(t=>t.beforeNs<=TRANSIT_NS && t.afterNs<=plannedMs*1e6+FRAME_NS);
+    return explained?'explained':'unexplained';
+}
+
+// An explained tail is allowed and stays recorded as missing.
+export function requireStopped(result,plannedMs) {
+    for(const row of result.totals) {
+        require(delivery(row,plannedMs)!=='unexplained' && row.sent===row.received+row.unreceived &&
+            row.received===row.withheld+row.inserted,'downstream-gap');
+    }
+}
+
+// A controlled ending waits for delivery, so every frame has to arrive.
 // Keep the diagnostic counts available when a run itself is incomplete.
 export function requireComplete(result) {
     for(const row of result.totals) {

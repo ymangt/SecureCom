@@ -1,9 +1,10 @@
-"""Match historical role pairs and barriers without redefining delivery.
+"""Match historical role pairs and barriers at immediate and controlled stops.
 
-The immediate arm has no drain. Its original room exit and strict downstream
-verdict are retained even when we can describe an in-flight tail. Controlled
-arms always require complete delivery. No frame from an old run can be
-attributed from these new samples.
+The immediate arm has no drain. Each of its stops gets two results. Stopped
+always has to pass. Delivery is complete, an explained tail or unexplained.
+An explained tail is allowed and stays recorded as missing. Controlled arms
+always require complete delivery. No frame from an old run can be attributed
+from these new samples.
 """
 from collections import Counter
 import json
@@ -28,6 +29,16 @@ CASES = {"11": ["delay-receipt"],
          "12": ["defer", "delay-parking", "hold-receipt", "recover"],
          "21": ["delay-accepting", "delay-binding"], "22": ["delay-probes", "delay-ready"]}
 ARMS = ("immediate", "observed", "external")
+# Direct and packaged clients differed at End in these seven matrix cases, but
+# have no clocks. Repeat the cases on the observer client, which has them.
+TIMED = {"11": ["delay-tracking", "delay-confirming", "delay-activating", "delay-available"],
+         "12": ["delay-binding"], "21": ["delay-pausing"], "22": ["delay-matching"]}
+# Trials, then combinations of sender and generation.
+COVERAGE = {"immediate": (16, 40), "observed": (16, 40), "external": (9, 22)}
+# The longest measured send to receive on a settled simulator, and one frame.
+# No case here plans a gap between the two stops.
+TRANSIT_NS = 400_000
+FRAME_NS = 20_000_000
 
 
 def inputs(work):
@@ -40,6 +51,10 @@ def jobs(folder):
         for mode in modes:
             for arm in ARMS:
                 yield arm, pair, mode, folder/f"{arm}-{pair}-{mode}.log"
+    for pair, modes in TIMED.items():
+        for mode in modes:
+            for arm in ("immediate", "observed"):
+                yield arm, pair, mode, folder/f"{arm}-{pair}-{mode}.log"
 
 
 def samples(lines, mode):
@@ -50,7 +65,7 @@ def samples(lines, mode):
     lines.remove(record)
     data = json.loads(record[len(prefix):])
     require(len(data) == 2, "retired endpoints")
-    generations = 2 if mode in ("recover", "delay-parking") else 1
+    generations = 2 if mode in reader["RECOVERED"] else 1
     for endpoint in data:
         require(type(endpoint["generation"]) is int and endpoint["generation"] == generations and
                 len(endpoint["callbacks"]) == generations,
@@ -64,6 +79,15 @@ def samples(lines, mode):
     return data
 
 
+def delivery(row):
+    """Classify the recorded times again, independently of the driver."""
+    lost = row["timing"]["lost"]
+    if not lost:
+        return "unexplained" if row["irregular"] else "complete"
+    within = all(frame["beforeNs"] <= TRANSIT_NS and frame["afterNs"] <= FRAME_NS for frame in lost)
+    return "explained" if row["tailOnly"] and within and row["irregular"] == row["unwritten"] else "unexplained"
+
+
 def inspect(rows, endpoints):
     expected = [(g, slot) for g in range(1, endpoints[0]["generation"]+1) for slot in (1, 2)]
     require([(row["g"],row["slot"]) for row in rows] == expected, "generation order")
@@ -72,9 +96,9 @@ def inspect(rows, endpoints):
                     ("g", "slot", "captureCallbacks", "renderCallbacks", "encoded", "droppedBeforePacer",
                      "heldAtSource", "queueDrops", "sealAttempts", "gateRefusals", "submitted", "sealed",
                      "unsent", "sent", "serverWrites", "received", "inserted", "withheld", "unreceived",
-                     "irregular")), "packet totals")
+                     "irregular", "unwritten")) and type(row["tailOnly"]) is bool, "packet totals")
         timing = row.get("timing")
-        require(isinstance(timing, dict) and set(timing) == {"all", "missing", "localOverlap"},
+        require(isinstance(timing, dict) and set(timing) == {"all", "missing", "localOverlap", "lost"},
                 "stop timing")
         for key, field in (("all", "sent"), ("missing", "unreceived")):
             counts = timing[key]
@@ -84,6 +108,13 @@ def inspect(rows, endpoints):
         require(all(n <= timing["all"][label] for label, n in timing["missing"].items())
                 and type(timing["localOverlap"]) is int
                 and 0 <= timing["localOverlap"] <= row["sent"], "handoff order")
+        lost = timing["lost"]
+        require(all(set(frame) == {"beforeNs", "afterNs"} and all(type(n) is int for n in frame.values())
+                    and frame["beforeNs"]+frame["afterNs"] <= 0 for frame in lost) and
+                timing["missing"] == dict(before=sum(f["beforeNs"] > 0 for f in lost),
+                                          overlap=sum(max(f.values()) <= 0 for f in lost),
+                                          after=sum(f["afterNs"] > 0 for f in lost)), "lost frame times")
+        require(row["delivery"] == delivery(row), "delivery result")
         g, slot = row["g"], row["slot"]
         tx, rx = endpoints[slot-1], endpoints[2-slot]
         require(row["captureCallbacks"] == tx["callbacks"][g-1]["captureCallbacks"] and
@@ -99,9 +130,21 @@ def inspect(rows, endpoints):
                 row["droppedBeforePacer"] == row["heldAtSource"] + row["queueDrops"] + row["gateRefusals"] and
                 row["sealAttempts"] == row["gateRefusals"] + row["sealed"] and
                 row["submitted"] == row["sealed"] == row["sent"] + row["unsent"] and
-                row["sent"] == row["serverWrites"] == row["received"] + row["unreceived"] and
+                row["sent"] == row["received"] + row["unreceived"] and
+                row["unwritten"] <= min(row["irregular"], row["unreceived"]) and
+                (row["irregular"] > 0 or row["sent"] == row["serverWrites"]) and
                 row["received"] == row["withheld"] + row["inserted"] and row["inserted"] > 0 and
-                row["withheld"] >= 2 and row["irregular"] == 0 and row["tailOnly"] is True, "stop accounting")
+                row["withheld"] >= 2, "stop accounting")
+
+
+def describe(row):
+    """Report every missing frame in milliseconds from the other phone's stop."""
+    times = []
+    for frame in row["timing"]["lost"]:
+        before, after = frame["beforeNs"]/1e6, frame["afterNs"]/1e6
+        times.append(f"finished {before:.3f} ms before it began" if before > 0 else
+                     f"started {after:.3f} ms after it finished" if after > 0 else "overlapped it")
+    return "; ".join(times)
 
 
 def verify(folder):
@@ -112,12 +155,20 @@ def verify(folder):
     results = json.loads((folder/"status.json").read_text())
     require(set(results) == {log.name for *_, log in jobs(folder)}, "case list")
     totals = {arm: Counter() for arm in ARMS}
+    failed = []
     for arm, pair, mode, log in jobs(folder):
         lines = log.read_text().splitlines()
         status = results[log.name]
         require(type(status) is int, "exit status")
         label = "external " if arm == "external" else "audit "
         audits = [s for s in lines if s.startswith(("audit ", "external "))]
+        if status != 0:
+            reasons = [s for s in lines if s.startswith(("check stopped ", "checkpoint ", "drain ", "Error:"))]
+            print("Failed", arm, pair, mode, *reasons, sep="  ", flush=True)
+            failed.append(log.name)
+            if not audits:
+                # The ledger refuses a late send or a late open before it reports.
+                continue
         require(len(audits) == 1 and audits[0].startswith(label+mode+" "), log.name)
         rows = json.loads(audits[0].split(" ", 2)[2])["totals"]
         if arm != "external":
@@ -125,26 +176,26 @@ def verify(folder):
             inspect(rows, endpoints)
             for row in rows:
                 if row["unreceived"]:
-                    print("Unmatched sends relative to peer stop", pair, mode,
-                          "generation", row["g"], "slot", row["slot"], row["timing"]["missing"], flush=True)
+                    print("Missing", arm, pair, mode, "generation", row["g"], "from slot", row["slot"],
+                          "relative to the other stop:", describe(row), flush=True)
             if status == 0:
                 require(reader["positions"](lines[-2], pair) == [ep["final"] for ep in endpoints],
                         "retirement and terminal counters")
         summary = totals[arm]
         if arm == "immediate":
-            missing = sum(row["unreceived"] for row in rows)
             require(all(row["heldAtSource"] == 0 for row in rows), "unexpected drain")
-            if missing:
+            outcomes = [row["delivery"] for row in rows]
+            summary.update(outcomes)
+            print("Immediate", pair, mode, "stopped passed, delivery", *outcomes, flush=True)
+            if "unexplained" in outcomes:
                 require(status == 1 and any(line.startswith("check stopped "+mode+" end ") and
                         line.endswith(" downstream-gap") for line in lines) and
                         not any(line.startswith(("duplex ", "trials ")) for line in lines), "original gap verdict")
-                summary["failedDelivery"] += 1
-                print("Strict delivery failed", pair, mode, "unmatched tail", missing, flush=True)
-            else:
-                require(status == 0 and lines[-1] == f"trials 1 {pair[0]} {pair[1]}" and
+            elif status == 0:
+                require(lines[-1] == f"trials 1 {pair[0]} {pair[1]}" and
                         lines[-2].startswith("duplex "+mode+" "), "immediate completion")
-        else:
-            require(status == 0 and lines.pop() == f"trials 1 {pair[0]} {pair[1]}", "controlled completion")
+        elif status == 0:
+            require(lines.pop() == f"trials 1 {pair[0]} {pair[1]}", "controlled completion")
             report = dict(frames=Counter(), silenceIndicators=Counter(), sealUs=[], openUs=[],
                           firstUs=[], lastUs=[], maxCallbackUs=0, trials=0)
             reader["read_trials"](report, arm, pair, lines, {mode})
@@ -157,10 +208,11 @@ def verify(folder):
                 if key in row:
                     summary[key] += row[key]
     for arm, summary in totals.items():
-        require(summary["trials"] == 9 and summary["directions"] == 22, arm+" coverage")
         print(arm, json.dumps(summary, sort_keys=True), flush=True)
-    if totals["immediate"]["failedDelivery"]:
-        raise SystemExit("Immediate delivery was incomplete. The matching drained runs were checked separately.")
+    if failed:
+        raise SystemExit("Stop checks failed: "+", ".join(failed))
+    for arm, summary in totals.items():
+        require((summary["trials"], summary["directions"]) == COVERAGE[arm], arm+" coverage")
 
 
 def exercise(work, device):

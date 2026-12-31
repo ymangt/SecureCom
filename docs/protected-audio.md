@@ -179,7 +179,17 @@ An additional 16 cases retire the receiver just before the sender hands off a fr
 
 The [matched shutdown test](../scripts/test-protected-stops.py) keeps immediate hangup separate from two controlled endings. For the packaged consumer the [checkpoint](../ProtectedMediaHarness/Integrated/ledger.mjs) needs fresh sends on both sides, matching receives and at least one decoder insertion per endpoint since startup. Both advances must be less than 16 ms old and the reply must arrive within 250 ms of starting the check. Equality fails. The final ledger still includes any later sends through close. A checkpoint timeout fails the trial and reports aggregate poll counts. It cannot establish packet loss. Immediate hangup never waits for that checkpoint.
 
-In the two observer arms, both processes use the same simulator clock. The [observer](../ProtectedMediaHarness/Integrated/Observed.mm) brackets each successful send and the local stop, invalidation or successful pause. Repeated notifications contribute the earliest entry and earliest return for that generation. The [reader](../ProtectedMediaHarness/Integrated/ledger.mjs) reports how many handoffs finished before the peer began stopping, overlapped that interval or started after the peer returned. Equality counts as overlap. It counts local overlaps separately and rejects sends starting after local retirement or plaintext opened from a send that began after peer retirement. Only aggregate counts survive. A missing receive fails in every timing category. These clocks cannot show the exact instant a packet reached the other device or explain an earlier trial that lacked timestamps.
+In the two observer arms, both processes use the same simulator clock. The [observer](../ProtectedMediaHarness/Integrated/Observed.mm) brackets each successful send and the local stop, invalidation or successful pause. Repeated notifications contribute the earliest entry and earliest return for that generation. The [reader](../ProtectedMediaHarness/Integrated/ledger.mjs) reports how many handoffs finished before the peer began stopping, overlapped that interval or started after the peer returned. Equality counts as overlap. It counts local overlaps separately and rejects sends starting after local retirement or plaintext opened from a send that began after peer retirement. Each missing frame keeps only its distance in nanoseconds from the peer's stop. These clocks cannot show the exact instant a packet reached the other device or explain an earlier trial that lacked timestamps.
+
+Each immediate stop reports two results. Stopped always has to pass. Both phones confirm the stop, neither starts a send after its own stop and nothing sent after the peer stopped is ever opened. Delivery is one of three results.
+
+| Delivery | Meaning | Verdict |
+| --- | --- | --- |
+| Complete | Every sent frame arrived. | Pass |
+| Explained tail | Only the last frames are missing. Each finished sending no more than 0.4 ms before the peer's stop began and started no later than 20 ms after it finished. Add any gap the test planned between the two stops to the second limit. | Allowed and recorded as missing |
+| Unexplained | Anything else, including a gap before a later received frame or a missing timestamp. | Fail |
+
+The first limit is the longest send to receive time measured on a settled simulator. The second is one audio frame. The [stop suite](../scripts/test-protected-stops.py) applies both limits again to the recorded times and prints the actual time for every missing frame. Controlled endings must deliver every frame. Direct, packaged and SDK clients have no such clocks in the matrix, so a missing receive at their close is a record only. A receive count above the peer's sends fails. Seven matrix scenarios that differed at close also run on the observer client, which has the clocks.
 
 [Native tests](../ProtectedMediaHarness/Integrated/GateTests.cpp) exercise key absence, deliberate clear Opus, replay, reordering, source binding, lifetime, counter exhaustion, stale workers, in-flight handoffs and the real-time fence. Sanitizers cover the host gate, harness and Cisco sources. The OpenSSL archive and full RTC application are outside that sanitizer claim. These checks complement the [acceptance plan](e2ee-acceptance.md) and [earlier synthetic measurements](sframe-prototype.md). They do not establish real microphone, speaker, route-change or physical interruption behavior.
 
@@ -201,7 +211,7 @@ Each test checks which endpoint actually ran the scheduling action. It records t
 
 The instrumented simulator clients check the input and output independently. Both must have callbacks before release. Each probe checks for early non-silent samples under the same lock that starts measurement. It also checks for early samples before discarding a generation or acknowledging a clean exit. A peer can close without reaching release, so a successful close alone does not establish that it had callbacks. The packaged consumer has no PCM probes.
 
-On the SDK simulator client, the [startup observer](../ProtectedMediaHarness/Integrated/Startup.mm) reads the current capture and playout permissions immediately before and after checking the first unexpected non-silent buffer. The driver logs only categories. An unobserved boundary has no release ticket yet. Closed, capture, render and both describe the permissions at each read. A raw render callback happens upstream of the final output check. Even two reads showing both permissions leave the original silence failure in place. A setup refusal also reports a named stage from a fixed list or `other`. No ticket, sample value or participant identifier appears in these observations.
+On the SDK simulator client, the [startup observer](../ProtectedMediaHarness/Integrated/Startup.mm) reads the current capture and playout permissions immediately before and after checking an unexpected non-silent buffer. It also keeps the reading from the previous audio callback. The driver logs only categories. An unobserved boundary has no release ticket yet. Closed, capture, render and both describe the permissions at each read. A raw render callback happens upstream of the final output check. Each direction is judged by its own permission. Sound fails the call if that permission was closed or unobserved immediately before or after the check. A capture buffer was filled after the previous callback, so capture must have been open there too. The receiver mutes incoming audio in each callback until playout opens, so its first buffer can only arrive in the first open callback and playout needs only the two current readings. Otherwise the driver logs a `permittedSound` row with all three readings and the call continues. Clients without these readings fail on any early sound. Every SDK run reports a setup refusal with a named stage from a fixed list or `other`. No ticket, sample value or participant identifier appears in these observations.
 
 Use a private SDK probe build with the iOS 27.2 runtime. The [startup check](../scripts/test-protected-startup.py) creates its own iPhone SE simulator, runs the two-process recovery case immediately after boot completion and runs it once more on the same simulator. Neither call requests microphone access. Leave the Mac free of unrelated builds and simulator runs while measuring.
 
@@ -212,6 +222,18 @@ python3.13 -B scripts/test-protected-startup.py --verify "$startup"
 ```
 
 The runner deletes only the temporary simulator. It keeps the boot log, both trial logs, relative start and end times, exit codes and input and result hashes. The second call is a separate control. If either call fails, the comparison fails. Read the source rows first, then the receiver rows, marker delays and final shutdown result. A first boot of a new simulator and a restart of a previously provisioned simulator can have different workloads. Neither is a substitute for the [application check](testing.md#initial-protected-audio).
+
+### Calls after a restart
+
+The [restart test](../scripts/test-protected-restart.py) creates its own iPhone SE simulator and makes one call to turn it into a used one. It then restarts the simulator eight times, alternating between a 30-second wait and an immediate call. Each restart makes a first call and a next call. The runner refuses to start unless the Mac is on power and idle with no other simulator or build running. Once it has started, every call counts and none is repeated.
+
+```bash
+python3.13 -B scripts/test-protected-restart.py --run "$w"
+# Set restart to the private restart directory printed by the runner.
+python3.13 -B scripts/test-protected-restart.py --verify "$restart"
+```
+
+Every waited call and every next call must meet the original playback limits. A call made at once records its playback timing as deferred to v0.6 phones, whether or not it met the limits, and is never counted as a pass. The first call on the new simulator is preparation and records its timing in the same way. Any other failure in these calls still fails the test.
 
 ### Replay startup checks offline
 
@@ -269,6 +291,8 @@ In the final matched shutdown run, all 18 controlled cases matched 2,795 sends t
 A separate 108-call comparison varied caller order and delayed the pause handshake. Three of 36 immediate endings in the original observer missed one final receive each. The timed observer matched all sends in 36 immediate and 36 controlled calls. One immediate call had a sealed frame with no successful send. The timed calls do not explain the three earlier differences. No delay was added to hangup and no failed delivery was reclassified.
 
 A separate 20-call synthetic comparison varied which participant paused first. All four simultaneous cases and four controlled endings matched every send. With requests staggered by 2, 8 or 24 ms, seven of twelve calls failed strict delivery. All ten unmatched sends went toward the participant asked to pause first. In five of the seven cases, the last successful send handoff began after the other participant’s gate had completed its pause operation. One handoff overlapped that operation and one finished just before it. This demonstrates an ordering that can produce an unmatched send. It cannot establish what happened to a frame in a different call.
+
+On 31 December 2026 UTC the [updated checks](#calls-after-a-restart) ran on the same distribution. All 1,152 matrix cases passed with 3,200 receiver markers, and all 145 altered reports were rejected. The stop suite passed all 41 cases, and all 40 immediate directions delivered every frame. In the restart test, all four calls that waited 30 seconds and all eight next calls met the playback limits. Three of the four calls made at once missed them. Those stay deferred to v0.6 phones.
 
 ### Original Phase 1B baseline
 

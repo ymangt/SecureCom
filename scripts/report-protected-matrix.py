@@ -28,6 +28,8 @@ EVENTS = {p+e for p in ("", "paused-") for e in
            "token-malformed permission-denial wrong-removal room-moved").split()}
 REFRESH = {p+e for p in ("", "paused-") for e in ("token-refresh token-refresh-repeated").split()}
 BASE = {"smoke", "recover", "fragment", "defer", "renew"}
+# These calls pause, recover and then close a second generation.
+RECOVERED = {"recover"} | {"delay-"+s for s in ("pausing", "parking", "replacing", "replaced", "available")}
 CASES = {"direct": SHARED | BARRIERS | {"markers", "pause", "drop", "interrupt", "block",
                                        "block-main-lease", "block-main-progress"},
          "package": SHARED | BARRIERS,
@@ -82,7 +84,7 @@ def inputs_for(work, group):
 
 def receipts(report, group, mode, summary):
     rows = summary["totals"]
-    expected = [(g, s) for g in range(1, 3 if mode in ("recover", "delay-parking") else 2) for s in (1, 2)]
+    expected = [(g, s) for g in range(1, 3 if mode in RECOVERED else 2) for s in (1, 2)]
     require([(r["g"],r["slot"]) for r in rows] == expected, "directions or generations")
     for row in rows:
         fields = ["encoded", "submitted", "droppedBeforePacer", "sent", "received", "inserted"]
@@ -102,6 +104,9 @@ def receipts(report, group, mode, summary):
                     row["submitted"] == row["sealed"] == row["unsent"]+row["sent"] and
                     row["sent"] == row["serverWrites"] == row["withheld"]+row["inserted"] and
                     row["irregular"] == row["unreceived"] == 0, "frame dispositions")
+            timing = row.get("timing", {})
+            require(sum(timing.get("all", {}).values()) == row["sent"] and timing["lost"] == [] and
+                    row["delivery"] == "complete", "handoff times")
             for field in ("sealUs", "openUs"):
                 times = row[field]
                 require(len(times) == 3 and all(type(t) is int for t in times) and 0 <= times[0] <= times[1] <= times[2], "timings")
@@ -226,6 +231,12 @@ def record_close(report, pair, mode, rows):
                 dict(roles=pair, mode=mode, sender=i+1, excessSeals=sealed-sent, sendMinusReceive=delta))
 
 
+def no_surplus(report):
+    # These clients have no clocks, so missing receives are a record only.
+    # Nothing explains a phone receiving more than its peer sent.
+    require(not report.get("immediateClose", {}).get("excessReceives"), "receive surplus")
+
+
 def read_role(report, group, pair, log):
     cases = CASES[group]
     lines = log.read_text().splitlines()
@@ -295,9 +306,18 @@ def read_trials(report, group, pair, lines, cases):
             require(0 <= first <= 250000 and 0 <= last <= 250000, "marker delay")
             report["firstUs"].append(first)
             report["lastUs"].append(last)
+        elif tag == "permittedSound":
+            # Only the SDK client can show that its own direction was open. The
+            # first reading is from the callback before and only binds capture.
+            require(group=="sdk" and len(words)==8 and {words[1],words[2]} <= {"1","2"} and
+                    words[3] in ("capture","render") and int(words[4])>0 and
+                    words[5] in ("unobserved","closed","capture","render","both") and
+                    set(words[5 if words[3]=="capture" else 6:]) <= {words[3],"both"}, "permitted sound")
+            report.setdefault("permittedSound", []).append(" ".join([pair,*words[1:]]))
         else:
             raise SystemExit("Unknown log record in "+group+" "+pair)
     require(not final_rows and not counts and not generations, "missing terminal snapshot")
+    no_surplus(report)
     for mode, entries in outcomes.items():
         verdict(mode, entries, pair[0])
     require(sorted(joined) == (sorted(cases) if group in ("observed","external") else []), "audit coverage")
