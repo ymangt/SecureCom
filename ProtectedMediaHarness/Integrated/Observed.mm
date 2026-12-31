@@ -5,6 +5,8 @@
 #error "No device-side observer"
 #endif
 #include "../../SecureMedia/Native/Gate.hpp"
+#define SC_SCHEDULING_BRIDGE 1
+#include "RestartScheduling.hpp"
 #include <mach/mach_time.h>
 #include <cstdlib>
 

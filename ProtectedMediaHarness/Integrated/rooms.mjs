@@ -31,6 +31,9 @@ const abrupt=process.env.SC_ABRUPT==='1';
 const probes=process.env.SC_SDK_PROBES==='1';
 const restartClock=process.env.SC_RESTART_CLOCK==='1';
 check(!restartClock || (probes && !receipts && !packaged && requested.length===1 && requested[0]==='recover'),'restart scope');
+// Only a synthetic feed requests scheduling. Keep the restart-only server
+// policy and elapsed-time report separate from the ordinary observer.
+const scheduleFeed=restartClock || observed;
 const sdkEvents=('quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner '+
     'second-track wrong-source lost-track token-change token-grant-change token-kind-change token-room-change '+
     'token-identity-change token-join-change token-extra-attribute token-issuer-change token-source-change '+
@@ -193,9 +196,9 @@ function endpoint(slot,initiator,target) {
         if(cmd==='feed') for (const side of ['input','samples']) {
             check(result.phase===side && result.early===0 && result.frames<=480*1500 && result.width===480 &&
                 result.blocks===result.times?.length && result.frames===result.blocks*480,'manual rendering');
-            if(restartClock) {
+            if(scheduleFeed) {
                 check(result.restartClock===true && result.times.every((t,i)=>
-                    Number.isSafeInteger(t) && t>0 && (!i || t>result.times[i-1])),'restart clock');
+                    Number.isSafeInteger(t) && t>0 && (!i || t>result.times[i-1])),'feed clock');
             }
             const pcm=Buffer.alloc(result.frames*4);
             for (let i=0;i<pcm.length;i+=8192) (await bytes(Math.min(8192,pcm.length-i))).copy(pcm,i);
@@ -525,7 +528,7 @@ async function trial(mode,initiator,first) {
         if(!await activate()) return;
         const markers=[];
         async function play(reverse) {
-            await both('feed',i=>({blocks:362,reverse,restartClock:restartClock || undefined,
+            await both('feed',i=>({blocks:362,reverse,restartClock:scheduleFeed || undefined,
                 data:syntheticAudio(Boolean(i)!==reverse?'B':'A').toString('base64')}));
             // Keep both clients running to collect the full independent ledger
             // even on a failed marker sequence. The verdict is mandatory below.
@@ -869,7 +872,7 @@ async function trial(mode,initiator,first) {
         if(probes) for(const [i,p] of peers.entries()) explain(i+1,p.last);
         console.error('check stopped',mode,step,state,error.receiptStage??'');
         const safe=['unsettled probe','duplicate pause','extra response at close','missing barrier','receipt not delivered','stall','relay ordering','barrier timeout','refusal','early input','not released',
-            'no decoder progress','invalid probes','manual rendering','empty playout','marker sequence',
+            'no decoder progress','invalid probes','manual rendering','empty playout','marker sequence','feed clock',
             'endpoint EOF','oversized response','fixture bytes','token order','state','lane closed',
             'replacement session','replacement identity','slow cancellation','no pending connection','redirect followed','signaling count','reconnect attempt',
             'ledger mismatch','downstream gap','checkpoint timeout','drain timeout','missing ledger','terminal','unexpected refusal','unclean refusal','unconfirmed stop','unclean stop','peer close',

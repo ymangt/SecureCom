@@ -17,6 +17,8 @@ private enum Stop: Error {
 #if SC_SDK_PROBES
 @_silgen_name("sc_fixture_release_ticket") private func releaseTicket() -> UInt64
 @_silgen_name("sc_fixture_permissions") private func permissions(_ ticket: UInt64) -> UInt32
+#endif
+#if SC_SDK_PROBES || SC_OBSERVER
 @_silgen_name("sc_fixture_begin_restart_transport") private func beginRestartTransport() -> UnsafeMutableRawPointer?
 @_silgen_name("sc_fixture_end_restart_transport") private func endRestartTransport(_ handle: UnsafeMutableRawPointer) -> Int32
 @_silgen_name("sc_fixture_restart_renderer") private func scheduleRenderer() -> Int32
@@ -32,9 +34,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var samples: [Float] = []
         var times: [UInt64] = []
         var recording = false
-        #if SC_SDK_PROBES
+        #if SC_SDK_PROBES || SC_OBSERVER
         enum Scheduling { case ordinary, requested, ready, failed }
         var scheduling = Scheduling.ordinary
+        #endif
+        #if SC_SDK_PROBES
         var ticket: UInt64 = 0
         // Permission at the start of the previous callback. Zero is unknown.
         var last: UInt32 = 0
@@ -48,7 +52,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     private let capturing: Bool
     private var open: UInt32 { capturing ? 0b011 : 0b101 }
     init(capturing: Bool) { self.capturing = capturing }
+    #endif
+    #if SC_SDK_PROBES || SC_OBSERVER
     func requestRestartScheduling() { state.withLock { $0.scheduling = .requested } }
+    #endif
+    #if SC_SDK_PROBES
     func observeRelease(_ ticket: UInt64) { state.withLock { $0.ticket = ticket } }
     var firstExcursion: [UInt32]? {
         state.withLock { $0.firstExcursion }.map { [$0.0,$0.1,$0.2] }
@@ -64,7 +72,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
         let samples = UnsafeBufferPointer(start:audioBuffer.rawBuffer(forChannel:0),count:audioBuffer.frames)
         state.withLock { value in
-            #if SC_SDK_PROBES
+            #if SC_SDK_PROBES || SC_OBSERVER
             if value.scheduling == .requested {
                 value.scheduling = scheduleRenderer() == 1 ? .ready : .failed
             }
@@ -142,7 +150,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var foreground, intent, presence: Bool?
         var blocks: Int?
         var race: String?
-        #if SC_SDK_PROBES
+        #if SC_SDK_PROBES || SC_OBSERVER
         var restartClock: Bool?
         #endif
     }
@@ -160,7 +168,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var retired: [StopSample]?
         #if SC_SDK_PROBES
         var checkpoint: String?
+        #endif
+        #if SC_SDK_PROBES || SC_OBSERVER
         var restartClock: Bool?
+        #endif
+        #if SC_SDK_PROBES
         var permissions: [UInt32]?
         var permitted: [Sound]?
         #endif
@@ -455,7 +467,12 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     guard let sample = request.data, sample.count == 96000 else { throw Stop.input }
                     try checkSilence()
                     let blocks = request.blocks ?? 362
-                    #if SC_SDK_PROBES
+                    #if SC_OBSERVER
+                    // An older controller must not silently run the observer
+                    // without scheduling its measured synthetic feeds.
+                    guard request.restartClock == true else { throw Stop.missingEvidence }
+                    #endif
+                    #if SC_SDK_PROBES || SC_OBSERVER
                     var transport: UnsafeMutableRawPointer?
                     if request.restartClock == true {
                         transport = beginRestartTransport()
@@ -467,7 +484,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     try await feed(sample,blocks:blocks,capture:capture,call:call)
                     let input = capture.finish()
                     let readings = [("input",input), ("samples",render.finish())]
-                    #if SC_SDK_PROBES
+                    #if SC_SDK_PROBES || SC_OBSERVER
                     if let active = transport {
                         transport = nil
                         guard endRestartTransport(active) == 1, input.scheduling == .ready else { throw Stop.missingEvidence }
@@ -478,7 +495,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                         var reply = Reply(phase:side,early:reading.early,width:reading.width,
                                           blocks:reading.count,frames:reading.samples.count)
                         reply.times = reading.times
-                        #if SC_SDK_PROBES
+                        #if SC_SDK_PROBES || SC_OBSERVER
                         reply.restartClock = request.restartClock
                         #endif
                         try emit(reply)
