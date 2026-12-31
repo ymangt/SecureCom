@@ -185,6 +185,7 @@ export function verifyHosted(dir, result, verifySide) {
             /^[AB](?:\.(?:log|boot|xcresult)|-[\w-]+\.json)$/.test(name),
             'unexpected evidence');
     }
+    const closed = {};
     for (const label of ['A','B']) {
         // The Xcode runner can succeed with zero matching methods. Require
         // the hosted check itself and both independent boot completions.
@@ -204,7 +205,12 @@ export function verifyHosted(dir, result, verifySide) {
             if (name.startsWith(label+'-') && name.endsWith('.json')) steps[name.slice(2,-5)] = data(name);
         }
         verifySide(label,steps);
+        closed[label] = steps.closed;
     }
+    // The last progress sample can precede retirement. Compare each final
+    // receive count with its peer's final sends. Untimed tails stay recorded.
+    assert(closed.A.received <= closed.B.sent, 'receive surplus at A');
+    assert(closed.B.received <= closed.A.sent, 'receive surplus at B');
     return result.scenario;
 }
 

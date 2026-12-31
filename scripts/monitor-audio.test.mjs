@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {verifyMonitoringRun,verifyMonitoringSide} from './monitor-audio.mjs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {verifyMonitoring,verifyMonitoringRun,verifyMonitoringSide} from './monitor-audio.mjs';
 
 function shutdown(departedMs, monitorMs=800) {
     return {monitorMs,departedMs,retiredMs:departedMs+10,acknowledgedMs:departedMs+20,
@@ -36,6 +39,25 @@ function check({run,steps}) {
     verifyMonitoringRun(run);
     verifyMonitoringSide(run,'A',steps);
 }
+
+test('a final receive surplus after the last monitoring sample fails in either direction',t=>{
+    const dir=mkdtempSync(join(tmpdir(),'minute-'));
+    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    const {run,steps}=example();
+    const store=(name,data)=>writeFileSync(join(dir,name+'.json'),JSON.stringify(data));
+    store('outcome',run);
+    for (const side of ['A','B']) {
+        writeFileSync(join(dir,side+'.log'),"testInitialAudioOnInstalledSimulator]' passed\n** TEST EXECUTE SUCCEEDED **\n");
+        for (const [key,value] of Object.entries(steps)) store(side+'-'+key,value);
+    }
+    assert.equal(verifyMonitoring(dir),'minute');
+    for (const side of ['A','B']) {
+        store(side+'-closed',{...steps.closed,received:steps.closed.received+1});
+        assert.throws(()=>verifyMonitoring(dir),/receive surplus/);
+        store(side+'-closed',steps.closed);
+    }
+    assert.equal(verifyMonitoring(dir),'minute');
+});
 
 test('local stop and service confirmation can complete in either order under the same deadline',()=>{
     const data=example();

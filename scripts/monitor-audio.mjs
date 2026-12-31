@@ -246,6 +246,7 @@ export function verifyMonitoringSide(run,side,steps,{legacy=false}={}) {
         return;
     }
     counts(first,'ms sent received inserted');
+    assert(last.sent>=first.sent, 'monitor send count');
     assert(steps['stage-10'].ms<=first.ms && first.ms<=closed.ms);
     assert(first.sent>0 && first.received>=first.inserted && first.inserted>0);
     assert(last.originalLeaseMs>0 && last.originalLeaseMs<=35000);
@@ -287,18 +288,7 @@ export function verifyMonitoring(dir,options) {
     if (run.scenario==='refusal') {
         assert.deepEqual(read('removed.json'),{caller:run.observer.initiator==='John'?'A':'B'});
     }
-    const samples=[];
-    const result=verifyHosted(dir,run,(side,steps)=>{
-        verifyMonitoringSide(run,side,steps,options);
-        samples.push(steps);
-    });
-    for (const [i,self] of samples.entries()) {
-        const peer=samples[1-i];
-        if (self.monitored) {
-            assert(self.observations.received<=peer.closed.sent && self.observations.sent>=self.monitored.sent);
-        }
-    }
-    return result;
+    return verifyHosted(dir,run,(side,steps)=>verifyMonitoringSide(run,side,steps,options));
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

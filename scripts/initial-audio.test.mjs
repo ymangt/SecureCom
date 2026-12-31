@@ -150,7 +150,7 @@ test('a denial needs an explicit off observation',()=>{
     assert.throws(()=>verifyEndpoint('denied',denied),/permission/);
 });
 
-test('first-call evidence requires each matching boot and successful test execution',t=>{
+function installedCall(t) {
     const root=mkdtempSync(join(tmpdir(),'AudioSetup.'));
     t.after(()=>rmSync(root,{recursive:true,force:true}));
     const dir=join(root,'cold-sample');
@@ -166,6 +166,26 @@ test('first-call evidence requires each matching boot and successful test execut
         save(side+'.log',passed);
     }
     const check=()=>verifyFiles(dir);
+    return {dir,save,boot,passed,check};
+}
+
+test('retirement compares final counts across phones without cancelling opposite differences',t=>{
+    const {save,check}=installedCall(t);
+    const close=(side,received)=>save(side+'-closed.json',JSON.stringify({...sample().closed,received}));
+    for (const side of ['A','B']) {
+        const peer=side==='A'?'B':'A';
+        close(peer,7);
+        assert.equal(check(),'cold');
+        close(side,9); // Earlier progress remains at seven. Totals still balance.
+        assert.throws(check,/receive surplus/);
+        close(side,8);
+        close(peer,8);
+    }
+    assert.equal(check(),'cold');
+});
+
+test('first-call evidence requires each matching boot and successful test execution',t=>{
+    const {dir,save,boot,passed,check}=installedCall(t);
     assert.equal(check(),'cold');
     for (const side of ['A','B']) {
         save(side+'.boot',boot(side==='A'?'B':'A'));
