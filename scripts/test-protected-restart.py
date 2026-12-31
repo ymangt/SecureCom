@@ -4,7 +4,6 @@ Calls that wait 30 seconds, and every next call, must meet every original
 limit. The other four restarts call immediately. The playback of those four
 calls is recorded and never passed. Every other check still applies to them.
 """
-from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -53,37 +52,96 @@ def is_quiet(state):
             and state["idlePercent"] >= 80)
 
 
+UNMATCHED = "unmatched marker ordinals / duration in blocks "
+
+
 def timing(lines):
-    """Measurements only. A late or missing label can leave no usable time."""
+    """Keep measured differences even on a failed or deferred call."""
     def numbers(tag, index):
         rows = [line.split() for line in lines if line.startswith(tag+" ")]
-        return [int(row[index]) for row in rows if row[index].lstrip("-").isdigit()]
-    return dict(labels=numbers("markers", 2), sequenceMs=numbers("markers", 5),
-                firstUs=numbers("markerLatencyUs", 3), lastUs=numbers("markerLatencyUs", 4),
-                gapUs=max(numbers("callbackGapUs", 3), default=0))
+        return [int(row[index]) for row in rows if len(row) > index and row[index].isdecimal()]
+    result = dict(labels=numbers("markers", 2), receivers=numbers("markers", 1),
+                  wrongSource=numbers("markers", 3), orderErrors=numbers("markers", 4),
+                  sequenceMs=numbers("markers", 5), firstUs=numbers("markerLatencyUs", 3),
+                  lastUs=numbers("markerLatencyUs", 4), gapUs=max(numbers("callbackGapUs", 3), default=0),
+                  permittedSound=[line for line in lines if line.startswith("permittedSound ")])
+    snapshots = [s for s in lines if s.startswith(("duplex recover ", "playback recover "))]
+    if len(snapshots) == 1:
+        rows = reader["positions"](snapshots[0], "22")
+        result["sendMinusReceive"] = [r[1]-rows[1-i][2] for i, r in enumerate(rows)]
+        result["excessSeals"] = [r[0]-r[1] for r in rows]
+    return result
+
+
+def delayed_playback(lines):
+    """Prove a measured receiver timing miss without accepting a bad sequence."""
+    ends = [i for i, line in enumerate(lines) if line.startswith("playback recover ")]
+    require(len(ends) == 1, "playback verdict")
+    end = ends[0]
+    tail = lines[end+1:]
+    require(tail and tail[0].rstrip() == "check stopped recover end [ 'closed', 'closed' ]" and
+            tail.count("Error: marker sequence") == 1 and
+            all(line.startswith(("file://", "    at ", "Node.js v")) or
+                line.strip() in ("^", "Error: marker sequence",
+                                 "throw Error(safe.includes(error.message)?error.message:'room verification');")
+                for line in tail[1:]), "playback failure")
+    report = dict(firstUs=[], lastUs=[], maxCallbackUs=0)
+    rows = reader["positions"](lines[end], "22")
+    reader["record_close"](report, "22", "recover", rows)
+    reader["no_surplus"](report)
+
+    records, long_runs = [], False
+    i = 0
+    while i < end:
+        line = lines[i]
+        if line.startswith(UNMATCHED):
+            # Node can wrap its array over several lines. A diagnostic belongs
+            # only to the receiver measurement immediately following it.
+            raw = line[len(UNMATCHED):]
+            i += 1
+            while i < end and (lines[i].startswith(" ") or lines[i] == "]"):
+                raw += lines[i]
+                i += 1
+            detail = json.loads(re.sub(r",\s*\]$", "]", raw))
+            require(isinstance(detail, list) and i+1 < end, "playback details")
+            line = lines[i]
+            marker, gap = line.split(), lines[i+1].split()
+            require(len(marker) == 7 and marker[0] == "markers" and len(gap) == 5 and
+                    (detail or not 6860 <= int(marker[5]) <= 7150), "playback duration")
+            previous, limit = -1, 0
+            for run in detail:
+                require(isinstance(run, list) and len(run) == 3 and all(type(v) is int for v in run),
+                        "marker details")
+                label, length, start = run
+                # An in-range run listed by decodeMarkers is an order error.
+                # A label with fewer than four confident windows is insufficient.
+                require(previous < label < 50 and length > 19 and limit <= start and
+                        start+length <= int(gap[4]), "marker duration")
+                previous, limit = label, start+length
+                long_runs = True
+        words = line.split()
+        if words and words[0] == "permittedSound":
+            reader["read_permission"](report, "sdk", "22", words)
+        else:
+            records.append(words)
+        i += 1
+    missed = reader["read_markers"](report, records, 2, measure_delays=True)
+    require(missed or long_runs, "no measured timing failure")
 
 
 def classify(lines, status):
-    """Return passed, playback or failed. Only a call whose sole failure is playback gets the second."""
+    """Only a fully measured timing failure can be considered for deferral."""
     lines = [line for line in lines if line]
     if status == 0:
         require(lines and lines[-1] == "trials 1 2 2", "restart completion")
         report = dict(firstUs=[], lastUs=[], maxCallbackUs=0, trials=0)
         reader["read_trials"](report, "sdk", "22", lines[:-1], {"recover"})
         return "passed"
-    ends = [i for i, line in enumerate(lines) if line.startswith("playback recover ")]
-    if (status != 1 or len(ends) != 1 or [s for s in lines if s.startswith("Error: ")] != ["Error: marker sequence"] or
-            lines[ends[0]+1:][:1] != ["check stopped recover end [ 'closed', 'closed' ] "]):
+    if status != 1:
         return "failed"
-    known = ("source ", "markers ", "callbackGapUs ", "markerLatencyUs ", "unmatched marker ordinals ",
-             "permittedSound ")
-    measured = [line for line in lines[:ends[0]] if line.startswith(known[:4])]
-    # A long list of unmatched labels can continue on indented lines.
-    if (any(not line.startswith((*known, " ", "]")) for line in lines[:ends[0]]) or
-            Counter(line.split()[0] for line in measured) != dict(source=4, markers=4, callbackGapUs=8, markerLatencyUs=4)):
-        return "failed"
-    rows = reader["positions"](lines[ends[0]], "22")
-    if any(rows[1-i][2] > row[1] for i, row in enumerate(rows)):
+    try:
+        delayed_playback(lines)
+    except (SystemExit, ValueError, TypeError, IndexError):
         return "failed"
     return "playback"
 
@@ -100,6 +158,11 @@ def verify(dest):
     require({p.name for p in dest.iterdir()} == {*OUTPUTS, "results.sha256"}, "restart files")
     require((dest/"results.sha256").read_text() == manifest(dest/name for name in OUTPUTS), "restart results")
     require((dest/"inputs.sha256").read_text() == inputs(dest.parent), "restart inputs")
+    read_calls(dest)
+
+
+def read_calls(dest):
+    """Reconcile call records after the input and result inventories match."""
     require(is_quiet(json.loads((dest/"quiet.json").read_text())), "quiet Mac")
     for n in range(len(ROUNDS)):
         boot = (dest/f"{n}-boot.log").read_text()

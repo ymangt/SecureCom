@@ -265,9 +265,61 @@ def read_role(report, group, pair, log):
     read_trials(report, group, pair, lines[:-1], cases)
 
 
+def read_permission(report, group, pair, words):
+    # The previous callback binds capture only. Both current readings bind
+    # each direction, including when a later marker misses a timing limit.
+    require(group == "sdk" and len(words) == 8 and {words[1], words[2]} <= {"1", "2"} and
+            words[3] in ("capture", "render") and words[4].isdecimal() and int(words[4]) > 0 and
+            words[5] in ("unobserved", "closed", "capture", "render", "both") and
+            set(words[5 if words[3] == "capture" else 6:]) <= {words[3], "both"}, "permitted sound")
+    report.setdefault("permittedSound", []).append(" ".join([pair, *words[1:]]))
+
+
+def read_markers(report, records, generations, *, measure_delays=False):
+    """Each feed prints four measurement/callback pairs followed by two delays.
+
+    A restart failure can measure late output separately. Source quality,
+    label identity, order, minimum confidence and coverage always apply.
+    """
+    require(len(records) == 10*generations, "marker coverage")
+    missed = False
+    for g in range(generations):
+        batch = records[g*10:g*10+10]
+        seen = set()
+        for words, callback in zip(batch[:8:2], batch[1:8:2]):
+            require(len(words) == 7 and words[0] in ("source", "markers") and words[1] in ("1","2")
+                    and words[2:5] == ["50","0","0"] and all(s.isdecimal() for s in words[5:])
+                    and 4 <= int(words[6]) <= 19, "marker identity")
+            tag, slot = words[:2]
+            require((tag, slot) not in seen, "marker coverage")
+            seen.add((tag, slot))
+            side = "input" if tag == "source" else "samples"
+            require(len(callback) == 5 and callback[:3] == ["callbackGapUs", slot, side]
+                    and all(s.isdecimal() for s in callback[3:]) and int(callback[3]) > 0
+                    and 686 <= int(callback[4]) <= 1500, "callback samples")
+            report["maxCallbackUs"] = max(report["maxCallbackUs"], int(callback[3]))
+            duration = int(words[5])
+            require(duration % 10 == 0 and 50*int(words[6]) <= duration//10 <= int(callback[4]),
+                    "marker identity")
+            if not 6860 <= duration <= 7150:
+                require(measure_delays and tag == "markers", "marker identity")
+                missed = True
+        for slot, words in zip("12", batch[8:]):
+            require(len(words) == 5 and words[:3] == ["markerLatencyUs", str(g+1), slot],
+                    "marker generations")
+            require(all(s.isdecimal() for s in words[3:]), "marker delay")
+            first, last = map(int, words[3:])
+            if max(first, last) > 250000:
+                require(measure_delays, "marker delay")
+                missed = True
+            report["firstUs"].append(first)
+            report["lastUs"].append(last)
+    return missed
+
+
 def read_trials(report, group, pair, lines, cases):
     outcomes = {m:[] for m in cases}
-    joined, counts, generations = [], Counter(), Counter()
+    joined, measurements = [], []
     final_rows = {}
     for line in lines:
         words = line.split()
@@ -288,12 +340,8 @@ def read_trials(report, group, pair, lines, cases):
             # Markers before a duplex verdict belong to this trial. Generation
             # two cannot be covered by a second copy of the first generation.
             n = 0 if group in {"package","external"} else {"markers":1,"recover":2}.get(mode,0)
-            require(counts == Counter({(key,slot):n for slot in "12" for key in
-                        ("markers","source","input","samples","markerLatencyUs")}), "marker coverage")
-            require(generations == Counter((str(g),s) for g in range(1,n+1) for s in "12"),
-                    "marker generations")
-            counts.clear()
-            generations.clear()
+            read_markers(report, measurements, n)
+            measurements.clear()
             if group in ("observed", "external"):
                 # The independent totals have the *peer's* receiver data.
                 require(mode in final_rows, "missing audit before final snapshot")
@@ -310,34 +358,13 @@ def read_trials(report, group, pair, lines, cases):
             summary = json.loads(line.split(" ",2)[2])
             receipts(report, group, mode, summary)
             final_rows[mode] = summary["totals"][-2:]
-        elif tag in ("markers", "source"):
-            require(len(words)==7 and words[2:5] == ["50","0","0"] and 6860 <= int(words[5]) <= 7150 and
-                    4 <= int(words[6]) <= 19, "marker identity")
-            counts[tag,mode] += 1
-        elif tag == "callbackGapUs":
-            require(len(words)==5 and words[2] in ("input","samples") and int(words[3])>0 and
-                    686<=int(words[4])<=1500, "callback samples")
-            counts[words[2],mode] += 1
-            report["maxCallbackUs"] = max(report["maxCallbackUs"],int(words[3]))
-        elif tag == "markerLatencyUs":
-            require(len(words)==5, "marker timing record")
-            generations[mode,words[2]] += 1
-            counts[tag,words[2]] += 1
-            first, last = map(int,words[3:])
-            require(0 <= first <= 250000 and 0 <= last <= 250000, "marker delay")
-            report["firstUs"].append(first)
-            report["lastUs"].append(last)
+        elif tag in ("markers", "source", "callbackGapUs", "markerLatencyUs"):
+            measurements.append(words)
         elif tag == "permittedSound":
-            # Only the SDK client can show that its own direction was open. The
-            # first reading is from the callback before and only binds capture.
-            require(group=="sdk" and len(words)==8 and {words[1],words[2]} <= {"1","2"} and
-                    words[3] in ("capture","render") and int(words[4])>0 and
-                    words[5] in ("unobserved","closed","capture","render","both") and
-                    set(words[5 if words[3]=="capture" else 6:]) <= {words[3],"both"}, "permitted sound")
-            report.setdefault("permittedSound", []).append(" ".join([pair,*words[1:]]))
+            read_permission(report, group, pair, words)
         else:
             raise SystemExit("Unknown log record in "+group+" "+pair)
-    require(not final_rows and not counts and not generations, "missing terminal snapshot")
+    require(not final_rows and not measurements, "missing terminal snapshot")
     no_surplus(report)
     for mode, entries in outcomes.items():
         verdict(mode, entries, pair[0])

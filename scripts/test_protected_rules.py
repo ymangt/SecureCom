@@ -145,6 +145,67 @@ class RestartTests(unittest.TestCase):
         listed = late[:2]+["unmatched marker ordinals / duration in blocks [", "  [ 29, 27, 448 ],", "]"]+late[2:]
         self.assertEqual(restart["classify"](listed, 1), "playback")
 
+    def test_a_timing_miss_cannot_hide_other_failures(self):
+        late = call(longest=7400, last=487_502, verdict="playback")
+        for old, new in [
+            ("markers 2 50 0 0 7400", "markers 2 52 0 2 7400"),
+            ("markers 2 50 0 0", "markers 2 49 0 0"),
+            ("markers 2 50 0 0", "markers 2 50 1 0"),
+            ("markers 2 50 0 0", "markers 2 50 0 2"),
+            ("source 1 50 0 0 7000", "source 1 50 0 0 7330"),
+            ("source 2 50", "source 2 49"),
+            ("markers 2 50", "markers 1 50"),
+            ("markerLatencyUs 2 1", "markerLatencyUs 1 1"),
+            ("markerLatencyUs 1 2", "markerLatencyUs 1 1"),
+            ("40000 487502", "-1 487502"),
+            ("input 15000 782", "input 15000 0"),
+            ("samples 15000", "input 15000"),
+            ("samples 15000", "samples invalid"),
+            ("Error: marker sequence", "extra failure\nError: marker sequence"),
+        ]:
+            with self.subTest(new=new):
+                self.assertIn(old, "\n".join(late))
+                self.assertEqual(restart["classify"]([s.replace(old,new) for s in late], 1), "failed")
+        self.assertEqual(restart["classify"](call(verdict="playback"), 1), "failed")
+
+    def test_receiver_duration_evidence_is_bound_to_a_real_label(self):
+        lines = call(verdict="playback")
+        prefix = "unmatched marker ordinals / duration in blocks "
+        def check(detail):
+            return restart["classify"](lines[:2]+[prefix+detail]+lines[2:], 1)
+        self.assertEqual(check("[ [ 29, 25, 447 ] ]"), "playback")
+        for detail in ("[]", "[ [ 3, 10, 468 ] ]", "[ [ 51, 28, 400 ] ]", "[ [ 29, 25, 782 ] ]",
+                       "[ [ 29, 25, 447 ], [ 29, 25, 475 ] ]", "[ 1", "unknown"):
+            with self.subTest(detail=detail):
+                self.assertEqual(check(detail), "failed")
+        self.assertEqual(restart["classify"]([prefix+"[ [ 29, 25, 447 ] ]"]+lines, 1), "failed")
+
+    def test_timing_failure_keeps_sound_and_close_checks(self):
+        lines = call(last=300_000, verdict="playback")
+        sound = "permittedSound 1 2 render 1 closed both both"
+        self.assertEqual(restart["classify"]([sound]+lines, 1), "playback")
+        for invalid in (sound.replace("render", "capture"), sound.replace("both both", "closed both"),
+                        sound.replace("1 2", "1 3"), sound.replace("1 2", "3 2"), sound+" other"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(restart["classify"]([invalid]+lines, 1), "failed")
+        summary = restart["timing"]([sound]+lines)
+        self.assertEqual(summary["sendMinusReceive"], [10, 0])
+        self.assertEqual(summary["permittedSound"], [sound])
+        self.assertEqual(summary["orderErrors"], [0]*4)
+
+    def test_generations_cannot_pool_measurements(self):
+        def swap_receivers(lines):
+            # Each receiver still has its own callback and two readings in
+            # total, but one generation saw phone 2 twice and the other saw 1 twice.
+            lines[2:4], lines[16:18] = lines[16:18], lines[2:4]
+            return lines
+
+        with self.assertRaises(SystemExit):
+            restart["classify"](swap_receivers(call()), 0)
+        late = call(last=300_000, verdict="playback")
+        self.assertEqual(restart["classify"](late, 1), "playback")
+        self.assertEqual(restart["classify"](swap_receivers(late), 1), "failed")
+
     def test_other_failures_still_block(self):
         late = call(longest=7330, verdict="playback")
         fence = "startup fence 1 invalid-earlyRender closed closed closed"
