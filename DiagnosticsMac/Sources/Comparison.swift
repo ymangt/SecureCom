@@ -193,7 +193,7 @@ struct MetricComparison: View {
     }
     VStack(alignment: .leading, spacing: 10) {
       Text("Performance").font(.headline)
-      Text("A and B refer to the selected phones. A dash means the measurement is unavailable. Standard Release has no internal app events.")
+      Text("A and B refer to the selected phones. A dash means the measurement is unavailable. Production has no internal app events.")
       Text("Screen timing is bounded by two checks or the start of the phase. Delayed means a read took over 1 s or the window exceeded 1.5 s. Unavailable means no qualifying result.")
         .font(.callout).foregroundStyle(.secondary)
       Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {

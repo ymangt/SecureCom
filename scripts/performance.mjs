@@ -141,6 +141,9 @@ export function performanceRows(result,data) {
         }
         const clocksOK=origin=>origin && !result.analysis.rejected.some(x=>x.reason==='clock') &&
             !backend.some(e=>e.epoch===origin.epoch && Math.abs(e.wall-origin.wall-e.ms+origin.ms)>100);
+        if (!grant && end?.termination==='declined' && call.epoch===end.epoch && end.ms>=call.ms) {
+            add(prefix+'creation to decline',unit(end.ms-call.ms));
+        }
         if (clocksOK(grant) && end?.epoch===grant.epoch && end.wall>=grant.wall+7000 && !data.truncated &&
             !data.incomplete && devices.every(items=>items.some(s=>s.start<=grant.wall &&
                 (!s.processLost || s.processLost>grant.wall+7000)))) {
@@ -181,17 +184,20 @@ export function performanceRows(result,data) {
         };
         const losses=data.segments.filter(s=>s.processLost>=grant?.wall && s.processLost<(end?.wall??data.stop));
         const firstLoss=Math.min(...losses.map(s=>s.processLost));
-        observe('grant to observed Live',grant,'live',firstLoss<Infinity ? {wall:firstLoss}:end??created[index+1]);
+        if (grant || end?.termination!=='declined')
+            observe('grant to observed Live',grant,'live',firstLoss<Infinity ? {wall:firstLoss}:end??created[index+1]);
         if (clocksOK(grant) && losses.length===1 && end?.epoch===grant.epoch) {
             const lost=losses[0];
             const origin={wall:firstLoss,ms:grant.ms+firstLoss-grant.wall,epoch:grant.epoch};
             const next=devices[sources.indexOf(lost.source)]?.filter(s=>s.start>firstLoss && s.start<end.wall);
+            // Hangup can end the pause before the dismissed app is relaunched.
+            const until=next?.[0]?.start??end.wall;
+            observe('loss to observed mic pause',origin,'paused',{wall:until});
+            const interruptions=events.filter(e=>e.kind==='presence' && e.reason==='interrupted' &&
+                e.slot===sources.indexOf(lost.source)+1 && e.wall>=grant.wall && e.wall<until);
+            if (interruptions.length===1) interval('backend link loss to paused mic',interruptions[0],
+                e=>e.kind==='peerPause' && e.reason==='confirmed' && e.source!==lost.source);
             if (next?.length===1) {
-                observe('loss to observed mic pause',origin,'paused',{wall:next[0].start});
-                const interruptions=events.filter(e=>e.kind==='presence' && e.reason==='interrupted' &&
-                    e.slot===sources.indexOf(lost.source)+1 && e.wall>=grant.wall && e.wall<next[0].start);
-                if (interruptions.length===1) interval('backend link loss to paused mic',interruptions[0],
-                    e=>e.kind==='peerPause' && e.reason==='confirmed' && e.source!==lost.source);
                 both(prefix+'relaunch to observed Join',(_,source)=>{
                     if (source!==lost.source) return;
                     const join=next[0].samples.find(x=>x.request>=next[0].start && x.until<end.wall && x.states?.includes('join'));

@@ -358,9 +358,30 @@ test('managed tests reject a stale backend before preparing installations',async
     const c=new Controller(folder(t));
     const p={mode:'simulator',ports:[8787,7880,7882],port:18444,approval:'http://127.0.0.1:8787',
         host:'127.0.0.1',minutes:1,together:true,deviceHub:true,variant:'standard',A:'first',B:'second'};
-    c.serviceStatus=async()=>({protocol:1,ready:true,phones:false,port:8787,build:'stale'});
+    c.serviceStatus=async()=>({protocol:1,ready:true,phones:false,port:8787,approval:p.approval,media:'ws://127.0.0.1:7880',build:'stale'});
     await assert.rejects(c.start(p),/backend-build-mismatch/);
     assert.equal(c.lib.runs.size,0);
+});
+
+test('managed simulator attachment checks both origins and enrollment independently',async t=>{
+    const c=new Controller(folder(t));
+    t.after(()=>{ for(const {server} of c.listeners.values()) server.close(); });
+    const p={mode:'simulator',host:'127.0.0.1',ports:[22787,22880,22882],port:22444,
+        approval:'http://127.0.0.1:22787',together:true,minutes:1};
+    const active={protocol:1,ready:true,port:22787,phones:false,approval:p.approval,
+        media:'ws://127.0.0.1:22880',enrollment:'default',build:c.build};
+    for(const change of [{port:undefined},{approval:undefined},{approval:'http://127.0.0.1:8787'},
+        {media:undefined},{media:'ws://127.0.0.1:7880'},{media:'wss://remote.example'},{enrollment:'iphone17'}]) {
+        c.serviceStatus=async()=>({...active,...change});
+        await assert.rejects(c.start(p),/different-backend-running/);
+        await assert.rejects(c.start({...p,together:false}),/different-backend-running/);
+        assert.equal(c.lib.runs.size,0);
+    }
+    c.serviceStatus=async()=>active;
+    const run=await c.start({...p,together:false});
+    c.serviceStatus=async()=>({...active,media:'ws://127.0.0.1:23001'});
+    await assert.rejects(c.act({action:'launch',run:run.run,source:'A'}),/different-backend-running/);
+    assert.equal(run.launches.length,0);
 });
 
 test('simulator defaults run the npm start entry point and never override its media ports',()=>{
@@ -407,6 +428,8 @@ test('real simulator backend starts alone, joins a test, survives test stop, and
     const initial=await status();
     assert.equal(initial.ready,true);
     assert.equal(initial.serviceMode,'simulator');
+    assert.equal(initial.serviceApproval,p.approval);
+    assert.equal(initial.serviceMedia,'ws://127.0.0.1:22880');
     assert.equal(initial.serviceRecording,false);
     assert.equal(initial.runs.length,0);
     await assert.rejects(start(),/already-running/);
@@ -476,7 +499,7 @@ test('Device Hub launch waits for backend and offers attach for already running 
         calls.push('backend');
         c.lib.reserve(r,'N').build=build;
     };
-    c.adapter.check=async(_,key)=>({running:key==='first'});
+    c.adapter.check=async(_,key)=>({debug:true,running:key==='first'});
     c.adapter.provision=async(_,key,ticket,action)=>{
         calls.push([key,action]);
         return {build};
@@ -570,6 +593,63 @@ test('Mac observations discard private text and reject other processes',async()=
     assert.equal(cpuMillis('bad'),undefined);
 });
 
+test('retired simulator builds cannot start, retry, attach or relaunch, but remain reviewable',async t=>{
+    const {prepare,variants}=await import('./performance.mjs');
+    assert.deepEqual(variants,['standard','instrumented','developer']);
+    const root=folder(t), c=new Controller(root);
+    const p={...profile,approval:'http://127.0.0.1:8787',port:18444,ports:[8787,7880,7882],
+        minutes:5,together:true,A:'one',B:'two',deviceHub:true,variant:'optimizedDeveloper',image:build};
+    c.serviceStatus=async()=>assert.fail('must reject before preflight');
+    for (const variant of [p.variant,'unknown','',false]) {
+        await assert.rejects(c.act({...p,action:'start',variant}),/invalid-variant/);
+        await assert.rejects(prepare({}, {...p,variant}),/invalid-variant/);
+    }
+    assert.equal(c.lib.runs.size,0);
+    // Model an earlier helper exiting with one retry queued and a log already collected.
+    const old=c.lib.create({...p,B:undefined},5), a=c.lib.reserve(old,'A');
+    const bytes=raw(old,a);
+    c.lib.admit(old,a,bytes,{bytes:bytes.length,sha256:digest(bytes)});
+    const queued=c.lib.reserve(old,'A');
+    queued.error='waiting-for-device';
+    queued.at-=15000;
+    c.lib.save(old,queued,'launch-unconfirmed');
+    const restored=new Controller(root);
+    const r=restored.lib.runs.get(old.run);
+    restored.serviceStatus=c.serviceStatus;
+    restored.adapter={devices:async()=>assert.fail('must reject before discovery')};
+    const before=structuredClone(r);
+    await assert.rejects(restored.launch(r,'A',false),/invalid-variant/);
+    for (const request of [{action:'assign',source:'B',key:'two'}, {action:'launch',source:'N'},
+        {action:'launch',source:'A',attach:true}, {action:'launch',source:'A',recoverInterrupted:true}]) {
+        await assert.rejects(restored.act({run:r.run,...request}),/invalid-variant/);
+    }
+    await restored.tick();
+    assert.deepEqual(r,before);
+    assert.equal(restored.snapshot(null).runs[0].variant,p.variant);
+    await restored.act({action:'stop',run:r.run});
+    await restored.publish(r);
+    assert.equal(r.publishError,false);
+    assert.equal(r.revisions.length,1);
+    const out=join(restored.lib.dir(r),r.revisions[0].out);
+    const manifest=regular(join(out,'manifest.json'));
+    assert.equal(digest(manifest),r.revisions[0].digest);
+    assert.equal(JSON.parse(manifest).configuration.variant,p.variant);
+    assert.deepEqual(regular(join(out,name(a))),bytes);
+});
+
+test('installed Debug sessions reject Release images before issuing a phone ticket',async t=>{
+    const c=new Controller(folder(t));
+    const r=c.lib.create({...profile,deviceHub:true,A:'one',B:'two'},1);
+    c.adapter.boot=async()=>({id:'one'});
+    for (const debug of [false,undefined]) {
+        c.adapter.check=async()=>({build,running:true,debug});
+        await c.launch(r,'A',true);
+        assert.equal(r.launches.at(-1).error,'install-debug');
+        assert.equal(r.launches.at(-1).tokenHash,undefined);
+        await assert.rejects(c.adapter.provision('simulator','one',{},'attach'),/install-debug/);
+    }
+});
+
 test('standard launch uses no managed arguments and creates no phone transfer ticket',async t=>{
     const c=new Controller(folder(t));
     const r=c.lib.create({...profile,deviceHub:true,variant:'standard',image:build,A:'one',B:'two'},1);
@@ -644,6 +724,11 @@ test('rejoin time is anchored to the returning participant and excludes the oper
     assert.equal(metric('rejoin request to observed Live').a,'2970 ms');
     auth.slot=1;
     assert.equal(metric('rejoin request to observed Live'),undefined);
+    // A relaunch after hangup still has a measurable pause, with no Join or rejoin.
+    data.segments[2]={source:'B',start:13100,samples:[seen(13500,'ready')]};
+    assert.equal(metric('observed mic pause').a,'3010 ms');
+    assert.equal(metric('relaunch to observed Join'),undefined);
+    assert.equal(metric('rejoin request to observed Live'),undefined);
 });
 
 test('Live windows account for observer cost and never cross a process exit',async()=>{
@@ -717,4 +802,64 @@ test('screen quality distinguishes a delayed window from a slow final read and m
     assert.equal(screenQuality({read:100,low:0,observed:8800}),'Delayed');
     assert.equal(screenQuality({read:1700,low:0,observed:500}),'Delayed');
     assert.equal(screenQuality({read:600,low:120,observed:1300}),'Bounded');
+});
+
+test('Live windows after Join use closer spaced independent reads only in expanded trials',async()=>{
+    const {Monitor}=await import('./performance.mjs');
+    const {observation,screenQuality}=await import('../scripts/performance.mjs');
+    const monitor=new Monitor({profile:{variant:'standard'}});
+    const channel={active:()=>true,reserved:101};
+    monitor.channels.set('A',channel);
+    const release={source:'A',operation:'release',version:101,transition:true};
+    const pending={states:['active','mic']};
+    // Measured reads from the prior visible recovery. The old 220 ms sleep
+    // alone puts their combined observation interval over 1.5 seconds.
+    const grade=()=>{
+        const request=1096+monitor.readDelay(pending,0);
+        return screenQuality(observation([{samples:[
+            {...pending,request:429,until:1096,readMs:667},
+            {states:['active','live'],request,until:request+641,readMs:641}
+        ]}],0,4000,'live'));
+    };
+    assert.equal(grade(),'Delayed');
+    monitor.observation({...release,version:100});
+    assert.equal(grade(),'Delayed');
+    monitor.observation(release);
+    assert.equal(grade(),'Bounded');
+    assert.equal(monitor.readDelay({states:['active','live','mic']},0),330);
+    assert.equal(monitor.readDelay({states:['ready']},0),220);
+    assert.equal(monitor.readDelay({unavailable:true},2),700);
+    monitor.transitionUntil=performance.now()-1;
+    assert.equal(grade(),'Delayed');
+    channel.reserved=101;
+    monitor.observation({...release,transition:false});
+    assert.equal(grade(),'Delayed');
+});
+
+test('recovery order keeps every aligned Live update in the current launch regardless of raw wall time',async()=>{
+    const {renewalOrder}=await import('../scripts/assertions-v3.mjs');
+    const confirmed={source:'N',epoch:'server',seq:10,wall:11000,ms:1000,call:'call'};
+    const screen={request:11001,until:11015,states:['live']};
+    const data={variant:'instrumented',segments:[
+        {source:'A',epoch:'a',samples:[{states:['live']},{states:['paused'],request:9000,until:9010},screen]},
+        {source:'B',epoch:'b',processLost:8999,samples:[{states:['live']}]},
+        {source:'B',epoch:'c',samples:[screen]}
+    ]};
+    const live=(source,epoch,seq)=>({source,epoch,seq,kind:'render',live:true,call:'call',wall:8000});
+    const files=[[live('A','a',1),{source:'A',epoch:'a',kind:'peerPause',reason:'confirmed',seq:2,call:'call'},
+        live('A','a',3),live('A','a',4)],[live('B','b',1)],[live('B','c',1)]];
+    const aligned={server:'server',low:1010,high:1020};
+    const order=['A/a/3','A/a/4','B/c/1'].map(ref=>({ref,aligned}));
+    const check=()=>renewalOrder({confirmed,files,data,analysis:{order},returningSource:'B'});
+    for (const [low,high,status] of [[1001,1002,'pass'],[1000,1010,'inconclusive'],[990,1000,'inconclusive'],
+        [995,1005,'inconclusive'],[990,999,'fail']]) {
+        order[0].aligned={...aligned,low,high};
+        assert.equal(check(),status);
+    }
+    order[0].aligned={...aligned,server:'previous'};
+    assert.equal(check(),'inconclusive');
+    order[0].aligned=undefined;
+    assert.equal(check(),'inconclusive');
+    order[2].aligned={...aligned,low:800,high:900};
+    assert.equal(check(),'fail');
 });

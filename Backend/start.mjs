@@ -6,16 +6,14 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMedia } from './media.mjs';
-import { capture } from './diagnostics.mjs';
+import { capture, requireBackendBuild } from './diagnostics.mjs';
 import { managed } from './managed.mjs';
-import { phoneProfile } from './phone-policy.mjs';
+import { phoneProfile, servicePorts, serviceProfile } from './phone-policy.mjs';
 import { createService } from './server.mjs';
 
 const phones = process.argv[2] === 'phones';
 const control = process.env.SC_CONTROL;
 const directory = (control && process.env.SC_SERVICE_DIR ? process.env.SC_SERVICE_DIR + '/' : undefined) ?? fileURLToPath(new URL(phones ? './private/phones/' : './private/', import.meta.url));
-const [port, mediaPort, udpPort] = control && process.env.SC_PORTS
-    ? process.env.SC_PORTS.split(',').map(Number) : [phones ? 8788 : 8787,7880,7882];
 // Only the enrollment store changes. Ports, media config and the server stay shared.
 const enrollment = process.env.SC_SIMULATOR_PROFILE ?? 'default';
 function enrollmentDirectory() {
@@ -37,6 +35,23 @@ let server;
 let shutdown;
 let stopping = false;
 let diagnostics;
+// A local server may miss the first shutdown signal during startup. Only
+// signal the process we spawned, after room cleanup. Keep the total below
+// the controller's 18 s timeout, including a 12 s drain and a 500 ms flush.
+async function stopLocalMedia() {
+    if (!child?.pid || child.exitCode!==null || child.signalCode!==null) return true;
+    const exited = once(child,'exit').then(()=>true,()=>false);
+    const wait = ms => Promise.race([exited,delay(ms,false,{ref:false})]);
+    for (const grace of [2000,750]) {
+        child.kill('SIGTERM');
+        if (await wait(grace)) return true;
+    }
+    // Even a successful forced exit is not evidence of a graceful stop.
+    child.kill('SIGKILL');
+    if (!await wait(750)) child.unref();
+    return false;
+}
+
 async function stop(code) {
     if (stopping) return;
     stopping = true;
@@ -44,13 +59,12 @@ async function stop(code) {
     // Keep local LiveKit available until room cleanup completes or times out.
     const drained = await shutdown?.();
     server?.closeAllConnections();
-    let mediaStopped=true;
-    if (child && child.exitCode===null && child.signalCode===null && child.pid) {
-        const exited = once(child,'exit').then(()=>true,()=>false);
-        child.kill();
-        mediaStopped=await Promise.race([exited,delay(2000,false,{ref:false})]);
+    const mediaStopped = await stopLocalMedia();
+    if (!mediaStopped) {
+        process.exitCode = 1;
+        console.error('Local LiveKit shutdown could not be confirmed.');
     }
-    diagnostics?.emit('drained', { reason: drained ? 'success' : 'unconfirmed' });
+    diagnostics?.emit('drained', { reason: drained && mediaStopped ? 'success' : 'unconfirmed' });
     if (diagnostics && drained !== false) {
         const saved = await Promise.race([diagnostics.close(), delay(500, false, { ref: false })]);
         if (saved === false) console.error('Diagnostic flush incomplete. Check the epoch footer.');
@@ -61,6 +75,8 @@ async function stop(code) {
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => stop(0));
 
 async function start() {
+    requireBackendBuild();
+    const [port, mediaPort, udpPort] = servicePorts(process.env, phones);
     const required = JSON.parse(readFileSync(new URL('./package.json', import.meta.url))).engines.node;
     if (process.versions.node !== required) throw new Error(`SecureCom requires Node ${required}. Run bash scripts/install-node.sh and use npm start.`);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -74,6 +90,7 @@ async function start() {
             throw new Error('Provide private/phones deployment.json, matching livekit.json and HTTPS files. Check private address, owner and permissions.');
         }
     } else {
+        approval = `http://127.0.0.1:${port}`;
         const apiKey = `demo-${randomBytes(8).toString('hex')}`;
         const apiSecret = randomBytes(32).toString('hex');
         settings = { url: `ws://127.0.0.1:${mediaPort}`, apiKey, apiSecret };
@@ -109,12 +126,13 @@ async function start() {
         if (!ready || exited) throw new Error('Local LiveKit did not start. Check that livekit-server is installed and ports 7880 and 7882 are free.');
     }
 
+    const profile = serviceProfile({approval,media:settings.url},phones);
     const media = createMedia({ ...settings, cloud: phones });
     if (control) {
         process.umask(0o077);
         diagnostics = managed(control,phones,()=>diagnosticState?.() ?? {},process.env.SC_ARM,
             ()=>!!server?.listening && !stopping,
-            process.env.SC_MANAGED_BY_APP==='1' ? {port,enrollment,bind,approval,shutdown:()=>stop(0)} : undefined);
+            {port,enrollment,bind,...profile,shutdown:process.env.SC_MANAGED_BY_APP==='1' ? ()=>stop(0) : undefined});
     } else if (process.env.SC_RUN) {
         const failed = () => console.error('Diagnostic writer unavailable. Check the private output folder.');
         try {
@@ -124,7 +142,7 @@ async function start() {
         } catch { failed(); }
     }
     ({ server, shutdown, diagnosticState } = createService({
-        directory: approvalDirectory, media, tls, diagnostics,
+        directory: approvalDirectory, media, tls, diagnostics, profile,
         reportCleanup: event => console.info('Media cleanup', JSON.stringify(event)),
     }));
     server.listen(port, bind);

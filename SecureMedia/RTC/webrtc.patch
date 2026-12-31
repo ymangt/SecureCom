@@ -1,0 +1,857 @@
+diff --git a/audio/audio_transport_impl.cc b/audio/audio_transport_impl.cc
+index 38ebf3a1c1..9d4aa3cb40 100644
+--- a/audio/audio_transport_impl.cc
++++ b/audio/audio_transport_impl.cc
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright (c) 2016 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -145,6 +146,7 @@ int32_t AudioTransportImpl::RecordedDataIsAvailable(
+     uint32_t& /*new_mic_volume*/,
+     std::optional<int64_t>
+         estimated_capture_time_ns) {  // NOLINT: to avoid changing APIs
++  sc_media::Scope media_scope;
+   RTC_DCHECK(audio_data);
+   RTC_DCHECK_GE(number_of_channels, 1);
+   RTC_DCHECK_LE(number_of_channels, 2);
+@@ -187,10 +189,8 @@ int32_t AudioTransportImpl::RecordedDataIsAvailable(
+   }
+ 
+   RTC_DCHECK_GT(audio_frame->samples_per_channel_, 0);
+-  if (async_audio_processing_)
+-    async_audio_processing_->Process(std::move(audio_frame));
+-  else
+-    SendProcessedData(std::move(audio_frame));
++  if (async_audio_processing_) return -1;
++  SendProcessedData(std::move(audio_frame));
+ 
+   return 0;
+ }
+@@ -203,6 +203,11 @@ void AudioTransportImpl::SendProcessedData(
+   if (audio_senders_.empty())
+     return;
+ 
++  if (audio_senders_.size() != 1) {
++    if (!audio_senders_.empty()) sc_media::Allowed(sc_media::kFault);
++    return;
++  }
++  if (!sc_media::Allowed(sc_media::kCapture)) audio_frame->Mute();
+   auto it = audio_senders_.begin();
+   while (++it != audio_senders_.end()) {
+     auto audio_frame_copy = std::make_unique<AudioFrame>();
+@@ -223,6 +228,7 @@ int32_t AudioTransportImpl::NeedMorePlayData(const size_t nSamples,
+                                              size_t& nSamplesOut,
+                                              int64_t* elapsed_time_ms,
+                                              int64_t* ntp_time_ms) {
++  sc_media::Scope media_scope;
+   TRACE_EVENT0("webrtc", "AudioTransportImpl::NeedMorePlayData");
+   RTC_DCHECK_EQ(sizeof(int16_t) * nChannels, nBytesPerSample);
+   RTC_DCHECK_GE(nChannels, 1);
+@@ -249,6 +255,9 @@ int32_t AudioTransportImpl::NeedMorePlayData(const size_t nSamples,
+   InterleavedView<int16_t> resampled(static_cast<int16_t*>(audioSamples),
+                                      nSamples, nChannels);
+   Resample(mixed_frame_, samplesPerSec, &render_resampler_, resampled);
++  if (!sc_media::Allowed(sc_media::kPlayout)) {
++    std::fill_n(static_cast<int16_t*>(audioSamples), nSamples * nChannels, int16_t{0});
++  }
+   nSamplesOut = resampled.size();
+   return 0;
+ }
+@@ -262,6 +271,7 @@ void AudioTransportImpl::PullRenderData(int bits_per_sample,
+                                         void* audio_data,
+                                         int64_t* elapsed_time_ms,
+                                         int64_t* ntp_time_ms) {
++  sc_media::Scope media_scope;
+   TRACE_EVENT2("webrtc", "AudioTransportImpl::PullRenderData", "sample_rate",
+                sample_rate, "number_of_frames", number_of_frames);
+   RTC_DCHECK_EQ(bits_per_sample, 16);
+@@ -281,6 +291,9 @@ void AudioTransportImpl::PullRenderData(int bits_per_sample,
+   Resample(mixed_frame_, sample_rate, &render_resampler_,
+            InterleavedView<int16_t>(static_cast<int16_t*>(audio_data),
+                                     number_of_frames, number_of_channels));
++  if (!sc_media::Allowed(sc_media::kPlayout)) {
++    std::fill_n(static_cast<int16_t*>(audio_data), number_of_frames * number_of_channels, int16_t{0});
++  }
+ }
+ 
+ void AudioTransportImpl::UpdateAudioSenders(std::vector<AudioSender*> senders,
+diff --git a/audio/channel_receive.cc b/audio/channel_receive.cc
+index b072a4739d..4017084730 100644
+--- a/audio/channel_receive.cc
++++ b/audio/channel_receive.cc
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright (c) 2012 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -289,6 +290,7 @@ class ChannelReceive : public ChannelReceiveInterface,
+       RTC_GUARDED_BY(&worker_thread_checker_);
+ 
+   mutable Mutex neteq_mutex_;
++  uint64_t media_owner_ RTC_GUARDED_BY(neteq_mutex_) = 0;
+   const std::unique_ptr<NetEq> neteq_ RTC_GUARDED_BY(neteq_mutex_);
+   acm2::ResamplerHelper resampler_helper_
+       RTC_GUARDED_BY(audio_thread_race_checker_);
+@@ -331,6 +333,7 @@ class ChannelReceive : public ChannelReceiveInterface,
+   SequenceChecker construction_thread_;
+ 
+   // E2EE Audio Frame Decryption
++  const uint64_t protected_owner_ = sc_media::generation.load() >> 3;
+   scoped_refptr<FrameDecryptorInterface> frame_decryptor_
+       RTC_GUARDED_BY(worker_thread_checker_);
+   const CryptoOptions crypto_options_;
+@@ -390,8 +393,19 @@ void ChannelReceive::OnReceivedPayloadData(std::span<const uint8_t> payload,
+ 
+   // Push the incoming payload (parsed and ready for decoding) into NetEq.
+   MutexLock lock(&neteq_mutex_);
+-  if (neteq_->InsertPacket(header, payload,
+-                           RtpPacketInfo(header, receive_time)) != NetEq::kOK) {
++  if (media_owner_ && media_owner_ != sc_media::active) {
++    sc_media::Allowed(sc_media::kFault);
++    return;
++  }
++  auto* const target = neteq_.get();
++  bool inserted = false;
++  const bool accepted = sc_media::Perform(sc_media::kInsert, nullptr, 0, header.ssrc, [&] {
++    inserted = target->InsertPacket(header, payload, RtpPacketInfo(header, receive_time)) == NetEq::kOK;
++    return inserted;
++  });
++  // Even a late successful insertion owns the buffer until destruction.
++  if (inserted) media_owner_ = sc_media::active;
++  if (!accepted) {
+     RTC_DLOG(LS_ERROR) << "ChannelReceive::OnReceivedPayloadData() unable to "
+                           "insert packet into NetEq; PT = "
+                        << static_cast<int>(header.payloadType);
+@@ -430,6 +444,12 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
+ 
+   {
+     MutexLock lock(&neteq_mutex_);
++    sc_media::Scope ownership;
++    if (!media_owner_ || media_owner_ != sc_media::active ||
++        !sc_media::Allowed(sc_media::kPlayout)) {
++      audio_frame->Mute();
++      return AudioMixer::Source::AudioFrameInfo::kMuted;
++    }
+     if (neteq_->GetAudio(audio_frame) != NetEq::kOK) {
+       RTC_DLOG(LS_ERROR)
+           << "ChannelReceive::GetAudioFrame() PlayoutData10Ms() failed!";
+@@ -617,6 +637,12 @@ ChannelReceive::ChannelReceive(
+   RTC_DCHECK(audio_device_module);
+   RTC_DCHECK(packet_router_);
+ 
++  if (frame_decryptor_ || frame_transformer) {
++    // A newly constructed receiver may not inherit a handler.
++    sc_media::Scope inherited;
++    sc_media::Allowed(sc_media::kFault);
++    frame_decryptor_ = nullptr;
++  }
+   rtp_receive_statistics_->EnableRetransmitDetection(remote_ssrc_, true);
+ 
+   constexpr bool remb_candidate = false;
+@@ -739,11 +765,26 @@ void ChannelReceive::ReceivePacket(const uint8_t* packet,
+                                    size_t packet_length,
+                                    const RTPHeader& header,
+                                    Timestamp receive_time) {
++  sc_media::Scope media_scope;
++  if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return;
++  if (!crypto_options_.sframe.require_frame_encryption || frame_transformer_delegate_) {
++    sc_media::Allowed(sc_media::kFault);
++    return;
++  }
+   const uint8_t* payload = packet + header.headerLength;
+   RTC_DCHECK_GE(packet_length, header.headerLength);
+   size_t payload_length = packet_length - header.headerLength;
+ 
++  if (packet_length < header.headerLength || payload_length < header.paddingLength) return;
+   size_t payload_data_length = payload_length - header.paddingLength;
++  const auto codec = payload_type_map_.find(header.payloadType);
++  if (payload_data_length && (codec == payload_type_map_.end() ||
++      codec->second.name != "opus" || codec->second.clockrate_hz != 48000)) {
++    sc_media::Allowed(sc_media::kFault);
++    return;
++  }
++  if (!payload_data_length || !sc_media::Allowed(
++          sc_media::kDecoder, frame_decryptor_.get(), header.ssrc)) return;
+ 
+   // E2EE Custom Audio Frame Decryption (This is optional).
+   // Keep this buffer around for the lifetime of the OnReceivedPayloadData call.
+@@ -765,13 +806,13 @@ void ChannelReceive::ReceivePacket(const uint8_t* packet,
+     if (decrypt_result.IsOk()) {
+       decrypted_audio_payload.SetSize(decrypt_result.bytes_written);
+     } else {
+-      // Interpret failures as a silent frame.
+-      decrypted_audio_payload.SetSize(0);
++      return;  // Do not insert failed, early or replayed audio into NetEq.
+     }
+ 
+     payload = decrypted_audio_payload.data();
+     payload_data_length = decrypted_audio_payload.size();
+   } else if (crypto_options_.sframe.require_frame_encryption) {
++    sc_media::Allowed(sc_media::kFault);
+     RTC_DLOG(LS_ERROR)
+         << "FrameDecryptor required but not set, dropping packet";
+     payload_data_length = 0;
+@@ -974,6 +1015,16 @@ void ChannelReceive::SetDepacketizerToDecoderFrameTransformer(
+ void ChannelReceive::SetFrameDecryptor(
+     scoped_refptr<FrameDecryptorInterface> frame_decryptor) {
+   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++  if (frame_decryptor || frame_decryptor_) {
++    sc_media::Scope installing;
++    if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return;
++    if (!crypto_options_.sframe.require_frame_encryption ||
++        !sc_media::Allowed(sc_media::kBindReceiver, frame_decryptor.get(), remote_ssrc_)) {
++      sc_media::Allowed(sc_media::kFault);
++      frame_decryptor_ = nullptr;
++      return;
++    }
++  }
+   frame_decryptor_ = std::move(frame_decryptor);
+ }
+ 
+diff --git a/audio/channel_send.cc b/audio/channel_send.cc
+index 591b76960e..8cf17991b7 100644
+--- a/audio/channel_send.cc
++++ b/audio/channel_send.cc
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright (c) 2012 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -303,6 +304,7 @@ class ChannelSend : public ChannelSendInterface,
+   std::atomic<bool> first_frame_ = true;
+ 
+   // E2EE Audio Frame Encryption
++  const uint64_t protected_owner_ = sc_media::generation.load() >> 3;
+   scoped_refptr<FrameEncryptorInterface> frame_encryptor_
+       RTC_GUARDED_BY(worker_thread_);
+   // E2EE Frame Encryption Options
+@@ -383,6 +385,14 @@ int32_t ChannelSend::SendData(AudioFrameType frameType,
+                               int64_t absolute_capture_timestamp_ms) {
+   RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
+ 
++  sc_media::Scope media_scope;
++  if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return -1;
++  if (frame_transformer_delegate_) {
++    sc_media::Allowed(sc_media::kFault);
++    return -1;
++  }
++  sc_media::EncodedWork work;
++  if (!work) return -1;
+   std::optional<uint8_t> audio_level_dbov;
+   if (include_audio_level_indication_.load()) {
+     // Take the averaged audio levels from rms_level_ and reset it before
+@@ -406,13 +416,14 @@ int32_t ChannelSend::SendData(AudioFrameType frameType,
+   std::vector<uint32_t> csrcs = csrcs_;
+   worker_thread_->PostTask(SafeTask(
+       task_safety_.flag(),
+-      [this, frameType, payloadType, rtp_timestamp,
++      sc_media::Queued([this, frameType, payloadType, rtp_timestamp,
+        payload = std::move(payload), absolute_capture_timestamp_ms,
+-       csrcs = std::move(csrcs), audio_level_dbov] {
++       csrcs = std::move(csrcs), audio_level_dbov, work = std::move(work)]() mutable {
+         RTC_DCHECK_RUN_ON(worker_thread_);
+-        SendRtpAudio(frameType, payloadType, rtp_timestamp, payload,
+-                     absolute_capture_timestamp_ms, csrcs, audio_level_dbov);
+-      }));
++        if (SendRtpAudio(frameType, payloadType, rtp_timestamp, payload,
++                         absolute_capture_timestamp_ms, csrcs, audio_level_dbov) == 0)
++          work.Submitted();
++      })));
+   return 0;
+ }
+ 
+@@ -430,6 +441,11 @@ int32_t ChannelSend::SendRtpAudio(AudioFrameType frameType,
+   // DTMF, or the encoder entered DTX.
+   // TODO(minyue): see whether DTMF packets should be encrypted or not. In
+   // current implementation, they are not.
++  sc_media::Scope media_scope;
++  if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return -1;
++  if (!crypto_options_.sframe.require_frame_encryption || payload.empty() ||
++      !sc_media::Allowed(sc_media::kEncoder, frame_encryptor_.get(), rtp_rtcp_->SSRC()))
++    return -1;
+   if (!payload.empty()) {
+     if (frame_encryptor_ != nullptr) {
+       // TODO(benwright@webrtc.org) - Allocate enough to always encrypt inline.
+@@ -455,6 +471,7 @@ int32_t ChannelSend::SendRtpAudio(AudioFrameType frameType,
+       // Rewrite the payloadData and size to the new encrypted payload.
+       payload = encrypted_audio_payload;
+     } else if (crypto_options_.sframe.require_frame_encryption) {
++      sc_media::Allowed(sc_media::kFault);
+       RTC_DLOG(LS_ERROR) << "Channel::SendData() failed sending audio payload: "
+                             "A frame encryptor is required but one is not set.";
+       return -1;
+@@ -524,6 +541,11 @@ ChannelSend::ChannelSend(
+               : TaskQueueFactory::Priority::kNormal)),
+       encoder_queue_checker_(encoder_queue_.get()),
+       encoder_format_("x-unknown", 0, 0) {
++  if (frame_encryptor_) {
++    sc_media::Scope inherited;
++    if (protected_owner_ == (sc_media::active >> 3)) sc_media::Allowed(sc_media::kFault);
++    frame_encryptor_ = nullptr;
++  }
+   audio_coding_ = AudioCodingModule::Create();
+ 
+   RtpRtcpInterface::Configuration configuration;
+@@ -643,6 +665,12 @@ void ChannelSend::SetEncoder(int payload_type,
+                                           encoder->RtpTimestampRateHz(),
+                                           encoder->NumChannels(), 0);
+ 
++  // Both codec updates and handler installation run on the worker thread.
++  // Never inspect a mutable std::string from the encoder queue.
++  if (frame_encryptor_ && encoder_format_ != encoder_format) {
++    sc_media::Scope changing;
++    if (protected_owner_ == (sc_media::active >> 3)) sc_media::Allowed(sc_media::kFault);
++  }
+   encoder_format_ = encoder_format;
+   audio_coding_->SetEncoder(std::move(encoder));
+ }
+@@ -894,7 +922,7 @@ void ChannelSend::ProcessAndEncodeAudio(
+   // when the task is actually executed.
+   Timestamp post_task_time = env_.clock().CurrentTime();
+   encoder_queue_->PostTask(
+-      [this, post_task_time, audio_frame = std::move(audio_frame)]() mutable {
++      sc_media::Queued([this, post_task_time, audio_frame = std::move(audio_frame)]() mutable {
+         RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
+         if (!encoder_queue_is_active_.load()) {
+           return;
+@@ -936,7 +964,7 @@ void ChannelSend::ProcessAndEncodeAudio(
+         }
+         bitrate_accountant_.UpdateBpsEstimate(DataSize::Bytes(encoded_bytes),
+                                               TimeDelta::Millis(10));
+-      });
++      }));
+ }
+ 
+ ANAStats ChannelSend::GetANAStatistics() const {
+@@ -951,6 +979,19 @@ RtpRtcpInterface* ChannelSend::GetRtpRtcp() const {
+ void ChannelSend::SetFrameEncryptor(
+     scoped_refptr<FrameEncryptorInterface> frame_encryptor) {
+   RTC_DCHECK_RUN_ON(worker_thread_);
++  if (frame_encryptor || frame_encryptor_) {
++    sc_media::Scope installing;
++    if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return;
++    auto dtx = encoder_format_.parameters.find("usedtx");
++    if (encoder_format_.name != "opus" || encoder_format_.clockrate_hz != 48000 ||
++        (dtx != encoder_format_.parameters.end() && dtx->second != "0") ||
++        !crypto_options_.sframe.require_frame_encryption ||
++        !sc_media::Allowed(sc_media::kBindSender, frame_encryptor.get(), rtp_rtcp_->SSRC())) {
++      sc_media::Allowed(sc_media::kFault);
++      frame_encryptor_ = nullptr;
++      return;
++    }
++  }
+   frame_encryptor_ = std::move(frame_encryptor);
+ }
+ 
+@@ -960,6 +1001,8 @@ void ChannelSend::SetEncoderToPacketizerFrameTransformer(
+   if (!frame_transformer)
+     return;
+ 
++  sc_media::Scope incompatible;
++  if (protected_owner_ == (sc_media::active >> 3)) sc_media::Allowed(sc_media::kFault);
+   encoder_queue_->PostTask(
+       [this, frame_transformer = std::move(frame_transformer)]() mutable {
+         RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
+diff --git a/media/base/media_channel_impl.cc b/media/base/media_channel_impl.cc
+index cb74a2710e..f875bb1fc4 100644
+--- a/media/base/media_channel_impl.cc
++++ b/media/base/media_channel_impl.cc
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright (c) 2018 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -208,10 +209,10 @@ bool MediaChannelUtil::TransportForMediaChannels::SendRtcp(
+ bool MediaChannelUtil::TransportForMediaChannels::SendRtp(
+     std::span<const uint8_t> packet,
+     const PacketOptions& options) {
+-  auto send = [this, packet = CopyOnWriteBuffer(packet, kMaxRtpPacketLen),
++  auto send = sc_media::Queued([this, packet = CopyOnWriteBuffer(packet, kMaxRtpPacketLen),
+                options]() mutable {
+     DoSendPacket(&packet, false, TranslatePacketOptions(options));
+-  };
++  });
+ 
+   // TODO(bugs.webrtc.org/11993): ModuleRtpRtcpImpl2 and related classes (e.g.
+   // RTCPSender) aren't aware of the network thread and may trigger calls to
+diff --git a/modules/audio_device/audio_engine_device.mm b/modules/audio_device/audio_engine_device.mm
+index 50d4d4e757..9968000ca5 100644
+--- a/modules/audio_device/audio_engine_device.mm
++++ b/modules/audio_device/audio_engine_device.mm
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  * Copyright 2024 LiveKit
+  *
+@@ -1296,8 +1297,9 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+   LOGI() << "IsEngineRunning";
+   RTC_DCHECK_RUN_ON(thread_);
+ 
+-  if (engine_device_ == nil) return false;
+-  return engine_device_.running;
++  // A running manual render thread must also be joined before reuse.
++  return engine_device_.running || engine_manual_input_.running ||
++         render_thread_ != nullptr;
+ }
+ 
+ int32_t AudioEngineDevice::SetEngineState(EngineState new_state) {
+@@ -1656,8 +1658,10 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+   // TODO: More optimizations
+   // We only need to re-attach the input / output nodes with updated sample rate etc.
+ 
+-  thread_->PostTask(SafeTask(safety_, [this] {
++  thread_->PostTask(SafeTask(safety_, [this, posted = sc_media::Ticket{}] {
+     RTC_DCHECK_RUN_ON(thread_);
++    sc_media::Scope transition(posted);
++    if (!transition.current()) return;
+ 
+     EngineState current_state = this->engine_state_;
+ 
+@@ -1713,6 +1717,20 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+     return 0;
+   }
+ 
++  // Probes can intentionally switch from manual to device mode before the
++  // activation ticket exists. A disruption after release terminates the
++  // generation. Never allow an automatic restart to inherit that ticket.
++  sc_media::Scope transition;
++  if (old_state.IsAnyRunning() &&
++      (state.DidBeginInterruption() || state.DidAnyDisable() ||
++       state.IsEngineRecreateRequired() || state.DidUpdateMuteMode() ||
++       state.DidEnableDeviceRenderingMode() || state.DidEnableManualRenderingMode() ||
++       (old_state.IsInputRunning() && !new_state.IsInputRunning()) ||
++       (old_state.IsOutputRunning() && !new_state.IsOutputRunning())) &&
++      sc_media::Allowed(sc_media::kCapture)) {
++    sc_media::Allowed(sc_media::kFault);
++  }
++
+   // Check input should be enabled if running.
+   if (new_state.input_running && !new_state.input_enabled) {
+     LOGE() << "ModifyEngineState: Input must be enabled if running";
+@@ -2153,6 +2171,12 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+ }
+ 
+ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
++  const sc_media::Ticket device_ticket;
++  sc_media::Scope admission(device_ticket);
++  // Disabling the device must work even without a current owner.
++  if (state.DidAnyEnable() && !sc_media::Allowed(sc_media::kCapture))
++    return kAudioEngineErrorInsufficientDevicePermission;
++
+   RTC_DCHECK_RUN_ON(thread_);
+   RTC_DCHECK(engine_manual_input_ == nullptr);
+ 
+@@ -2559,10 +2583,21 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+           RTC_DCHECK(outputData->mNumberBuffers == 1);
+ 
+           int16_t* dest_buffer = (int16_t*)outputData->mBuffers[0].mData;
++          sc_media::Scope output_scope(device_ticket);
++          if (!sc_media::Allowed(sc_media::kPlayout)) {
++            std::fill_n(dest_buffer, frameCount, int16_t{0});
++            if (isSilence) *isSilence = YES;
++            return noErr;
++          }
+ 
+           fine_audio_buffer_->GetPlayoutData(
+               webrtc::ArrayView<int16_t>(static_cast<int16_t*>(dest_buffer), frameCount),
+               kFixedPlayoutDelayEstimate);
++          // FineAudioBuffer may service a short pull entirely from cache.
++          if (!sc_media::Allowed(sc_media::kPlayout)) {
++            std::fill_n(dest_buffer, frameCount, int16_t{0});
++            if (isSilence) *isSilence = YES;
++          }
+ 
+           return noErr;
+         };
+@@ -2743,6 +2778,8 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+     AVAudioSinkNodeReceiverBlock sink_block =
+         ^OSStatus(const AudioTimeStamp* timestamp, AVAudioFrameCount frameCount,
+                   const AudioBufferList* inputData) {
++          sc_media::Scope input_scope(device_ticket);
++          if (!sc_media::Allowed(sc_media::kCapture)) return noErr;
+           RTC_DCHECK(inputData->mNumberBuffers == 1);
+ 
+           AudioBufferList* converter_buffer_abl =
+@@ -2763,6 +2800,7 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+           const int16_t* rtc_buffer = (int16_t*)converter_buffer_abl->mBuffers[0].mData;  // Float32
+           const int64_t capture_time_ns = timestamp->mHostTime * machTickUnitsToNanoseconds_;
+ 
++          if (!sc_media::Allowed(sc_media::kCapture)) return noErr;
+           fine_audio_buffer_->DeliverRecordedData(
+               webrtc::ArrayView<const int16_t>(rtc_buffer, frameCount), kFixedRecordDelayEstimate,
+               capture_time_ns);
+@@ -3101,7 +3139,13 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+ #endif
+ 
+           NSError* error = nil;
++          if (!sc_media::Allowed(sc_media::kCapture))
++            return rollback(kAudioEngineErrorInsufficientDevicePermission);
+           start_result = [engine_device_ startAndReturnError:&error];
++          if (start_result && !sc_media::Allowed(sc_media::kCapture)) {
++            [engine_device_ stop];
++            return rollback(kAudioEngineErrorInsufficientDevicePermission);
++          }
+           if (!start_result && error != nil) {
+             error_string = error.localizedDescription;
+           }
+@@ -3213,7 +3257,10 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+       static_cast<int>(std::round(1000.0 * static_cast<double>(frames_per_buffer) / sample_rate));
+   int64_t next_wakeup_ms = webrtc::TimeMillis();
+ 
++  const uint64_t owner = sc_media::generation.load() >> 3;
+   while (!render_thread_->IsQuitting()) {
++    sc_media::Scope cycle;
++    if (!owner || owner != (sc_media::active >> 3)) break;
+     // Read (Output)
+     RTC_DCHECK(read_buffer_ != nullptr);
+     AudioBufferList* read_abl = const_cast<AudioBufferList*>(read_buffer_.audioBufferList);
+@@ -3236,6 +3283,7 @@ AVAudioVoiceProcessingOtherAudioDuckingLevel ToAVDuckingLevel(
+     AVAudioEngineManualRenderingStatus result = render_block_(frames_per_buffer, render_abl, &err);
+ 
+     if (result == AVAudioEngineManualRenderingStatusSuccess) {
++      if (!cycle.current()) continue;
+       RTC_DCHECK(render_abl->mNumberBuffers == 1);
+       const int16_t* rtc_buffer =
+           static_cast<const int16_t*>(static_cast<const void*>(render_abl->mBuffers[0].mData));
+diff --git a/pc/channel.cc b/pc/channel.cc
+index 7be8a00d21..3812655a9c 100644
+--- a/pc/channel.cc
++++ b/pc/channel.cc
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright 2004 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -192,6 +193,7 @@ BaseChannel::BaseChannel(
+       on_first_packet_received_(std::move(callbacks.on_first_packet_received)),
+       on_first_packet_sent_(std::move(callbacks.on_first_packet_sent)),
+       on_packet_received_n_(std::move(callbacks.on_packet_received)),
++      protected_owner_(sc_media::generation.load() >> 3),
+       srtp_required_(srtp_required),
+       extensions_filter_(
+           crypto_options.srtp.enable_encrypted_rtp_header_extensions
+@@ -276,6 +278,8 @@ bool BaseChannel::SetRtpTransport(RtpTransportInternal* rtp_transport) {
+   }
+ 
+   if (rtp_transport_) {
++    sc_media::Scope changing;
++    if (protected_owner_ == (sc_media::active >> 3)) sc_media::Allowed(sc_media::kFault);
+     DisconnectFromRtpTransport_n(rtp_transport == nullptr);
+   }
+ 
+@@ -403,6 +407,8 @@ bool BaseChannel::SendPacket(bool rtcp,
+                              const AsyncSocketPacketOptions& options) {
+   RTC_DCHECK_RUN_ON(network_thread());
+   RTC_DCHECK(network_initialized());
++  sc_media::Scope media_scope;
++  if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return false;
+   TRACE_EVENT0("webrtc", "BaseChannel::SendPacket");
+ 
+   // Until all the code is migrated to use RtpPacketType instead of bool.
+@@ -445,11 +451,20 @@ bool BaseChannel::SendPacket(bool rtcp,
+     on_first_packet_sent_ = nullptr;
+   }
+ 
+-  return rtcp ? rtp_transport_->SendRtcpPacket(packet, options, PF_SRTP_BYPASS)
+-              : rtp_transport_->SendRtpPacket(packet, options, PF_SRTP_BYPASS);
++  if (rtcp) return rtp_transport_->SendRtcpPacket(packet, options, PF_SRTP_BYPASS);
++  // Network thread after pacing, including retransmissions.
++  RtpPacketReceived parsed;
++  if (!srtp_active() || !parsed.Parse(*packet)) return false;
++  auto* const transport = rtp_transport_;
++  return sc_media::Perform(sc_media::kSend, parsed.payload().data(), parsed.payload().size(),
++                              parsed.Ssrc(), [&] {
++    return transport->SendRtpPacket(packet, options, PF_SRTP_BYPASS);
++  });
+ }
+ 
+ void BaseChannel::OnRtpPacket(const RtpPacketReceived& parsed_packet) {
++  sc_media::Scope media_scope;
++  if (!protected_owner_ || protected_owner_ != (sc_media::active >> 3)) return;
+   RTC_DCHECK_RUN_ON(network_thread());
+   RTC_DCHECK(network_initialized());
+ 
+diff --git a/pc/channel.h b/pc/channel.h
+index a318d63cf3..eff9e545aa 100644
+--- a/pc/channel.h
++++ b/pc/channel.h
+@@ -299,6 +299,7 @@ class BaseChannel : public ChannelInterface,
+   absl::AnyInvocable<void(const RtpPacketReceived&)> on_packet_received_n_
+       RTC_GUARDED_BY(network_thread());
+ 
++  const uint64_t protected_owner_;
+   RtpTransportInternal* rtp_transport_ RTC_GUARDED_BY(network_thread()) =
+       nullptr;
+ 
+diff --git a/rtc_base/ref_counter.h b/rtc_base/ref_counter.h
+index 6e52e4ef54..cd227e44d8 100644
+--- a/rtc_base/ref_counter.h
++++ b/rtc_base/ref_counter.h
+@@ -23,7 +23,7 @@ class RTC_EXPORT RefCounter {
+   explicit RefCounter(int ref_count) : ref_count_(ref_count) {}
+   RefCounter() = delete;
+ 
+-  void IncRef();
++  __attribute__((visibility("default"))) void IncRef();
+ 
+   // Returns kDroppedLastRef if this call dropped the last reference; the caller
+   // should therefore free the resource protected by the reference counter.
+diff --git a/sdk/BUILD.gn b/sdk/BUILD.gn
+index 2b279b545d..0a2c558dd7 100644
+--- a/sdk/BUILD.gn
++++ b/sdk/BUILD.gn
+@@ -1479,7 +1479,7 @@ if (is_ios || is_mac) {
+     if (is_ios) {
+       apple_framework_bundle_with_umbrella_header("framework_objc") {
+         info_plist = "objc/Info.plist"
+-        output_name = "WebRTC"
++        output_name = "LiveKitWebRTC"
+ 
+         common_objc_headers = [
+           "objc/base/RTCCodecSpecificInfo.h",
+@@ -1617,6 +1617,7 @@ if (is_ios || is_mac) {
+ 
+         ldflags = [
+           "-all_load",
++          "-Wl,-oso_prefix," + rebase_path(root_build_dir) + "/",
+           "-install_name",
+           "@rpath/$output_name.framework/$output_name",
+         ]
+@@ -1660,7 +1661,7 @@ if (is_ios || is_mac) {
+ 
+       bundle_data("ios_framework_bundle") {
+         deps = [ "../sdk:framework_objc" ]
+-        sources = [ "$root_build_dir/WebRTC.framework" ]
++        sources = [ "$root_build_dir/LiveKitWebRTC.framework" ]
+         outputs = [ "{{bundle_resources_dir}}/Frameworks/{{source_file_part}}" ]
+       }
+     }
+@@ -1668,7 +1669,7 @@ if (is_ios || is_mac) {
+     if (is_mac) {
+       apple_framework_bundle_with_umbrella_header("mac_framework_objc") {
+         info_plist = "objc/Info.plist"
+-        output_name = "WebRTC"
++        output_name = "LiveKitWebRTC"
+ 
+         sources = [
+           "objc/api/peerconnection/RTCAudioDeviceModule.h",
+@@ -1825,7 +1826,7 @@ if (is_ios || is_mac) {
+ 
+       bundle_data("mac_framework_bundle") {
+         deps = [ "../sdk:mac_framework_objc" ]
+-        sources = [ "$root_build_dir/WebRTC.framework" ]
++        sources = [ "$root_build_dir/LiveKitWebRTC.framework" ]
+         outputs = [ "{{bundle_contents_dir}}/Frameworks/{{source_file_part}}" ]
+       }
+     }
+diff --git a/sdk/objc/Info.plist b/sdk/objc/Info.plist
+index 38c437e7fe..814989d534 100644
+--- a/sdk/objc/Info.plist
++++ b/sdk/objc/Info.plist
+@@ -5,13 +5,13 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleExecutable</key>
+-	<string>WebRTC</string>
++	<string>LiveKitWebRTC</string>
+ 	<key>CFBundleIdentifier</key>
+-	<string>org.webrtc.WebRTC</string>
++	<string>io.livekit.LiveKitWebRTC</string>
+ 	<key>CFBundleInfoDictionaryVersion</key>
+ 	<string>6.0</string>
+ 	<key>CFBundleName</key>
+-	<string>WebRTC</string>
++	<string>LiveKitWebRTC</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>FMWK</string>
+ 	<key>CFBundleShortVersionString</key>
+diff --git a/sdk/objc/api/peerconnection/RTCRtpSender.mm b/sdk/objc/api/peerconnection/RTCRtpSender.mm
+index f3135c6e5c..b9be44e78f 100644
+--- a/sdk/objc/api/peerconnection/RTCRtpSender.mm
++++ b/sdk/objc/api/peerconnection/RTCRtpSender.mm
+@@ -1,3 +1,4 @@
++#include "api/sc_protection.h"
+ /*
+  *  Copyright 2016 The WebRTC project authors. All Rights Reserved.
+  *
+@@ -19,12 +20,116 @@
+ 
+ #include "api/media_stream_interface.h"
+ 
++#import "RTCRtpReceiver+Native.h"
++#include "api/make_ref_counted.h"
++
++namespace {
++// C++ frame interfaces, scoped references and spans live exclusively in
++// this framework. The companion receives no object ownership or vtable.
++std::atomic<sc_media::Prepare> sc_prepare{nullptr};
++std::atomic<sc_media::Transform> sc_transform{nullptr};
++
++size_t TransformAudio(uint64_t owner, bool sending, webrtc::MediaType media,
++                      uint32_t ssrc, std::span<const uint8_t> aad,
++                      std::span<const uint8_t> input, std::span<uint8_t> output) {
++  const auto entered = sc_media::active;
++  if (!entered || (entered >> 3) != owner || entered != sc_media::generation.load())
++    return 0;
++  auto fn = sc_transform.load();
++  if (!fn || media != webrtc::MediaType::AUDIO || !aad.empty()) {
++    sc_media::Allowed(sc_media::kFault);
++    return 0;
++  }
++  const auto n = fn(entered, sending, ssrc, input.data(), input.size(),
++                    output.data(), output.size());
++  if (n > output.size()) {
++    sc_media::Allowed(sc_media::kFault);
++    return 0;
++  }
++  return n;
++}
++
++class ProtectedEncoder : public webrtc::FrameEncryptorInterface {
++ public:
++  explicit ProtectedEncoder(uint64_t owner) : owner_(owner) {}
++  size_t GetMaxCiphertextByteSize(webrtc::MediaType, size_t size) override {
++    return std::min(size, sc_media::kMaxAudio) + sc_media::kMaxOverhead;
++  }
++  int Encrypt(webrtc::MediaType media, uint32_t ssrc,
++              std::span<const uint8_t> aad, std::span<const uint8_t> input,
++              std::span<uint8_t> output, size_t* written) override {
++    *written = TransformAudio(owner_, true, media, ssrc, aad, input, output);
++    return *written ? 0 : 1;
++  }
++
++ private:
++  const uint64_t owner_;
++};
++
++class ProtectedDecoder : public webrtc::FrameDecryptorInterface {
++ public:
++  explicit ProtectedDecoder(uint64_t owner) : owner_(owner) {}
++  size_t GetMaxPlaintextByteSize(webrtc::MediaType, size_t size) override {
++    return std::min(size, sc_media::kMaxAudio + sc_media::kMaxOverhead);
++  }
++  Result Decrypt(webrtc::MediaType media, const std::vector<uint32_t>&,
++                 std::span<const uint8_t> aad, std::span<const uint8_t> input,
++                 std::span<uint8_t> output) override {
++    const auto n = TransformAudio(owner_, false, media, 0, aad, input, output);
++    return {n ? Status::kOk : Status::kFailedToDecrypt, n};
++  }
++
++ private:
++  const uint64_t owner_;
++};
++}  // namespace
++
+ @implementation RTC_OBJC_TYPE (RTCRtpSender) {
+   RTC_OBJC_TYPE(RTCPeerConnectionFactory) * _factory;
+   webrtc::scoped_refptr<webrtc::RtpSenderInterface> _nativeRtpSender;
+ }
+ 
+ @synthesize dtmfSender = _dtmfSender;
+++ (BOOL)scInstallProtection:(sc_media::Check)check
++                    perform:(sc_media::Invoke)invoke
++                    prepare:(sc_media::Prepare)prepare
++                  transform:(sc_media::Transform)transform
++                     ticket:(uint64_t)ticket {
++  if (!check || !invoke || !prepare || !transform || !ticket) return NO;
++  auto expected = sc_media::Check{};
++  if (!sc_media::check.compare_exchange_strong(expected, check) && expected != check)
++    return NO;
++  auto action = sc_media::Invoke{};
++  if (!sc_media::invoke.compare_exchange_strong(action, invoke) && action != invoke)
++    return NO;
++  auto setup = sc_media::Prepare{};
++  if (!sc_prepare.compare_exchange_strong(setup, prepare) && setup != prepare)
++    return NO;
++  auto process = sc_media::Transform{};
++  if (!sc_transform.compare_exchange_strong(process, transform) && process != transform)
++    return NO;
++  auto prior = sc_media::generation.load();
++  return prior < ticket && sc_media::generation.compare_exchange_strong(prior, ticket);
++}
++
++- (BOOL)scBindReceiver:(RTC_OBJC_TYPE(RTCRtpReceiver)*)receiver
++                ticket:(uint64_t)ticket
++               trailer:(NSData*)trailer {
++  const auto prepare = sc_prepare.load();
++  if (!receiver || !prepare || !(ticket >> 3) || (ticket & 7) ||
++      sc_media::generation.load() != ticket)
++    return NO;
++  webrtc::scoped_refptr<webrtc::FrameEncryptorInterface> tx =
++      webrtc::make_ref_counted<ProtectedEncoder>(ticket >> 3);
++  webrtc::scoped_refptr<webrtc::FrameDecryptorInterface> rx =
++      webrtc::make_ref_counted<ProtectedDecoder>(ticket >> 3);
++  if (!prepare(ticket, tx.get(), rx.get(),
++               static_cast<const uint8_t*>(trailer.bytes), trailer.length))
++    return NO;
++  [self setFrameEncryptor:std::move(tx)];
++  [receiver setFrameDecryptor:std::move(rx)];
++  return sc_media::generation.load() == ticket;
++}
+ 
+ - (NSString *)senderId {
+   return [NSString stringForStdString:_nativeRtpSender->id()];
+diff --git a/sdk/objc/base/RTCMacros.h b/sdk/objc/base/RTCMacros.h
+index 09418b86ac..269e8acd71 100644
+--- a/sdk/objc/base/RTCMacros.h
++++ b/sdk/objc/base/RTCMacros.h
+@@ -40,13 +40,9 @@
+ // problem.
+ //
+ // This macro must be defined uniformily across all the translation units.
+-#ifndef RTC_OBJC_TYPE_PREFIX
+-#define RTC_OBJC_TYPE_PREFIX
+-#endif
++#define RTC_OBJC_TYPE_PREFIX LK
+ 
+-#ifndef RTC_CONSTANT_TYPE_PREFIX
+-#define RTC_CONSTANT_TYPE_PREFIX k
+-#endif
++#define RTC_CONSTANT_TYPE_PREFIX kLK
+ 
+ // RCT_OBJC_TYPE
+ //
+diff --git a/tools_webrtc/apple/copy_framework_header.py b/tools_webrtc/apple/copy_framework_header.py
+index 3574a67d2a..a68f22d887 100755
+--- a/tools_webrtc/apple/copy_framework_header.py
++++ b/tools_webrtc/apple/copy_framework_header.py
+@@ -20,7 +20,7 @@ def _ReplaceDoubleQuote(line):
+   if not match:
+     return line
+ 
+-  return '%s#import <WebRTC/%sRTC%s.h>%s' % (match.group(1), match.group(3),
++  return '%s#import <LiveKitWebRTC/%sRTC%s.h>%s' % (match.group(1), match.group(3),
+                                              match.group(4), match.group(5))
+ 
+ 
+diff --git a/tools_webrtc/ios/build_ios_libs.py b/tools_webrtc/ios/build_ios_libs.py
+index e7967db56b..408da7c963 100755
+--- a/tools_webrtc/ios/build_ios_libs.py
++++ b/tools_webrtc/ios/build_ios_libs.py
+@@ -28,9 +28,9 @@ sys.path.append(os.path.join(SRC_DIR, 'build'))
+ import find_depot_tools
+ 
+ SDK_OUTPUT_DIR = os.path.join(SRC_DIR, 'out_ios_libs')
+-SDK_FRAMEWORK_NAME = 'WebRTC.framework'
+-SDK_DSYM_NAME = 'WebRTC.dSYM'
+-SDK_XCFRAMEWORK_NAME = 'WebRTC.xcframework'
++SDK_FRAMEWORK_NAME = 'LiveKitWebRTC.framework'
++SDK_DSYM_NAME = 'LiveKitWebRTC.dSYM'
++SDK_XCFRAMEWORK_NAME = 'LiveKitWebRTC.xcframework'
+ 
+ ENABLED_ARCHS = [
+     'device:arm64', 'simulator:arm64', 'simulator:x64',
+diff --git a/tools_webrtc/ios/generate_umbrella_header.py b/tools_webrtc/ios/generate_umbrella_header.py
+index 1fd1eed38e..055732e044 100644
+--- a/tools_webrtc/ios/generate_umbrella_header.py
++++ b/tools_webrtc/ios/generate_umbrella_header.py
+@@ -41,7 +41,7 @@ def GenerateUmbrellaHeader():
+      */\n\n""" % datetime.datetime.now().year))
+ 
+     for s in args.sources:
+-      outfile.write("#import <WebRTC/{}>\n".format(os.path.basename(s)))
++      outfile.write("#import <LiveKitWebRTC/{}>\n".format(os.path.basename(s)))
+ 
+   return 0
+ 

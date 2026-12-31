@@ -3,25 +3,29 @@ set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+source scripts/build-workers.sh
 bash scripts/node.sh --version >/dev/null
 export PATH="$root/build/Toolchain/node-$(cat .node-version)/bin:$PATH"
 [[ -d Backend/node_modules/livekit-server-sdk ]] || { echo 'Run bash scripts/node.sh npm ci --prefix Backend first.' >&2; exit 1; }
+[[ $# == 0 || ( $# == 1 && ${1:-} == --stage-only ) ]] || { echo "Usage: $0 [--stage-only]" >&2; exit 2; }
 mkdir -p "$root/build"
 # Stage out of sight. Only a complete, verified bundle can replace Current.
 build=$(mktemp -d "$root/build/.mac.XXXXXXXX")
 current="$root/build/Current/SecureCom Diagnostics.app"
-mkdir -p "$root/build/Current"
 app="$build/SecureCom Diagnostics.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources"/{Backend,DiagnosticsCollector,docs,scripts}
-swift build -c release --package-path DiagnosticsMac
-bin=$(swift build -c release --package-path DiagnosticsMac --show-bin-path)
+builder=(swift build -c release --package-path DiagnosticsMac)
+if [[ -n ${SC_BUILD_JOBS:-} ]]; then builder+=(-j "$SC_BUILD_JOBS"); fi
+if [[ ${1:-} == --stage-only ]]; then builder+=(--scratch-path "$build/swift"); fi
+"${builder[@]}"
+bin=$("${builder[@]}" --show-bin-path)
 cp "$bin/SecureComDiagnostics" "$contents/MacOS/"
 # A local development bundle runs the same simulator entry point as npm start.
 # Only the project location is embedded. Enrollment remains in Backend/private.
 printf '%s' "$root/Backend" > "$resources/project-backend.txt"
-cp Backend/{server,managed,media,start,evidence,diagnostics,phone-policy}.mjs Backend/package{,-lock}.json "$resources/Backend/"
+cp Backend/{server,managed,media,start,evidence,diagnostics,phone-policy,approval-v3,call-relay}.mjs Backend/package{,-lock}.json "$resources/Backend/"
 # Install the locked production tree in staging. Never copy local extras.
 node_path=$(node -p 'process.execPath')
 printf '%s' "$node_path" > "$resources/node-path.txt"
@@ -32,6 +36,8 @@ observer="${SC_AXE_BIN:-$(command -v axe || true)}"
 if [[ -n "$observer" && -x "$observer" ]]; then
     node --input-type=module -e 'import fs from "node:fs";import {digest} from "./DiagnosticsCollector/private.mjs";
       const path=fs.realpathSync(process.argv[1]);console.log(JSON.stringify({path,sha:digest(fs.readFileSync(path))}))' "$observer" > "$resources/observer.json"
+else
+    printf '%s\n' '{"disabled":true}' > "$resources/observer.json"
 fi
 cp scripts/{diagnostics,performance,report}.mjs "$resources/scripts/"
 cp docs/reviewer.md "$resources/docs/"
@@ -51,6 +57,11 @@ PLIST
 plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d%H%M%S)" "$contents/Info.plist"
 codesign --force --sign - "$app"
 node scripts/release-check.mjs mac "$app" "$build/manifest.json"
+if [[ ${1:-} == --stage-only ]]; then
+    printf '\n%s\n' "$app"
+    exit 0
+fi
+mkdir -p "$root/build/Current"
 # Same filesystem, so the path never goes missing during an update. Keep the
 # replaced development bundle out of Finder and Launch Services discovery.
 if [[ -e "$current" || -L "$current" ]]; then

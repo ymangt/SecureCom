@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if DEBUG || SC_DEVELOPER_UI
+#if DEBUG
 struct RecentCallActivity: View {
     let trace: CallTrace
     let openFullTrace: () -> Void

@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { digest, requireOK } from './private.mjs';
 import { backendPlan } from './launch.mjs';
@@ -10,7 +9,7 @@ import { backendBuild } from '../Backend/diagnostics.mjs';
 
 const execute=promisify(execFile);
 export const bundle='com.ymangt.SecureCom';
-export const variants=['developer','instrumented','standard','optimizedDeveloper'];
+export const variants=Object.freeze(['standard','instrumented','developer']);
 export function simulatorImage(app) {
     const debug=join(app,'SecureCom.debug.dylib');
     const binary=existsSync(debug)?debug:join(app,'SecureCom');
@@ -46,16 +45,44 @@ export async function prepare(adapter,profile,ensureIdle) {
     return build;
 }
 
-function observer() {
-    const config=fileURLToPath(new URL('../observer.json',import.meta.url));
-    if (existsSync(config)) {
+// Source runs may discover a local AXe. A packaged helper can use only its
+// explicit policy, even if an environment override or PATH points elsewhere.
+export function observer(root=join(import.meta.dirname,'..'), candidate=process.env.SC_AXE_BIN) {
+    const config=join(root,'observer.json');
+    const invalid=()=>requireOK(false,'observer-policy');
+    let path, sha;
+    try {
+        if (existsSync(config)) {
+            const file=lstatSync(config);
+            if (!file.isFile() || file.size>8192) invalid();
+            const policy=JSON.parse(readFileSync(config));
+            if (policy.disabled===true && Object.keys(policy).length===1) return;
+            ({path,sha}=policy);
+            if (Object.keys(policy).length!==2 || !isAbsolute(path) || !/^[a-f0-9]{64}$/.test(sha)) invalid();
+        } else {
+            if (root.endsWith('/Contents/Resources') || existsSync(join(root,'project-backend.txt')) ||
+                !existsSync(join(root,'.node-version')) || !existsSync(join(root,'DiagnosticsMac/Package.swift'))) invalid();
+            path=[candidate,'/opt/homebrew/bin/axe','/usr/local/bin/axe'].find(x=>x && existsSync(x));
+            if (!path) return;
+            path=realpathSync(path);
+        }
+    } catch { invalid(); }
+    // Check identity again before each invocation. Avoid re-reading a large
+    // executable on every screen sample when its inode and metadata agree.
+    let last;
+    function executable() {
         try {
-            const {path,sha}=JSON.parse(readFileSync(config));
-            if (digest(readFileSync(path))===sha) return path;
-        } catch {}
-        return;
+            const stat=lstatSync(path,{bigint:true});
+            if (!stat.isFile() || path!==realpathSync(path)) invalid();
+            accessSync(path,constants.X_OK);
+            const identity=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.mode].join(':');
+            if (identity!==last && sha && digest(readFileSync(path))!==sha) invalid();
+            last=identity;
+            return path;
+        } catch { invalid(); }
     }
-    return [process.env.SC_AXE_BIN,'/opt/homebrew/bin/axe','/usr/local/bin/axe'].find(x=>x && existsSync(x));
+    executable();
+    return {path,sha,executable};
 }
 
 // Never persist an accessibility tree, user-provided text, PID, screenshot or device ID.
@@ -71,6 +98,7 @@ export function classify(tree,pid,controls=new Set()) {
             if (item.enabled!==false) {
                 if (/^Start call with (John|Mark)$/.test(label)) controls.add('start');
                 if (label==='Approve') controls.add('approve');
+                if (label==='Decline') controls.add('decline');
                 if (label==='Join Audio') controls.add('join');
                 if (label==='Hang Up') controls.add('hangup');
             }
@@ -145,11 +173,12 @@ export class Monitor {
     // The regression driver reuses the same sanitized observation. Reserve
     // the gap before a control action, never competing with an in-flight read.
     // A lost driver cannot suspend sampling indefinitely.
-    observation({source,operation,after,version,control}) {
+    observation({source,operation,after,version,control,transition}) {
         const channel=this.channels.get(source);
         if (!channel || !channel.active()) return {};
         if (operation==='release') {
-            if (version===channel.reserved) {
+            if (channel.reserved!==undefined && version===channel.reserved) {
+                if (transition===true) this.transitionUntil=performance.now()+2500;
                 channel.heldUntil=0;
                 channel.latest=undefined;
                 channel.reserved=undefined;
@@ -166,12 +195,22 @@ export class Monitor {
         }
         return hit;
     }
+    readDelay(sample,misses) {
+        if (misses) return 350*misses;
+        const states=sample.states??[];
+        if (states.includes('live') || states.includes('away')) return 330;
+        // During the brief path to Live, spend less time asleep between
+        // consecutive queries. Never overlap reads or change quality bounds.
+        if (performance.now()<this.transitionUntil &&
+            (states.includes('mic') || states.includes('paused'))) return 60;
+        return 220;
+    }
     async screen(sample,key,pid,active,channel) {
         channel.reading=true;
         sample.request=Date.now();
         const start=performance.now();
         try {
-            const {stdout}=await execute(this.axe,['describe-ui','--udid',key],{timeout:4200,killSignal:'SIGKILL',maxBuffer:2097152});
+            const {stdout}=await execute(this.axe.executable(),['describe-ui','--udid',key],{timeout:4200,killSignal:'SIGKILL',maxBuffer:2097152});
             if (!active()) return;
             const controls=new Set();
             sample.states=classify(JSON.parse(stdout),pid,controls);
@@ -226,8 +265,7 @@ export class Monitor {
             if (!screen && performance.now()>=channel.heldUntil) {
                 screen=this.screen(sample,key,pid,active,channel).then(()=>{
                     misses=sample.unavailable?Math.min(3,misses+1):0;
-                    const steady=sample.states?.includes('live') || sample.states?.includes('away');
-                    return sleep(misses?350*misses:steady?330:220);
+                    return sleep(this.readDelay(sample,misses));
                 }).finally(()=>{ screen=undefined; });
             }
             if (screen) await Promise.race([screen,sleep(500)]);

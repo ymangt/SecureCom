@@ -8,7 +8,7 @@ import dgram from 'node:dgram';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomic, directory, digest, requireOK, id, local } from './private.mjs';
 import { phoneAddresses, phoneDeployment } from '../Backend/phone-policy.mjs';
-import { backendBuild } from '../Backend/diagnostics.mjs';
+import { backendBuild, moduleDigest } from '../Backend/diagnostics.mjs';
 
 const bundle='com.ymangt.SecureCom';
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -88,8 +88,11 @@ export class Launcher {
             path.endsWith('/SecureCom.app/SecureCom'))};
     }
     async provision(mode,key,ticket,action,authorized=()=>true,checked) {
-        const info=mode==='simulator' && checked?.key===key ? checked.info : await this.check(mode,key);
+        const prechecked=mode==='simulator' && checked?.key===key;
+        const info=prechecked ? checked.info : await this.check(mode,key);
         requireOK(authorized(),'authorization-ended');
+        // Only Device Hub can verify a managed Release image. Legacy launches use installed Debug.
+        if (mode==='simulator' && !prechecked && action!=='recover') requireOK(info.debug===true,'install-debug');
         const file='sc-'+ticket.launch+'.json';
         requireOK(action!=='launch' || !info.running,'already-running-use-attach');
         if (mode==='simulator') {
@@ -135,13 +138,31 @@ function available(port,udp=false,host='127.0.0.1') {
 const packagedBackend=fileURLToPath(new URL('../Backend/',import.meta.url));
 const location=fileURLToPath(new URL('../project-backend.txt',import.meta.url));
 
+// These are the runtime imports of controller.mjs, including the separate
+// publication worker and the reader it launches. Verify backend-only files
+// independently so a stale provider cannot impersonate a matching helper.
+export function helperBuild(root=join(import.meta.dirname,'..')) {
+    const bundled=existsSync(join(root,'project-backend.txt')) || root.endsWith('/Contents/Resources');
+    return moduleDigest(root,[
+        ...['collector','controller','launch','performance','private','publish','review']
+            .map(name=>'DiagnosticsCollector/'+name+'.mjs'),
+        'Backend/diagnostics.mjs','Backend/evidence.mjs','Backend/phone-policy.mjs',
+        'scripts/diagnostics.mjs','scripts/performance.mjs','scripts/report.mjs','docs/reviewer.md',
+        ...(bundled ? ['observer.json','node-path.txt','project-backend.txt'] : []),
+    ]);
+}
+
 // Compare the loaded helper, its on-disk copy and the working checkout.
 // Do this before a managed start, never on a call or recovery request.
 export function checkBackendBuild(expected, live) {
     const project=existsSync(location) ? readFileSync(location,'utf8') : packagedBackend;
     requireOK(existsSync(join(project,'server.mjs')),'project-backend-missing');
-    requireOK(backendBuild(project)===expected && backendBuild(packagedBackend)===expected
-        && (!live || live.build===expected), 'backend-build-mismatch');
+    let current=false;
+    try {
+        current=backendBuild(project)===expected && backendBuild(packagedBackend)===expected
+            && (!live || live.build===expected);
+    } catch { /* Missing, linked or unreadable input is never a match. */ }
+    requireOK(current,'backend-build-mismatch');
 }
 
 // Never substitute an empty Diagnostics enrollment store for the normal simulator server.

@@ -126,6 +126,55 @@ struct BackendButton: View {
   }
 }
 
+struct SimulatorBuildControls: View {
+  @Environment(Session.self) private var session
+
+  var body: some View {
+    @Bindable var s = session
+    if s.debugMode == .off {
+      Picker("App on both phones", selection: $s.productionBuild) {
+        ForEach(ProductionBuild.allCases, id: \.self) { build in
+          Text(build.variant.label).tag(build)
+        }
+      }
+      .pickerStyle(.segmented)
+      .accessibilityIdentifier("test-build")
+    } else {
+      LabeledContent("App on both phones") {
+        Text(TestBuild.developer.label)
+        Button("Use \(s.productionBuild.variant.label)") { s.debugMode = .off }
+          .accessibilityIdentifier("leave-debug")
+      }
+    }
+    Text(detail).foregroundStyle(.secondary)
+    if s.managesBuild {
+      Text("Start Test closes any open SecureCom session and updates both apps in place. Enrollment stays on each simulator.")
+        .font(.callout).foregroundStyle(.secondary)
+    }
+    DisclosureGroup("Advanced tools") {
+      Picker("Developer Debug", selection: $s.debugMode) {
+        ForEach(DebugMode.allCases, id: \.self) { mode in
+          Text(mode.rawValue).tag(mode)
+        }
+      }
+      .accessibilityIdentifier("developer-debug")
+    }
+  }
+
+  private var detail: String {
+    switch session.debugMode {
+    case .off:
+      session.externalOnly
+        ? "Mac observations and backend events only. The app collects no phone logs or internal timings."
+        : "Production interface with phone and backend logs during the test. Recording can affect timing."
+    case .build:
+      "Build Developer Debug for the on-device Logs screen, call trace and Mac performance samples."
+    case .installed:
+      "Use the installed Developer Debug apps without rebuilding or restarting them. Join open apps from Logs. Mac performance samples are off."
+    }
+  }
+}
+
 struct Setup: View {
   @State private var consent = false
   @Environment(Session.self) private var session
@@ -143,25 +192,7 @@ struct Setup: View {
             : "Choose two physical iPhones paired with Xcode, each with the signed Debug app installed."
         )
         .foregroundStyle(.secondary)
-        if s.supportsBuilds {
-          Picker("App on both phones", selection: $s.variant) {
-            ForEach(TestBuild.allCases.filter { $0 != .optimizedDeveloper }, id: \.self) { build in
-              Text(build.label).tag(build)
-            }
-            Divider()
-            Text("Advanced · Optimized Developer").tag(TestBuild.optimizedDeveloper)
-          }.accessibilityIdentifier("test-build").disabled(s.useInstalledDebug)
-          if s.managesBuild {
-            Text(s.variant.detail).foregroundStyle(.secondary)
-            Text("Start Test builds and updates both apps in place, closing any open SecureCom session. Enrollment stays on each simulator.")
-              .font(.callout).foregroundStyle(.secondary)
-          }
-          DisclosureGroup("Use an existing Debug session") {
-            Toggle("Skip build and installation to attach to Debug apps", isOn: $s.useInstalledDebug)
-            Text("Keeps open apps running. Build selection and Mac performance samples are unavailable in this mode.")
-              .foregroundStyle(.secondary)
-          }
-        }
+        if s.supportsBuilds { SimulatorBuildControls() }
         if !s.pairs.isEmpty {
           Picker("Enrollment profile", selection: Binding(
             get: { s.chosenPair?.id ?? "" }, set: { s.selectPair($0) }
@@ -195,7 +226,7 @@ struct Setup: View {
             }
             if !key.isEmpty { Button("Check build") { s.check(key) } }
           }
-          if let status = s.checked[key] { Text(status).font(.caption) }
+          if let status = s.installationStatus(key) { Text(status).font(.caption) }
         }
         Button("Refresh devices") { Task { await s.discover() } }
         if s.profile == "simulator" && !s.arrangingAllowed {
@@ -450,7 +481,9 @@ struct Participants: View {
       Section("What gets logged") {
         Text(run.label + " · " + run.destination).textSelection(.enabled).foregroundStyle(.secondary)
         Text("Enroll before starting a test. On signed iPhones, open Logs and approve this test on each phone. Logs exclude setup codes, audio and video.")
-        if run.stop == nil {
+        if run.stop == nil && run.variant == .optimizedDeveloper {
+          Text("This build is retired. Stop the test to collect existing logs, then select a supported build for a new test.")
+        } else if run.stop == nil {
           Text("Use Stop Test on the Mac to collect logs automatically. Calls and the backend keep running.")
         } else if run.retired == true {
           Text(run.deletionPending == true ? "Original log deletion is unconfirmed. Retry in storage management." : "Private inputs were removed. Verification below refers to the original collection.")
@@ -466,9 +499,12 @@ struct Participants: View {
             Text(l.state(run.stop != nil)).font(.headline)
             if visits.count > 1 { Text("Requested \(Date(ms: l.at).formatted())") }
             if let error = l.error {
-              Label(error.replacingOccurrences(of: "-", with: " ").capitalized, systemImage: "exclamationmark.triangle")
+              let message = error == "install-debug"
+                ? "Install Developer Debug from Xcode on this device."
+                : error.replacingOccurrences(of: "-", with: " ").capitalized
+              Label(message, systemImage: "exclamationmark.triangle")
             }
-            if source != "N", l.attach == true, l.contact == nil, run.stop == nil {
+            if run.canLaunch, l.awaitingJoin {
               Text("In SecureCom, review the invitation in Logs and join the test.")
                 .foregroundStyle(.orange)
             }
@@ -486,14 +522,14 @@ struct Participants: View {
                 Text("\(max(0,30000-n)) events remaining at last contact")
               }
             }
-            if l.external != true && l.receipt == nil && run.stop != nil && run.retired != true {
+            if !l.needsDebugInstallation, l.external != true, l.receipt == nil, run.stop != nil, run.retired != true {
               HStack {
                 Button("Authorize recovery") { state.perform("recover", ["launch": l.launch]) }
                 Button("Import saved log…") { state.load("import", ["launch": l.launch]) }
               }
             }
           }
-          if run.stop == nil, run.unassigned?.contains(source) == true {
+          if run.canLaunch, run.unassigned?.contains(source) == true {
             Menu("Assign " + source) {
               ForEach(state.devices) { device in
                 Button(device.name + " · " + device.status) {
@@ -505,7 +541,7 @@ struct Participants: View {
               state.profile = run.mode
               Task { await state.discover() }
             }
-          } else if run.stop == nil && source == "N" {
+          } else if run.canLaunch && source == "N" {
             if !state.library.ready {
               Button("Start Backend and Log Events") { state.perform("launch", ["source": "N"]) }
             } else if state.library.serviceMode != run.mode
@@ -514,7 +550,7 @@ struct Participants: View {
             } else if state.library.serviceRecording != true {
               Button("Attach Backend") { state.perform("launch", ["source": "N", "attach": true]) }
             }
-          } else if run.stop == nil {
+          } else if run.canLaunch {
             HStack {
               Button("Launch " + source) { state.perform("launch", ["source": source]) }
               if run.variant == nil {

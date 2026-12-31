@@ -1,27 +1,11 @@
-import Foundation
+import SwiftUI
 
-/// Reads the shared session. No cached grants, audio samples or independent call lifecycle.
+/// Both layouts use the same gates and capture the same rendered call ID.
 struct CallPresentation {
     let model: CallModel
     let person: Person
-    var microphoneDenied = false
-
     var peer: String { person.peer.rawValue }
-
-    private var current: Bool {
-        model.active && model.hasCurrentState && !model.awaitingEndConfirmation
-    }
-
-    var bothPassed: Bool {
-        model.state.bothApproved
-    }
-
-    var inconsistentGrant: Bool { current && model.state.roomAccess != bothPassed }
-
-    var grantInSubtitle: Bool {
-        current && bothPassed && model.state.roomAccess && model.audioAuthorizationIssue == nil &&
-            !model.needsAudioJoin && microphone != .published
-    }
+    private var current: Bool { model.active && model.hasCurrentState && !model.awaitingEndConfirmation }
 
     struct Approval {
         let owner: Person
@@ -35,9 +19,11 @@ struct CallPresentation {
             return checking ? "Checking…" : result?.mlDsa.title ?? "Unknown"
         }
 
+        var optionalStatus: String { current ? result?.ecdsa.title ?? "Unknown" : status }
+
         var evidence: String {
             guard current else { return status }
-            return "Required ML-DSA-65 · \(status). Optional ECDSA · \(result?.ecdsa.title ?? "Unknown")."
+            return "Required ML-DSA-65 · \(status). Optional ECDSA · \(optionalStatus)."
         }
     }
 
@@ -46,85 +32,8 @@ struct CallPresentation {
                  checking: current && owner == person && model.approvalInProgress)
     }
 
-    enum Microphone: Equatable {
-        case off, published, pending(String), stopping(MicrophoneStop)
-
-        var status: String {
-            switch self {
-            case .off: "Off"
-            case .published: "On"
-            case .pending(let detail): detail
-            case .stopping(let stop): stop.rawValue
-            }
-        }
-    }
-
-    var microphone: Microphone {
-        if let stop = model.audio.stopState { return .stopping(stop) }
-        guard model.audioAttempt != nil else { return .off }
-        let activity = model.currentAudio
-        if let activation = activity?.activation { return .pending(activation.rawValue) }
-        if activity?.paused == true { return .off }
-        return activity?.microphonePublished == true ? .published : .pending(model.audioStatus)
-    }
-
-    var microphoneAnnouncement: String? {
-        switch microphone {
-        case .off: resumeNotice
-        case .pending: model.currentAudio?.activation?.rawValue
-        case .published: "Your mic is on"
-        case .stopping(let stop): stop.rawValue
-        }
-    }
-
-    var liveAttempt: AudioAttempt? {
-        guard current, bothPassed, model.state.roomAccess, microphone == .published,
-              model.callConnected else { return nil }
-        return model.audioAttempt
-    }
-
-    private var confirmingRecovery: Bool {
-        current && !inconsistentGrant && model.awaitingRecovery && microphone == .published
-    }
-
-    // Only discrete changes belong here. Packet counts and the clock never drive speech.
-    var announcements: [String] {
-        var messages: [String] = []
-        if let notice = microphoneAnnouncement { messages.append(notice) }
-        if confirmingRecovery { messages.append("Confirming recovery") }
-        if liveAttempt != nil { messages.append(heading) }
-        if model.audio.stopState == nil, model.currentAudio?.canRetry == true {
-            messages.append(audioDescription)
-        }
-        if model.awaitingEndConfirmation && !model.busy { messages.append("Call end unconfirmed. Retry Ending Call.") }
-        if model.state.ended && model.hasCurrentState { messages.append(heading) }
-        for warning in warnings where !messages.contains(warning.text) { messages.append(warning.text) }
-        return messages
-    }
-
-    func newAnnouncements(previous: [String], next: [String]) -> [String] {
-        var changes = next.filter { !previous.contains($0) }
-        if microphone == .off, resumeNotice == nil,
-           previous.contains(MicrophoneStop.unconfirmed.rawValue) || previous.contains(MicrophoneStop.stopping.rawValue) {
-            changes.insert("Microphone off", at: 0)
-        }
-        return changes
-    }
-
-    var audioDescription: String {
-        if microphone == .published {
-            if confirmingRecovery { return "Mic on · Confirming recovery. \(peer) may already hear you." }
-            return model.callConnected ? "Mic on · Receiving audio" : "Mic on. \(peer) may already hear you."
-        }
-        if microphone == .off && !model.hasCurrentState { return "Microphone off" }
-        if primary == .settings { return "Microphone access is off." }
-        return model.audioStatus
-    }
-
     var approvalExpiry: ContinuousClock.Instant? {
-        guard current, !model.state.roomAccess, !model.approvalInProgress,
-              model.localApprovalVerified != approval(person.peer).verified else { return nil }
-        return model.state.estimatedApprovalExpiry
+        current && !model.state.roomAccess ? model.state.estimatedApprovalExpiry : nil
     }
 
     func approvalCountdown(until expiry: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) -> String {
@@ -141,106 +50,71 @@ struct CallPresentation {
     }
 
     var heading: String {
-        // A new process has no local audio history, even if this call was already live.
-        if model.hasCurrentState, model.state.ended, bothPassed,
-           let ending = model.state.termination, ending.reason == .canceled, let by = ending.by {
-            return by == person ? "You ended the call" : "\(by.rawValue) ended the call"
+        if model.stop == .retry { return "Call shutdown unconfirmed" }
+        if model.stop == .stopping { return "Stopping…" }
+        if model.awaitingEndConfirmation { return "Ending call…" }
+        if model.orphaned { return "This call cannot resume securely" }
+        if !model.hasReceivedState { return "Checking call status…" }
+        if !model.hasCurrentState { return "Call status out of date" }
+        if model.state.ended { return model.endDescription }
+        if !model.active { return model.peerVerified ? "Ready to call \(peer)" : "Verify \(peer)’s phone" }
+        if !model.peerVerified { return "Phone unverified" }
+        switch model.stage {
+        case .authorizing: return "Approving…"
+        case .submitting: return "Checking approval…"
+        case .waiting where !model.state.roomAccess: return "Waiting for \(peer)"
+        case .waiting, .securing: return "Securing call"
+        case .accepted: return "Peer acceptance verified"
+        case .idle: return model.state.initiator == person ? "Calling \(peer)" : "\(peer) is calling"
         }
-        guard current else { return model.callHeading }
-        if liveAttempt != nil { return "Live with \(peer)" }
-        if model.currentAudio?.paused == true && microphone == .off { return "Waiting for \(peer)" }
-        if microphone == .published { return "Your mic is on" }
-        if inconsistentGrant { return "Call with \(peer)" }
-        if model.approvalInProgress { return "Approving…" }
-        if !model.localApprovalVerified {
-            if model.state.initiator == person.peer { return "\(peer) is calling" }
-            if model.state.initiator == nil { return "Call with \(peer)" }
-        }
-        return model.callHeading
     }
 
     var subtitle: String {
-        if !model.hasReceivedState || (!model.active && !model.state.ended) {
-            return "You · \(person.rawValue) · \(DeviceIdentity.label)"
-        }
-        guard model.hasCurrentState else { return "Last known call with \(peer)" }
-        if model.state.ended {
-            let ending = model.state.termination
-            if ending?.reason == .reconnectExpired { return "Audio couldn’t reconnect in time." }
-            if ending?.reason == .approvalExpired { return "The second approval didn’t arrive in time." }
-            return ending?.by == nil ? "Call with \(peer)" : "Call ended"
-        }
-        if liveAttempt != nil { return "Mic on · Receiving audio" }
-        if model.awaitingEndConfirmation || inconsistentGrant || model.approvalInProgress || model.audioAuthorizationIssue != nil {
-            return "Call with \(peer)"
-        }
-        if let resumeNotice { return resumeNotice }
-        if confirmingRecovery { return model.audioStatus }
-        if microphone == .published, (model.currentAudio?.receivedPackets ?? 0) > 0 {
-            return "Mic on · Checking incoming audio"
-        }
-        if microphone == .published { return "Waiting for audio from \(peer)" }
-        if grantInSubtitle { return "Room access granted" }
-        if model.needsAudioJoin { return "Both approvals verified" }
-        if model.localApprovalVerified { return model.approvalGuidance ?? "" }
-        return approval(person.peer).verified
-            ? "Approve within 1 minute of \(peer)’s approval."
-            : "Both must approve within one minute of each other."
+        if model.orphaned { return "End this call and start a new one. Both phones must approve again." }
+        if model.active && !model.peerVerified { return "End the call and compare installation numbers first." }
+        if model.audioPhase != .off { return "\(peer)’s phone verified" }
+        if current && model.peerVerified { return "\(peer)’s phone verified · Microphone off" }
+        return "You · \(person.rawValue) · \(DeviceIdentity.label)"
     }
 
     var room: String {
-        if model.awaitingEndConfirmation {
-            return model.state.roomAccess ? "Granted (last known)" : "Locked (last known)"
+        guard model.hasCurrentState, !model.awaitingEndConfirmation else { return "Unconfirmed" }
+        return model.state.roomAccess ? "Both approved" : "Locked"
+    }
+    var revocation: String? { model.state.ended ? "Approvals revoked" : nil }
+    var audioDescription: String {
+        if model.audioPhase != .off {
+            if model.stop == .retry { return "Microphone stop unconfirmed" }
+            if model.stop == .stopping { return "Stopping microphone…" }
         }
-        return model.roomAccessStatus
-    }
-
-    var revocation: String? {
-        guard model.state.ended, model.hasCurrentState, !model.state.roomAccess else { return nil }
-        if bothPassed { return "Both approvals ended." }
-        if model.localApprovalVerified { return "Your approval was revoked." }
-        if model.state.results[peer]?.mlDsa == .verified { return "\(peer)’s approval was revoked." }
-        return nil
-    }
-
-    enum Action: String {
-        case approve = "Approve", join = "Join Audio", retry = "Retry Audio", settings = "Open Settings"
-    }
-
-    var primary: Action? {
-        guard model.active, !model.awaitingEndConfirmation, !inconsistentGrant else { return nil }
-        if !model.localApprovalVerified { return .approve }
-        if model.needsAudioJoin { return microphoneDenied ? .settings : .join }
-        if model.audio.stopState == nil && model.currentAudio?.canRetry == true {
-            return microphoneDenied ? .settings : .retry
+        switch model.audioPhase {
+        case .off: return "Microphone off · Audio unavailable"
+        case .joining: return "Microphone off · Checking protected audio"
+        case .starting: return "Starting microphone…"
+        case .running: return "Microphone on · Checking audio"
+        case .retiring: return "Stopping microphone…"
         }
-        return nil
     }
 
     var endTitle: String {
-        if model.awaitingEndConfirmation { return "Retry Ending Call" }
-        // Publication can precede the first peer packet. Only the model chooses the request reason.
-        if microphone == .published || model.endAction == .hungUp { return "Hang Up" }
-        if model.state.roomAccess && bothPassed { return "End Call" }
+        if model.awaitingEndConfirmation { return model.submittingEnd ? "Ending…" : "Retry Ending Call" }
+        if model.endAction == .hungUp { return model.endAction.actionTitle }
+        if model.state.roomAccess || model.orphaned { return "End Call" }
         return model.endAction.actionTitle
     }
 
-    var resumeNotice: String? {
-        guard current, bothPassed, model.state.roomAccess, model.currentAudio?.paused == true,
-              microphone == .off else { return nil }
-        return "Your mic is off. It can turn back on automatically when \(peer)’s audio returns."
+    var notices: [String] {
+        if model.audioPhase != .off { return ["The service can see call activity."] }
+        if model.active {
+            return ["This call checks both phones. Audio stays off.", "The service can see call activity."]
+        }
+        if model.peerVerified { return ["\(peer)’s phone verified. Audio stays off."] }
+        return ["Compare all 16 groups with \(peer) through a trusted channel before calling."]
     }
 
-    static let settingsHelp = "In Settings, go to Apps → SecureCom and turn on Microphone."
-
-    var notices: [String] {
-        guard current, microphone != .published || liveAttempt != nil else { return [] }
-        let service = "The call service can access audio."
-        if primary == .approve { return ["Approving can turn on your mic.", service] }
-        if primary == .settings { return [Self.settingsHelp, service] }
-        if primary == .join { return ["Joining audio turns on your mic.", service] }
-        if primary == .retry { return ["Retrying can turn on your mic.", service] }
-        return [service]
+    var announcements: [String] { [heading, audioDescription] + warnings.map(\.text) }
+    func newAnnouncements(previous: [String], next: [String]) -> [String] {
+        next.filter { !previous.contains($0) }
     }
 
     struct Warning: Identifiable, Equatable {
@@ -250,27 +124,94 @@ struct CallPresentation {
 
     var warnings: [Warning] {
         var items: [Warning] = []
-        if let issue = model.audioAuthorizationIssue {
-            items.append(Warning(id: "audio-authorization", text: issue.rawValue))
+        if let issue = model.connectionIssue { items.append(.init(id: "connection-issue", text: issue)) }
+        if model.pairingWarning {
+            items.append(.init(id: "pair-warning", text: "Installation changed. Compare both phones again."))
         }
-        if let issue = model.connectionIssue {
-            let status = model.hasReceivedState ? "Approval status out of date." : "Call status unknown."
-            let detail = model.awaitingEndConfirmation ? "Checking call status automatically." : "\(issue) Checking again automatically."
-            items.append(Warning(id: "connection-issue", text: "\(status) \(detail)"))
-        }
-        if inconsistentGrant || (model.hasCurrentState && model.state.ended && model.state.roomAccess) {
-            items.append(Warning(id: "room-mismatch", text: "Room access and approval status disagree."))
-        }
-        if model.closureUnconfirmed {
-            items.append(Warning(id: "room-closure-warning", text: "Audio room closure unconfirmed"))
+        if model.state.roomClosurePending == true {
+            items.append(.init(id: "room-closure-warning", text: "Audio room closure unconfirmed"))
         }
         if model.state.participantRemovalPending == true {
-            items.append(Warning(id: "participant-removal-warning", text: "Audio participant removal unconfirmed"))
+            items.append(.init(id: "participant-removal-warning", text: "Audio participant removal unconfirmed"))
         }
-        if model.audio.stopState != nil, let audio = model.currentAudio, audio.canRetry {
-            items.append(Warning(id: "audio-error", text: audio.status))
-        }
-        if let message = model.message { items.append(Warning(id: "call-error", text: message)) }
+        if let message = model.message { items.append(.init(id: "call-error", text: message)) }
         return items
+    }
+}
+
+struct CallControls: View {
+    let call: CallPresentation
+    @AccessibilityFocusState private var focus: Bool
+    @State private var presenting = false
+
+    var body: some View {
+        let model = call.model
+        let rendered = model.state.callID
+        VStack(spacing: 10) {
+            if model.stop == .retry {
+                Button("Retry Call Shutdown", action: model.retryStop)
+                    .buttonStyle(CallButtonStyle(kind: .primary))
+                    .accessibilityHint("Closes the previous call on this phone. Audio stays off.")
+                    .accessibilityIdentifier("retry-stop")
+            }
+            if model.active, let rendered {
+                if model.canApprove {
+                    Button("Approve") {
+                        guard model.state.callID == rendered else { return }
+                        #if DEBUG || SC_CAPTURE
+                        Diagnostics.current?.record(.tap, .approve, call: rendered)
+                        #endif
+                        model.approveIntent(rendered)
+                    }
+                    .buttonStyle(CallButtonStyle(kind: .primary))
+                    .accessibilityHint("Approves this call. Audio stays off.")
+                    .accessibilityIdentifier("approve-call")
+                }
+                Button(call.endTitle) {
+                    guard model.state.callID == rendered else { return }
+                    #if DEBUG || SC_CAPTURE
+                    Diagnostics.current?.record(.tap, .end, call: rendered)
+                    #endif
+                    model.endCall(rendered)
+                }
+                .buttonStyle(CallButtonStyle(kind: model.canApprove ? .secondary : .end))
+                .disabled(model.submittingEnd)
+                .accessibilityHint("Stops the attempt on this phone and asks the service to end the call.")
+                .accessibilityIdentifier("end-call")
+            } else if model.hasReceivedState, model.stop == nil {
+                if model.peerVerified {
+                    Button("Start call with \(call.peer)") {
+                        #if DEBUG || SC_CAPTURE
+                        Diagnostics.current?.record(.tap, .start, call: rendered)
+                        #endif
+                        Task { await model.start() }
+                    }
+                    .buttonStyle(CallButtonStyle(kind: .primary))
+                    .accessibilityIdentifier("start-call")
+                    .accessibilityFocused($focus)
+                    .disabled(!model.canStart)
+                } else {
+                    Button("Verify \(call.peer)’s phone") {
+                        model.showVerification()
+                        presenting = model.verification != nil
+                    }
+                    .buttonStyle(CallButtonStyle(kind: .primary))
+                    .accessibilityIdentifier("verify-peer")
+                    .accessibilityFocused($focus)
+                    .disabled(!model.canPair)
+                }
+            }
+        }
+        .sheet(isPresented: $presenting, onDismiss: {
+            model.dismissVerification()
+            focus = true
+        }) {
+            if let verification = model.verification {
+                PeerVerificationView(model: verification) { presenting = false }
+            }
+        }
+        .onChange(of: model.verification == nil) { _, finished in
+            if finished { presenting = false }
+        }
     }
 }

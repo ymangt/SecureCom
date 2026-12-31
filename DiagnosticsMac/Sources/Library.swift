@@ -1,24 +1,29 @@
 import AppKit
 import SwiftUI
 
-enum TestBuild: String, CaseIterable, Codable {
+// Saved runs and reports keep their original wire identifiers, including retired builds.
+// Only ProductionBuild and DebugMode can be selected for a new simulator test.
+enum TestBuild: String, Codable {
   case developer, instrumented, standard, optimizedDeveloper
   var label: String {
     switch self {
-    case .developer: "Developer · Debug"
-    case .instrumented: "Release with Diagnostics"
-    case .standard: "Standard Release"
-    case .optimizedDeveloper: "Developer · Optimized"
+    case .developer: "Developer Debug"
+    case .instrumented: "Production with Diagnostics"
+    case .standard: "Production"
+    case .optimizedDeveloper: "Optimized Developer (retired)"
     }
   }
-  var detail: String {
-    switch self {
-    case .developer: "Developer interface with app and backend logs."
-    case .instrumented: "Release interface and optimizations with app and backend logs. Recording can affect timing."
-    case .standard: "Unmodified Release. Only the Mac and backend collect evidence. Internal phone timings are unavailable."
-    case .optimizedDeveloper: "Advanced control using the developer interface with Release optimizations and app logs."
-    }
-  }
+}
+
+enum ProductionBuild: String, CaseIterable {
+  case standard, instrumented
+  var variant: TestBuild { self == .standard ? .standard : .instrumented }
+}
+
+enum DebugMode: String, CaseIterable {
+  case off = "Off"
+  case build = "Build and install"
+  case installed = "Use installed apps"
 }
 
 struct Device: Decodable, Identifiable {
@@ -38,20 +43,27 @@ struct Visit: Decodable, Identifiable {
   let launch, source, collection: String
   let epoch, build, error, deletion: String?
   let at: Double
-  let ack, contact, exit: Double?
+  let ack, contact, exit, expires: Double?
   let drops, seq: Int?
   let receipt: Receipt?
   let failed, withheld, attach: Bool?
   let external, interrupted: Bool?
   var id: String { launch }
   var label: String { source == "N" ? "Backend" : "iPhone " + source }
+  var needsDebugInstallation: Bool { error == "install-debug" && contact == nil && receipt == nil }
+  var awaitingJoin: Bool {
+    // A reserved attachment can fail the build check before the Mac issues an invitation.
+    guard let expires, Date(ms: expires) > .now else { return false }
+    return source != "N" && attach == true && contact == nil && error == nil && collection == "waiting"
+  }
   struct Receipt: Decodable {
     let bytes, count, seq: Int
     let clean, loss: Bool
     let at: Double?
   }
   func state(_ stopped: Bool) -> String {
-    if external == true { return "Standard Release · Mac observations only" }
+    if external == true { return "Production · Mac observations only" }
+    if needsDebugInstallation { return "App logging did not start" }
     if interrupted == true { return "Interrupted · Partial log recovered on Mac" }
     if collection == "conflict" { return "Conflicting log copies · Review needed" }
     if collection == "altered" { return "Mac copy missing or changed" }
@@ -117,6 +129,7 @@ struct Run: Decodable, Identifiable {
   var id: String { run }
   var label: String { "Test " + String(format: "%04d", number) + " · " + run.prefix(8) }
   var url: URL { URL(fileURLWithPath: path) }
+  var canLaunch: Bool { stop == nil && retired != true && variant != .optimizedDeveloper }
   var latest: Revision? { revisions.last { $0.deleted != true } }
   var status: String {
     latest?.coverage.capitalized ?? (stop == nil ? "Test in progress" : "Collecting logs")
@@ -126,7 +139,7 @@ struct Library: Decodable {
   var runs = [Run]()
   var available = 0
   var ready = false
-  var serviceBuild, serviceBoot, serviceMode, serviceHost, serviceApproval: String?
+  var serviceBuild, serviceBoot, serviceMode, serviceHost, serviceApproval, serviceMedia: String?
   var pairs: [SimulatorPair]?
   var serviceEnrollment: String?
   var servicePort: Int?
@@ -143,7 +156,11 @@ struct Library: Decodable {
 struct ResultMessage: Decodable {
   let run, error, build, version, prompt, path: String?
   let names: [String]?
-  let running: Bool?
+  let running, debug: Bool?
+}
+enum InstallationCheck {
+  case installed(ResultMessage)
+  case unavailable
 }
 enum Bridge {
   static let helper =
@@ -200,11 +217,19 @@ enum Bridge {
   var first = ""
   var second = ""
   var note = ""
-  var variant = TestBuild.developer
-  var useInstalledDebug = false
+  var productionBuild = ProductionBuild.instrumented
+  var debugMode = DebugMode.off
   var supportsBuilds: Bool { profile == "simulator" && simulatorPorts.approval == 8787 }
-  var managesBuild: Bool { supportsBuilds && !useInstalledDebug }
-  var externalOnly: Bool { managesBuild && variant == .standard }
+  var variant: TestBuild? {
+    guard supportsBuilds else { return nil }
+    switch debugMode {
+    case .off: return productionBuild.variant
+    case .build: return .developer
+    case .installed: return nil
+    }
+  }
+  var managesBuild: Bool { variant != nil }
+  var externalOnly: Bool { variant == .standard }
   var pairs: [SimulatorPair] {
     profile == "simulator" && simulatorPorts.approval == 8787 ? (library.pairs ?? []) : []
   }
@@ -242,11 +267,13 @@ enum Bridge {
     selectPair(pair.id)
   }
   let simulatorPorts: (approval: Int, media: Int, udp: Int)
+  private let presentSimulatorWindows: Bool
   var simulatorAddress: String { "http://127.0.0.1:\(simulatorPorts.approval)" }
   var approval: String
 
-  init(simulatorPorts: (Int, Int, Int) = (8787, 7880, 7882)) {
+  init(simulatorPorts: (Int, Int, Int) = (8787, 7880, 7882), presentSimulatorWindows: Bool = true) {
     self.simulatorPorts = simulatorPorts
+    self.presentSimulatorWindows = presentSimulatorWindows
     self.approval = "http://127.0.0.1:\(simulatorPorts.0)"
   }
   // A local development build can use the existing server without copying any service state.
@@ -265,17 +292,21 @@ enum Bridge {
   var minutes = 30
   var together = true
   var probes = false
-  var checked = [String: String]()
+  var checked = [String: InstallationCheck]()
 
   func invoke<T: Decodable>(_ input: [String: Any], as type: T.Type) async throws -> T {
     let bytes = try await Bridge.request(JSONSerialization.data(withJSONObject: input))
     if let issue = try JSONDecoder().decode(ResultMessage.self, from: bytes).error {
       error =
         switch issue {
+        case "observer-policy":
+          "Rebuild Diagnostics to disable the screen observer or verify its current executable."
         case "backend-build-mismatch":
           "Backend versions differ. Finish any active call, stop the old backend and rebuild Diagnostics."
         case "controller-build-mismatch":
           "An older Diagnostics helper is running. Finish active tests, then restart the helper before starting a new test."
+        case "invalid-variant": "This app build is unavailable. Choose a supported build for a new test."
+        case "install-debug": "Install Developer Debug from Xcode on the selected device."
         case "variant-build": "Xcode could not build the selected app. Check build/SimulatorBuild in your project."
         case "install-first": "Both simulators need an existing SecureCom installation. Check your selected pair."
         case "install-mismatch": "Could not verify both installations. Retry before starting."
@@ -336,15 +367,26 @@ enum Bridge {
     } catch { self.error = "Xcode discovery unavailable. Check the selected toolchain." }
   }
   func check(_ key: String) {
+    let mode = profile
     Task {
       do {
-        let r = try await invoke(
-          ["action": "check", "mode": profile, "key": key], as: ResultMessage.self)
-        checked[key] =
-          (r.running == true ? (managesBuild ? "Open · will restart" : "Open · use attach") : "Ready to launch") + " · "
-          + (r.build.map { String($0.prefix(12)) } ?? r.version ?? "verify at join")
-      } catch { checked[key] = "Check installation and trust" }
+        let result = try await invoke(
+          ["action": "check", "mode": mode, "key": key], as: ResultMessage.self)
+        checked[key] = .installed(result)
+      } catch { checked[key] = .unavailable }
     }
+  }
+
+  func installationStatus(_ key: String) -> String? {
+    guard let result = checked[key] else { return nil }
+    guard case .installed(let app) = result else { return "Check installation and trust" }
+    if profile == "simulator", !managesBuild, app.debug != true {
+      return supportsBuilds
+        ? "Developer Debug required. Choose Build and install in Advanced tools."
+        : "Install Developer Debug from Xcode on this simulator."
+    }
+    let action = app.running == true ? (managesBuild ? "Open · will restart" : "Open · use attach") : "Ready to launch"
+    return action + " · " + (app.build.map { String($0.prefix(12)) } ?? app.version ?? "verify at join")
   }
   var backendPort: Int { profile == "phone" ? (URL(string: approval)?.port ?? 8788) : simulatorPorts.approval }
   // Form guidance only. The backend still validates the private deployment.
@@ -364,9 +406,10 @@ enum Bridge {
 
   var backendMatches: Bool {
     library.serviceMode == profile
-      && (profile != "phone" || (library.serviceHost == host && library.serviceApproval == approval))
-      && (profile != "simulator" || (library.serviceEnrollment ?? "default") == enrollment)
-      && (library.servicePort == nil || library.servicePort == backendPort)
+      && library.servicePort == backendPort && library.serviceApproval == approval
+      && (profile != "phone" || library.serviceHost == host)
+      && (profile != "simulator" || ((library.serviceEnrollment ?? "default") == enrollment
+        && library.serviceMedia == "ws://127.0.0.1:\(simulatorPorts.media)"))
   }
   private var configuration: [String: Any] {
     [
@@ -381,25 +424,27 @@ enum Bridge {
   func stopBackend(_ boot: String) {
     perform("stopBackend", ["boot": boot])
   }
+  var testConfiguration: [String: Any] {
+    var input = configuration
+    input["minutes"] = minutes
+    input["description"] = note
+    input["together"] = together
+    input["deviceHub"] = profile == "simulator"
+    if let variant { input["variant"] = variant.rawValue }
+    input["probes"] = probes && !externalOnly
+    return input
+  }
   func start(phoneConsent: Bool = false) {
     guard profile != "phone" || phoneConsent else {
       error = "Confirm enrollment and both participants’ consent before starting a phone test."
       return
     }
-    var input = configuration
-    if profile == "phone" { input["phoneConsent"] = true }
-    input["minutes"] = minutes
-    input["description"] = note
-    input["together"] = together
-    input["deviceHub"] = profile == "simulator"
-    if managesBuild {
-      guard library.variants == true else {
-        error = "The active helper is out of date. Restart Diagnostics and its helper before testing."
-        return
-      }
-      input["variant"] = variant.rawValue
+    guard !managesBuild || library.variants == true else {
+      error = "The active helper is out of date. Restart Diagnostics and its helper before testing."
+      return
     }
-    input["probes"] = probes && !externalOnly
+    var input = testConfiguration
+    if profile == "phone" { input["phoneConsent"] = true }
     perform("start", input)
   }
   func perform(_ action: String, _ values: [String: Any] = [:]) {
@@ -413,7 +458,10 @@ enum Bridge {
     if let selection { input["run"] = selection }
     busy = true
     error = nil
-    if action == "start" { backendProgress = managesBuild ? "Preparing both apps…" : "Starting test…" }
+    if action == "start" {
+      checked.removeAll()
+      backendProgress = managesBuild ? "Preparing both apps…" : "Starting test…"
+    }
     if action == "startBackend" { backendProgress = "Starting backend…" }
     if action == "stopBackend" { backendProgress = "Stopping backend…" }
     Task {
@@ -437,7 +485,7 @@ enum Bridge {
         } else if (action == "start" && input["together"] as? Bool == true
           && run.launches.contains(where: { $0.source != "N" }))
           || (action == "launch" && input["source"] as? String != "N") {
-          await manageWindows(ids, close: false)
+          if presentSimulatorWindows { await manageWindows(ids, close: false) }
         }
       } catch is CancellationError {
         await refresh()

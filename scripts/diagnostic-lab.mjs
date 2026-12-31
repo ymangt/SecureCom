@@ -3,17 +3,18 @@ import { mkdtempSync, copyFileSync, symlinkSync, writeFileSync, readFileSync, re
 import { join } from 'node:path';
 import { randomInt } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { backendBuild } from '../Backend/diagnostics.mjs';
+import { backendBuild, backendFiles } from '../Backend/diagnostics.mjs';
 import { requireOK, directory, atomic } from '../DiagnosticsCollector/private.mjs';
 const root=directory(process.env.SC_LIBRARY);
 requireOK(root.startsWith('/private/tmp/') && !existsSync(join(root,'approval.sock')));
 const source=fileURLToPath(new URL('../Backend/',import.meta.url));
 const lab=mkdtempSync(join(root,'fixture-'));
 const backend=directory(join(lab,'Backend'));
-for (const file of ['start.mjs','server.mjs','media.mjs','managed.mjs','phone-policy.mjs','diagnostics.mjs','evidence.mjs','package.json','package-lock.json'])
+for (const file of backendFiles)
     copyFileSync(join(source,file),join(backend,file));
 symlinkSync(join(source,'node_modules'),join(backend,'node_modules'));
-symlinkSync(fileURLToPath(new URL('../DiagnosticsCollector/',import.meta.url)),join(lab,'DiagnosticsCollector'));
+copyFileSync(join(source,'../DiagnosticsCollector/private.mjs'),join(directory(join(lab,'DiagnosticsCollector')),'private.mjs'));
+requireOK(backendBuild(backend)===backendBuild(source));
 const plan=process.argv.slice(2);
 requireOK(plan.length && plan.every(x=>['ordinary','slow','interrupted'].includes(x)));
 const cases=plan.map(type=>({type,ms:type==='ordinary'?0:randomInt(180,450)}));

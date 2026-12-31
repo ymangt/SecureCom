@@ -1,0 +1,55 @@
+{
+  "scope": "Private v0.5 integration build, arm64 iOS 27 and simulator, Xcode 27C47",
+  "signedSuite": "0002",
+  "sframe": {
+    "implementation": "cisco/sframe",
+    "revision": "6a37f061f4eda0c6594c91ecf99b5ff498c8c124",
+    "archiveSHA256": "91528ae4a8dbb2c39915b5335d8d382d4daa8e41961da20341955992090dc388",
+    "cipherSuite": "0x0005"
+  },
+  "openssl": {
+    "version": "3.5.10",
+    "archiveSHA256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "signer": "B146647E45A7B33947AB226B2A2C87D161692D40"
+  },
+  "webrtc": {
+    "repository": "livekit/libwebrtc",
+    "revision": "7c1a802ab4e0d74f28ee997678346b3e753ef42a",
+    "recipe": "0d1a5f8344c05bf0cf92efd313edcf3f4caf398c",
+    "depotTools": "f16280dcfa3b87960a46ddd57f019f0f6a66c683",
+    "graphSHA256": "cd007c81c82d8037f71f3527eacc1a86e5e3328edaad287e53887872b0a539da"
+  },
+  "recipes": [
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcproj",
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/xcshareddata/xcschemes/ProtectedSDK.xcscheme",
+    "Vendor/ProtectedSDK/ProtectedSDK.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "Vendor/ProtectedSDK/Sources/Host.swift",
+    "Vendor/dependencies.json",
+    "scripts/build-workers.sh",
+    "scripts/build-peer-tls.sh",
+    "scripts/build-protected-call.sh",
+    "scripts/build-protected-crypto.sh",
+    "scripts/build-protected-native.sh",
+    "scripts/build-protected-rtc.sh",
+    "scripts/build-protected-sdk.sh",
+    "scripts/package-protected-call.sh",
+    "scripts/sdk-dependencies.mjs",
+    "scripts/sync-protected-rtc.sh",
+    "scripts/verify-protected-abi.py",
+    "scripts/verify-protected-source.py"
+  ],
+  "inputSHA256": "e0dc7e2186d3d085f0999accc482ffdeeb401123861a8c6e3ae845021316e532",
+  "exports": 166,
+  "exportSHA256": "95fc5f141535f84ea692ed5cedd21c7cb645d5aaa59a95e455f2716e57b053e1",
+  "binaries": {
+    "LiveKitWebRTC": {
+      "iphoneos": "95a9d58a98ea1ba495b723ad0ae7638ee8f5c38740edeb78f461b91e204bcea2",
+      "iphonesimulator": "32091b6097ce8e8d98db6d3356ddce89cd8c0089498a7fd8ea3cf103f29aae76"
+    },
+    "SecureMedia": {
+      "iphoneos": "e8a5503840792357f1bd877bb25a3040e71ffd4aca71fab13fca41bd004daf99",
+      "iphonesimulator": "4bf9b6a98990050508c29cd34acb3d791abb728db3a8cfc130a55022dca1ca57"
+    }
+  },
+  "distributionSHA256": "9422d84958e113afdd0792012d3b95952a169d871ce06f82f3b8a2dcc6d77de4"
+}

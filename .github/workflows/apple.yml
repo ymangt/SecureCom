@@ -1,0 +1,63 @@
+name: Public Apple tests
+
+on:
+  # Local sign-off uses scripts/test-local-apple.sh. Hosted Macs are optional.
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Public checks to compare
+        type: choice
+        required: true
+        default: all
+        options: [all, mac-native, app]
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+  SC_BUILD_JOBS: '3'
+
+jobs:
+  public:
+    if: github.event.repository.visibility == 'public' && (inputs.suite == 'all' || inputs.suite == 'mac-native')
+    name: Public Apple / mac and native
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
+      - name: Check build policy and Mac Diagnostics
+        run: bash scripts/test-public-apple.sh mac
+      # Share one allocation. Still collect native results if a Mac check fails.
+      - name: Prepare pinned Node and native test tools
+        id: native_tools
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          if ! command -v python3.13 >/dev/null; then
+            for bin in "$RUNNER_TOOL_CACHE"/Python/3.13.*/arm64/bin; do
+              if [[ -x "$bin/python3.13" ]]; then echo "$bin" >> "$GITHUB_PATH"; break; fi
+            done
+          fi
+          bash scripts/install-node.sh
+          bash scripts/node.sh npm ci --prefix Backend --ignore-scripts --no-audit --no-fund
+      - name: Run native and interoperability checks
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' }}
+        run: bash scripts/test-public-apple.sh native
+
+  # Keep simulator timing independent of the native build.
+  simulator:
+    if: github.event.repository.visibility == 'public' && (inputs.suite == 'all' || inputs.suite == 'app')
+    name: Public Apple / app
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run public app checks in Debug and Release
+        run: bash scripts/test-public-apple.sh app
+      - name: Measure paired simulator capacity after single-device tests
+        run: bash scripts/test-public-apple.sh capacity

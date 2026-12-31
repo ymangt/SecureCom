@@ -37,7 +37,7 @@ function describe(result,context) {
     const external=context.variant==='standard';
     if (external) {
         m.warnings=m.warnings.filter(w=>!/^missing source [AB]$/.test(w));
-        out.push('Standard Release · external observations and backend only. App logs are disabled by design.');
+        out.push('Production · external observations and backend only. App logs are disabled by design.');
     }
     const compromised=inventory.filter(l=>!l.external).some(l=>l.status!=='verified' || l.conflict || l.loss || l.failed || l.mismatch || l.attach || l.earlyStop ||
         !m.sources.some(e=>e.epoch===l.epoch && e.source===l.source && e.clean));
@@ -134,6 +134,17 @@ function describe(result,context) {
             historical?'ended before observed state':'end unknown');
         out.push(line);
         detail.push(line);
+        const evidence = a.attempts?.find(item=>item.call===call);
+        if (evidence) {
+            const note = title+' · Peer acceptance · '+evidence.verdict+
+                (evidence.off?' · Both apps reported audio off through stop.':' · Audio off through stop unconfirmed.');
+            out.push(note);
+            audio.push(note+' Check the independent permission, service and provider results.');
+            for (const phone of evidence.endpoints) {
+                detail.push(label(phone.source)+' · '+(phone.accepted ? 'peer ACCEPT '+phone.checkpoint :
+                    phone.coverage ? 'peer ACCEPT unconfirmed' : 'incomplete attempt interval'));
+            }
+        }
         if (!created) detail.push('Call creation outside available evidence.');
         for (const e of rows) {
             const key=ref(e);

@@ -24,18 +24,134 @@ final class LibraryTests: XCTestCase {
   }
 
   @MainActor
-  func testConfigurationAndComparisonLayout() {
+  func testDisposableServerRequiresBothSelectedOrigins() {
+    let s = Session(simulatorPorts: (18787, 17880, 17882))
+    s.library.serviceMode = "simulator"
+    s.library.servicePort = 18787
+    XCTAssertFalse(s.backendMatches)
+    s.library.serviceApproval = s.simulatorAddress
+    s.library.serviceMedia = "ws://127.0.0.1:7880"
+    XCTAssertFalse(s.backendMatches)
+    s.library.serviceMedia = "ws://127.0.0.1:17880"
+    XCTAssertTrue(s.backendMatches)
+    s.library.serviceApproval = "http://127.0.0.1:8787"
+    XCTAssertFalse(s.backendMatches)
+  }
+
+  @MainActor
+  func testSimulatorBuildChoicesAndLaunchConfiguration() {
     let session = Session()
-    XCTAssertTrue(session.managesBuild)
-    XCTAssertEqual(session.variant, .developer)
-    session.variant = .standard
+    XCTAssertEqual(ProductionBuild.allCases.map(\.variant), [.standard, .instrumented])
+    XCTAssertEqual(ProductionBuild.allCases.map(\.variant.label), ["Production", "Production with Diagnostics"])
+    XCTAssertNil(ProductionBuild(rawValue: "optimizedDeveloper"))
+    XCTAssertEqual(session.debugMode, .off)
+    XCTAssertEqual(session.variant, .instrumented)
+    XCTAssertEqual(session.testConfiguration["variant"] as? String, "instrumented")
+    XCTAssertEqual(session.testConfiguration["probes"] as? Bool, false)
+    session.probes = true
+    XCTAssertEqual(session.testConfiguration["probes"] as? Bool, true)
+    session.productionBuild = .standard
     XCTAssertTrue(session.externalOnly)
-    session.useInstalledDebug = true
-    XCTAssertFalse(session.externalOnly)
-    session.useInstalledDebug = false
-    session.profile = "phone"
+    XCTAssertEqual(session.testConfiguration["variant"] as? String, "standard")
+    XCTAssertEqual(session.testConfiguration["probes"] as? Bool, false)
+    session.debugMode = .build
+    XCTAssertTrue(session.managesBuild)
+    XCTAssertEqual(session.testConfiguration["variant"] as? String, "developer")
+    XCTAssertEqual(session.testConfiguration["probes"] as? Bool, true)
+    session.debugMode = .installed
     XCTAssertFalse(session.managesBuild)
-    let builds: [TestBuild] = [.developer, .instrumented, .standard]
+    XCTAssertNil(session.testConfiguration["variant"])
+    XCTAssertFalse(session.externalOnly)
+    session.debugMode = .off
+    XCTAssertEqual(session.variant, .standard)
+    XCTAssertTrue(session.externalOnly)
+    session.profile = "phone"
+    XCTAssertFalse(session.supportsBuilds)
+    XCTAssertNil(session.testConfiguration["phoneConsent"])
+    let isolated = Session(simulatorPorts: (18787, 17880, 17882))
+    for s in [session, isolated] {
+      for mode in DebugMode.allCases {
+        s.debugMode = mode
+        XCTAssertFalse(s.managesBuild)
+        XCTAssertFalse(s.externalOnly)
+        XCTAssertNil(s.testConfiguration["variant"])
+      }
+    }
+  }
+
+  @MainActor
+  func testInstallationStatusFollowsTheActiveMode() throws {
+    let s = Session()
+    let debug = try JSONDecoder().decode(ResultMessage.self, from: Data(
+      #"{"running":true,"debug":true,"build":"abcdef1234567890"}"#.utf8))
+    let release = try JSONDecoder().decode(ResultMessage.self, from: Data(
+      #"{"running":false,"debug":false,"build":"123456abcdef7890"}"#.utf8))
+    XCTAssertNil(s.installationStatus("A"))
+    s.checked["A"] = .installed(debug)
+    s.checked["B"] = .installed(release)
+    XCTAssertEqual(s.installationStatus("A"), "Open · will restart · abcdef123456")
+    s.debugMode = .installed
+    XCTAssertEqual(s.installationStatus("A"), "Open · use attach · abcdef123456")
+    XCTAssertTrue(s.installationStatus("B")?.contains("Developer Debug required") == true)
+    s.debugMode = .build
+    XCTAssertEqual(s.installationStatus("B"), "Ready to launch · 123456abcdef")
+    XCTAssertEqual(s.installationStatus("A"), "Open · will restart · abcdef123456")
+    s.checked["B"] = .unavailable
+    XCTAssertEqual(s.installationStatus("B"), "Check installation and trust")
+    s.profile = "phone"
+    s.checked["A"] = .installed(try JSONDecoder().decode(ResultMessage.self, from: Data(
+      #"{"running":true,"version":"40003"}"#.utf8)))
+    XCTAssertEqual(s.installationStatus("A"), "Open · use attach · 40003")
+  }
+
+  @MainActor
+  func testBuildControlsLayout() {
+    let session = Session()
+    for build in ProductionBuild.allCases {
+      session.productionBuild = build
+      for mode in DebugMode.allCases {
+        session.debugMode = mode
+        let view = NSHostingView(rootView: Form {
+          Section { SimulatorBuildControls() }
+        }.formStyle(.grouped).environment(session))
+        view.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.fittingSize.height, 0)
+      }
+    }
+  }
+
+  @MainActor
+  func testRetiredBuildRemainsReadableWithoutOfferingLaunch() async throws {
+    let decoder = JSONDecoder()
+    let run = try decoder.decode(Run.self, from: Data(#"""
+      {"run":"previous","description":"","mode":"simulator","destination":"","path":"",
+       "number":1,"bytes":0,"start":0,"until":1,"launches":[],"revisions":[],"history":[],
+       "variant":"optimizedDeveloper"}
+      """#.utf8))
+    XCTAssertEqual(run.variant, .optimizedDeveloper)
+    XCTAssertFalse(run.canLaunch)
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let index = Data(#"{"order":[],"offsets":[],"sections":[],"performance":[{"label":"Archived","a":"5 ms"}]}"#.utf8)
+    let manifest = Data("""
+      {"run":"previous","sources":[],"configuration":{"variant":"optimizedDeveloper"},
+       "hashes":{"analysis.json":"\(Evidence.sha(index))"}}
+      """.utf8)
+    try index.write(to: folder.appending(path: "analysis.json"))
+    try manifest.write(to: folder.appending(path: "manifest.json"))
+    let report = try await Evidence.read(folder, digest: Evidence.sha(manifest))
+    XCTAssertEqual(report.variant, run.variant)
+    XCTAssertTrue(report.settings.contains("Optimized Developer (retired)"))
+    XCTAssertEqual(report.metrics.first?.a, "5 ms")
+    XCTAssertEqual(try Data(contentsOf: folder.appending(path: "manifest.json")), manifest)
+    XCTAssertEqual(try Data(contentsOf: folder.appending(path: "analysis.json")), index)
+  }
+
+  @MainActor
+  func testConfigurationAndComparisonLayout() {
+    let builds: [TestBuild] = [.developer, .instrumented, .standard, .optimizedDeveloper]
     let reports = builds.map { build in
       var report = Evidence()
       report.variant = build
@@ -43,7 +159,7 @@ final class LibraryTests: XCTestCase {
         a: build == .standard ? nil : "10–20 ms", b: nil)]
       return report
     }
-    for n in 2...3 {
+    for n in 2...builds.count {
       let view = NSHostingView(rootView: MetricComparison(
         reports: Array(reports.prefix(n)), titles: (1...n).map { "Fixture \($0)" }))
       view.frame = CGRect(x: 0, y: 0, width: 680, height: 540)
@@ -142,6 +258,8 @@ final class LibraryTests: XCTestCase {
     XCTAssertEqual([s.first, s.second], ["J17","M17"])
     s.library.serviceMode = "simulator"
     s.library.servicePort = 8787
+    s.library.serviceApproval = s.simulatorAddress
+    s.library.serviceMedia = "ws://127.0.0.1:7880"
     s.library.serviceEnrollment = "default"
     XCTAssertFalse(s.backendMatches)
     s.selectPair("default")
@@ -172,7 +290,17 @@ final class LibraryTests: XCTestCase {
     let historic = try await Evidence.read(URL(fileURLWithPath: old))
     XCTAssertEqual(historic.rows.count, 945)
     XCTAssertEqual(historic.sections.count, 1)
-    let latest = try XCTUnwrap(session.library.runs.first { $0.latest?.calls == 1 })
+    // A newer standard run can have the same call count but only service
+    // events. Select by the capture contract before checking the rows.
+    let calls = session.library.runs.filter { $0.latest?.calls == 1 }
+    if let external = calls.first(where: { $0.latest?.coverage == "external" }) {
+      let revision = try XCTUnwrap(external.latest)
+      let service = try await Evidence.read(
+        external.url.appending(path: revision.out), digest: revision.digest)
+      XCTAssertEqual(Set(service.rows.map(\.source)), Set(["N"]))
+      XCTAssertTrue(service.rows.contains { $0.kind == "approved" })
+    }
+    let latest = try XCTUnwrap(calls.first { $0.latest?.coverage == "complete" })
     let revision = try XCTUnwrap(latest.latest)
     let report = try await Evidence.read(
       latest.url.appending(path: revision.out), digest: revision.digest)

@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+**v0.5 development · Phase 3.2** · [Simulator verification and limits](docs/release-v0.5.md)
+
+**Upgrade both apps, the approval service and Mac Diagnostics together.** The clients require `sc3` and signed profile `0002`. Keep existing installations on their original enrollment profile. [Prepare the matching SecureMedia archive](docs/approval-service.md#prepare-the-app) before building.
+
+- Added a [16-group comparison](docs/pairing.md) of both installations and service addresses. Each approval binds a fresh peer key to one call. The ordinary controls stop at **Peer acceptance verified** with audio off.
+- Added an authenticated peer channel and separate SFrame keys for each sender. The [simulator audio checks](docs/testing.md#sustained-protected-audio) exercise short-lived authorization, service interruptions, two-way progress and shutdown. User-facing audio, rejoin and physical-device validation remain pending.
+- Unanswered invitations expire after two minutes. A lost approval reply can be looked up without signing again.
+- Mac Diagnostics distinguishes a service approval from peer acceptance. Production and Production with Diagnostics are the primary choices. Developer Debug remains under Advanced tools.
+- Added [fast regressions](docs/testing.md#fast-functional-checks) for pull requests and a [local Apple test runner](docs/testing.md#public-apple-tests). Public checks run without the private app archive.
+
 ## v0.4.0 · 2026-12-21
 
 **Update both apps and the approval server together.** The audio recovery protocol changed. Keep the existing simulator installations and [enrollment profile](docs/simulator-setup.md#pick-the-enrollment-profile). The [verification results](docs/release-v0.4.md) cover local simulators. Signed iPhones and network deployment remain unverified.
@@ -55,7 +65,7 @@ This checkpoint captures the behavior tested before adding diagnostics across de
 
 - Call instructions and microphone state appear before signature details. Controls adapt to larger text and diagnostics scroll with the form.
 - The app filters unexpected service errors, uses consistent signing intervals and clears stale audio milestones from Recent Activity.
-- Tests cover delayed operations, cleanup failures, two-way packet progress, accessibility and trace history. See the [verification results](docs/testing.md#last-tested-baseline).
+- Tests cover delayed operations, cleanup failures, two-way packet progress, accessibility and trace history. See the [verification results](https://github.com/ymangt/SecureCom/blob/v0.4.0/docs/testing.md#last-tested-baseline).
 
 ## Earlier prototypes
 

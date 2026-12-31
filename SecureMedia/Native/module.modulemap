@@ -1,0 +1,4 @@
+module CProtectedMedia {
+    header "Media.h"
+    export *
+}

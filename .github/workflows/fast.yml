@@ -1,0 +1,28 @@
+name: Functional regression tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: Fast regression suite
+    # This lane needs macOS utilities and pinned Node, without an arm64 SDK.
+    # Reserve Apple silicon capacity for the native and simulator checks.
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and install the pinned Node runtime
+        run: bash scripts/install-node.sh
+      - name: Install locked backend dependencies without lifecycle scripts
+        run: bash scripts/node.sh npm ci --prefix Backend --ignore-scripts --no-audit --no-fund
+      - name: Run offline and loopback tests and verify test counts
+        run: bash scripts/test-fast.sh

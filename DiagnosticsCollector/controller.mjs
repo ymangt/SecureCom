@@ -8,17 +8,27 @@ import { networkInterfaces, homedir, loadavg, freemem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { directory, regular, atomic, digest, requireOK, local, localServer, hex } from './private.mjs';
 import { Library, name, collector, identity, bytesUsed, space } from './collector.mjs';
-import { phoneAddresses, validOrigin } from '../Backend/phone-policy.mjs';
-import { backendBuild } from '../Backend/diagnostics.mjs';
+import { phoneAddresses, phoneDeployment, validOrigin } from '../Backend/phone-policy.mjs';
+import { loadedBackendBuild } from '../Backend/diagnostics.mjs';
 import { review } from './review.mjs';
-import { Monitor, prepare, bundle, providerSnapshot } from './performance.mjs';
-import { Launcher, preflightBackend, startBackend, checkBackendBuild } from './launch.mjs';
+import { Monitor, prepare, bundle, providerSnapshot, variants } from './performance.mjs';
+import { Launcher, preflightBackend, startBackend, checkBackendBuild, helperBuild } from './launch.mjs';
 
 const file=fileURLToPath(import.meta.url);
-const controllerBuild=digest(readFileSync(file));
+function currentBuild() {
+    try { return helperBuild(); }
+    catch { return undefined; } // Stop, status and recovery remain available.
+}
+const controllerBuild=currentBuild();
+const starts=action=>['start','startBackend','assign','launch'].includes(action);
+function requireCurrent(expected=controllerBuild) {
+    requireOK(controllerBuild && expected===controllerBuild && currentBuild()===controllerBuild,'controller-build-mismatch');
+}
 const hostIPs=()=>Object.values(networkInterfaces()).flat().filter(x=>x.family==='IPv4').map(x=>x.address);
 const phase=l=>l.external?'external':l.conflict?'conflict':l.error==='altered-or-missing'?'altered':l.receipt?'verified':
     l.withheld&&!l.recovery?'withheld':l.sealed?'transferring':l.error?'recovery pending':'waiting';
+// Keep historical runs readable and stoppable, even when their build has been retired.
+const canLaunch=p=>p.variant==null || (p.mode==='simulator' && p.deviceHub===true && variants.includes(p.variant));
 const socketName='controller.sock';
 function validateBackend({mode,ports,approval,port,host}) {
     if (mode==='phone') requireOK(phoneAddresses().includes(host),'private-phone-address');
@@ -50,11 +60,17 @@ function simulatorPairs(root) {
     return pairs.map(({id,name,john,mark})=>({id,name,john,mark}));
 }
 
-function compatible(status,profile) {
-    return status?.protocol===1 && status.ready && status.phones===(profile.mode==='phone')
-        && (profile.mode!=='phone' || (status.host===profile.host && status.approval===profile.approval))
-        && (profile.mode!=='simulator' || (status.enrollment??'default')===(profile.enrollment??'default'))
-        && (!status.port || status.port===profile.ports[0]);
+function compatible(status,profile,root) {
+    if (status?.protocol!==1 || !status.ready || status.phones!==(profile.mode==='phone')
+        || status.port!==profile.ports[0] || status.approval!==profile.approval) return false;
+    if (profile.mode==='simulator') {
+        return (status.enrollment??'default')===(profile.enrollment??'default')
+            && status.media==='ws://127.0.0.1:'+profile.ports[1];
+    }
+    try {
+        const selected=phoneDeployment(join(root,'phones'),profile.ports[0],profile);
+        return status.host===selected.bind && status.media===selected.media;
+    } catch { return false; }
 }
 
 export class Controller {
@@ -66,7 +82,7 @@ export class Controller {
         this.listeners=new Map();
         this.pending=new Set();
         this.monitors=new Map();
-        this.build=backendBuild();
+        this.build=loadedBackendBuild;
         this.nodeSocket=join(this.root,'approval.sock');
     }
     enrollment(p) {
@@ -117,6 +133,7 @@ export class Controller {
         finally { this.changingBackend=false; }
     }
     async startService(profile,run,visit) {
+        requireCurrent();
         return this.backendOperation(async()=>{
             validateBackend(profile);
             this.enrollment(profile);
@@ -125,7 +142,7 @@ export class Controller {
             const owner=visit??{};
             const arm=run && {action:'start',run:run.run,launch:visit.launch,until:run.until};
             const status=await startBackend(this.root,profile,()=>this.serviceExit(run,owner),arm);
-            requireOK(compatible(status,profile),'incompatible');
+            requireOK(compatible(status,profile,this.root),'incompatible');
             checkBackendBuild(this.build,status);
             owner.boot=status.boot;
             return status;
@@ -169,30 +186,31 @@ export class Controller {
         checkBackendBuild(this.build,live);
     }
     async start(p) {
+        requireCurrent();
+        requireOK(canLaunch(p),'invalid-variant');
         requireOK(p.mode!=='phone' || p.phoneConsent===true,'confirm-phone-consent');
         const {mode,host,port,ports,approval}=p;
         requireOK(['simulator','phone'].includes(mode) && hostIPs().includes(host) && (mode==='simulator')===(host==='127.0.0.1'));
         validateBackend(p);
         const enrollment=this.enrollment(p);
         const existing=await this.serviceStatus();
-        if (existing && mode==='simulator' && !existing.phones && ports[0]===8787)
-            requireOK((existing.enrollment??'default')===enrollment,'different-backend-running');
-        if (p.together && existing) {
-            requireOK(compatible(existing,p),'different-backend-running');
-            requireOK(!existing.active,'backend-already-recording');
+        if (existing && (p.together || existing.phones===(mode==='phone'))) {
+            requireOK(compatible(existing,{...p,enrollment},this.root),'different-backend-running');
+            if (p.together) requireOK(!existing.active,'backend-already-recording');
         }
         this.checkAttachment(p,existing);
         // Fail before launching phones if Terminal already owns the simulator ports.
         if (p.together && !existing && mode==='simulator' && ports[0]===8787) await preflightBackend(p);
         requireOK(!p.A || !p.B || p.A!==p.B,'choose-distinct-participants');
         const deviceHub=mode==='simulator' && p.deviceHub===true;
-        const profile={mode,host,port,ports,approval,deviceHub,enrollment,destination:'https://'+host+':'+port,A:p.A,B:p.B,executable:p.executable,probes:p.probes===true};
+        const profile={mode,host,port,ports,approval,deviceHub,enrollment,destination:'https://'+host+':'+port,A:p.A,B:p.B,executable:p.executable,
+            probes:p.probes===true && p.variant!=='standard'};
         if (p.variant!=null) {
             profile.variant=p.variant;
             const checkIdle=async()=>{
                 const live=await this.serviceStatus();
                 checkBackendBuild(this.build,live);
-                requireOK(!live || (compatible(live,profile) && !live.active && live.callRunning===false),'finish-call');
+                requireOK(!live || (compatible(live,profile,this.root) && !live.active && live.callRunning===false),'finish-call');
                 requireOK(![...this.lib.runs.values()].some(r=>!r.stop && !r.retired),'finish-call');
             };
             await checkIdle();
@@ -216,6 +234,8 @@ export class Controller {
         return r;
     }
     async launch(r,source,attach,previous,recoverInterrupted=false) {
+        requireCurrent();
+        requireOK(canLaunch(r.profile),'invalid-variant');
         const l=previous??this.lib.reserve(r,source,attach);
         if (this.pending.has(l.launch) || r.stop || r.retired) return;
         this.pending.add(l.launch);
@@ -226,7 +246,7 @@ export class Controller {
         try {
             if (source==='N') {
                 const status=attach ? await this.serviceStatus() : await this.startService(r.profile,r,l);
-                requireOK(compatible(status,r.profile),'incompatible');
+                requireOK(compatible(status,r.profile,this.root),'incompatible');
                 this.checkAttachment(r.profile,status);
                 l.expectedBuild=status.build;
                 const info=await local(this.nodeSocket,{action:'start',run:r.run,launch:l.launch,until:r.until,attach});
@@ -253,7 +273,7 @@ export class Controller {
                             prior.exit=Date.now();
                             if (recoverInterrupted && !prior.external) await this.interrupted(r,prior);
                         }
-                    } else requireOK(checked.info.debug!==false,'install-debug');
+                    } else requireOK(checked.info.debug===true,'install-debug');
                     if (!attach && checked.info.running) {
                         attach=true;
                         l.attach=true;
@@ -408,7 +428,7 @@ export class Controller {
                         Object.assign(l,status.active);
                         if (r.stop) await this.closeNode(r,l);
                     }
-                    if (!r.stop && !l.build && l.error==='waiting-for-device' && Date.now()-(l.retry??l.at)>10000) {
+                    if (!r.stop && canLaunch(r.profile) && !l.build && l.error==='waiting-for-device' && Date.now()-(l.retry??l.at)>10000) {
                         l.retry=Date.now();
                         void this.launch(r,l.source,l.attach,l);
                     }
@@ -432,11 +452,12 @@ export class Controller {
         return {runs,controllerBuild,variants:true,pairs:this.pairs,serviceEnrollment:status && !status.phones ? status.enrollment??'default':undefined,
             backendControls:true,terminalBackend:true,deviceHub:true,ready:!!status?.ready,serviceBuild:status?.build??this.build,
             serviceMode:status?(status.phones?'phone':'simulator'):undefined,
-            serviceHost:status?.host,serviceApproval:status?.approval,
+            serviceHost:status?.host,serviceApproval:status?.approval,serviceMedia:status?.media,
             serviceBoot:status?.canStop?status.boot:undefined,servicePort:status?.port,
             serviceRecording:!!status?.active,available:space(this.root),damaged:this.lib.broken.length,root:this.root};
     }
     async act(p) {
+        if (starts(p.action)) requireCurrent(p.expectedControllerBuild);
         if (p.action==='status') return this.snapshot(await this.serviceStatus());
         if (p.action==='startBackend') { await this.startService(p); return {}; }
         if (p.action==='stopBackend') return this.stopService(p.boot);
@@ -450,6 +471,7 @@ export class Controller {
         }
         const r=this.lib.runs.get(p.run);
         requireOK(r && !r.deleted,'unknown-run');
+        if (p.action==='assign' || p.action==='launch') requireOK(canLaunch(r.profile),'invalid-variant');
         const l=r.launches.find(l=>l.launch===p.launch);
         if (p.action==='delete') requireOK(!this.pending.has(r.run) &&
             !r.launches.some(x=>this.pending.has(x.launch)),'wait-for-publication');
@@ -480,7 +502,16 @@ export class Controller {
             r.profile[p.source]=p.key;
             this.lib.save(r,null,'assigned');
             break;
-        case 'launch': await this.launch(r,p.source,!!p.attach,undefined,p.recoverInterrupted===true); break;
+        case 'launch': {
+            // Manual launches can follow preparation by minutes. Recheck the
+            // actual service and the packaged inputs before touching a device.
+            const live=await this.serviceStatus();
+            if (live && live.phones===(r.profile.mode==='phone'))
+                requireOK(compatible(live,r.profile,this.root),'different-backend-running');
+            this.checkAttachment(r.profile,live);
+            await this.launch(r,p.source,!!p.attach,undefined,p.recoverInterrupted===true);
+            break;
+        }
         case 'stop': await this.stop(r); break;
         case 'recover': await this.recover(r,l); break;
         case 'retry': await this.listen(r); r.collectorError=undefined; this.lib.save(r,null,'retry'); break;
@@ -523,17 +554,18 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
         if (process.argv[2]==='serve') await daemon(root);
         else {
             const input=JSON.parse(readFileSync(0,'utf8'));
-            const running=await local(path,{action:'status'},3000).catch(()=>null);
+            let running=await local(path,{action:'status'},3000).catch(()=>null);
             if (!running) {
                 const child=spawn(process.execPath,[file,'serve'],{stdio:'ignore',detached:true});
                 child.unref();
                 for (let i=0;i<50;i++) {
                     await delay(100);
-                    if (await local(path,{action:'status'}).catch(()=>null)) break;
+                    running=await local(path,{action:'status'}).catch(()=>null);
+                    if (running) break;
                 }
             }
-            const mismatch=running && ['start','startBackend'].includes(input.action)
-                && running.controllerBuild!==controllerBuild;
+            const mismatch=starts(input.action) && (!controllerBuild || !running || running.controllerBuild!==controllerBuild);
+            if (starts(input.action)) input.expectedControllerBuild=controllerBuild;
             console.log(JSON.stringify(mismatch ? {error:'controller-build-mismatch'} : await local(path,input,710000)));
         }
     } catch { console.log('{"error":"helper-unavailable"}'); process.exitCode=1; }

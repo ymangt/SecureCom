@@ -1,14 +1,16 @@
 # Set up a two-simulator call
 
+> **v0.5 · Approval and peer verification.** The regular controls keep audio off and never request microphone permission. The [paired test](testing.md#two-simulator-smoke-test) uses disposable simulators. Separate app tests exercise [brief system input](testing.md#initial-protected-audio) and [sustained synthetic audio](testing.md#sustained-protected-audio).
+
 [SecureCom](../README.md) · [Diagnostics controls](diagnostics.md#managed-workflow) · [Automated tests](testing.md)
 
 Run commands from the repository root. If you already have an enrolled pair, keep the installations and use the profile that enrolled them. Update the app in place on both simulators.
 
 ## Prerequisites
 
-Use a Mac with Xcode 27.2 or later and two iPhone simulators running iOS 27.0 or later. Install the pinned Node.js runtime in the project before starting the backend or building Diagnostics. The installer verifies the archive checksum and leaves your global installation unchanged.
+Use a Mac with Xcode 27 and two iPhone simulators running iOS 27 or later. The reviewed package was built with Xcode 27.3. [Prepare the matching private archive](approval-service.md#prepare-the-app) before building the app. Install the pinned Node.js runtime locally before starting the backend or building Diagnostics. The installer verifies the archive checksum and leaves your global installation unchanged.
 
-[Check the local LiveKit build](livekit-server.md) before starting either launcher. The v0.4 candidate uses a specific WebRTC fork. For Terminal, set `SECURECOM_LIVEKIT_BIN` to the verified server executable. Keep the services on loopback and leave TCP ports 8787 and 7880 and UDP port 7882 free.
+[Check the local LiveKit build](livekit-server.md) before starting either launcher. The launcher starts the media service even though the regular controls make no media requests. For Terminal, set `SECURECOM_LIVEKIT_BIN` to the verified executable. Keep the services on loopback and leave TCP ports 8787 and 7880 and UDP port 7882 free.
 
 ```sh
 bash scripts/install-node.sh
@@ -57,7 +59,7 @@ Under **New Test → Simulators**, choose the enrollment profile and the verifie
 
 ## Install SecureCom and make a call
 
-**Standard Release** matches the [screenshots in the README](../README.md). The steps below build it once and install the same app on both simulators. If you already enrolled the pair, finish any call and close SecureCom on both simulators. Keep both installations in place.
+The steps below build **Standard Release** (Production) once and install the same app on both simulators. If you already enrolled the pair, finish any call and close SecureCom on both simulators. Keep both installations in place.
 
 ### Install Standard Release
 
@@ -84,15 +86,16 @@ After pulling changes, repeat the installation on **both** simulators. Restartin
 ### Make a call
 
 1. **First use only.** Select John on one simulator and Mark on the other. Leave the approval server at `http://127.0.0.1:8787`. The service creates `setup-codes.json` in the [selected profile directory](#pick-the-enrollment-profile) on first start. Enter each person’s private code and tap **Complete Setup**. Installations from v0.1 need to enroll once under the current approval protocol. Earlier enrollment files are kept separately.
-2. On both phones, tap **Allow Microphone Access** or grant permission during the first approved call.
-3. On John’s phone, tap **Start call with Mark** and approve. Check that the room stays locked until Mark approves on the other phone.
-4. Wait for **Live** on both phones, then tap **Hang Up**. Check that both phones show the room locked and the microphone off. [Read the call screen](call-lifecycle.md#reading-the-call-screen).
+2. Wait until both people have enrolled. Open **Verify Mark’s phone** or **Verify John’s phone**. [Compare all 16 groups](pairing.md#before-approval) independently. Tap **All groups match** on each phone only after confirming the complete comparison. Stop if any group differs.
+3. Tap **Start call with Mark** on John’s phone. Approve on either phone within two minutes. An unanswered invitation expires automatically and either person can start a new call. After the first approval the other person has up to 60 seconds to approve. The room should remain locked while a signature is missing.
+4. Approve on the other phone. Check **Both approved** and then **Peer acceptance verified** on each phone. The microphone should remain off throughout. **Securing call** means verification is still in progress.
+5. Tap **End Call** on either phone. Both should return to **Locked** and **Approvals revoked**. With no End tap, approval expires after at most 35 seconds from the second approval. See [the service guide](approval-service.md) for interrupted calls.
 
 ## Record a call
 
-For internal app events or developer controls, see [Choosing a simulator build](diagnostics.md#choosing-a-simulator-build). Standard Release supports external observations only.
+[Choose the build](diagnostics.md#choosing-a-simulator-build) for both simulators. **Production with Diagnostics** is selected when you open the Mac app. It adds phone logs during the test. **Production** collects only backend events and Mac observations. **Advanced tools → Developer Debug** offers the on-device Logs screen or lets you use Debug apps already installed from Xcode.
 
-If you started services in Terminal, stop them before switching to Diagnostics. Select the enrolled pair and use **Check build**. With **Launch together** on, click **Start Test**. Join the invitation on any already-open app. Check **Participants** for both phones and the backend before placing the call. Hang up and wait for cleanup before **Stop Test**. See the [operator guide](diagnostics.md#ordinary-run) for window controls, partial coverage and recovery.
+Stop the Terminal services before switching to Diagnostics. Select the enrolled pair and use **Check build**. With **Launch together** on, click **Start Test**. If you chose **Use installed apps** for an already-open Debug app, join the invitation from Logs. Check **Participants** for both phones and the backend before placing the call. End the call and wait for revocation and local shutdown before **Stop Test**. Follow the [v2 reader guide](reviewer.md#reading-v2) for this phase.
 
 ## Keep setup codes and enrollments private
 

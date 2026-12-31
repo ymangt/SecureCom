@@ -11,6 +11,13 @@ final class HighlightsTests: XCTestCase {
       moment: Moment.describe(kind, reason, granted, nil), granted: granted, ended: ended, route: nil)
   }
 
+  func testUnansweredInvitationIsDistinctFromAnExpiredApproval() {
+    let invitation = Moment.describe("revoked", "invitationExpired", nil, nil)
+    XCTAssertEqual(invitation?.text, "Unanswered invitation expired")
+    XCTAssertEqual(invitation?.important, true)
+    XCTAssertEqual(Moment.describe("revoked", "approvalExpired", nil, nil)?.text, "Approval expired")
+  }
+
   func testTimingAndRestoredCall() {
     let result = Highlights(rows: [
       row("snapshot", ms: 1, call: "previous", ended: true), row("created", ms: 50),

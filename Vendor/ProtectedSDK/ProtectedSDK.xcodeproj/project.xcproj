@@ -1,0 +1,45 @@
+{
+  "default-configuration": "Release",
+  "configurations": [ "Debug", "Release" ],
+  "localizations": { "development": "en", "supported": [ "Base" ] },
+  "packages": [
+    { "kind": "local", "path": "../client-sdk-swift" }
+  ],
+  "files": [
+    { "kind": "folder", "path": "Sources", "target-membership": [ "ProtectedSDK" ] },
+    { "kind": "group", "name": "Products", "children": [
+      { "path": "<PRODUCTS>/ProtectedSDK.framework", "id": "ABCA8EDD26580610FCFFDBF2", "type": "wrapper.framework", "index": false }
+    ] }
+  ],
+  "targets": [
+    {
+      "name": "ProtectedSDK",
+      "id": "DE9E37B66AADC18C8F37A282",
+      "product": "Products/ProtectedSDK.framework",
+      "product-type": "framework",
+      "dependencies": [
+        { "kind": "package", "package": "client-sdk-swift", "product-name": "LiveKit" }
+      ],
+      "build-phases": [ "compile-sources", "frameworks", "resources" ],
+      "package-product-members": [
+        { "package": "client-sdk-swift", "product-name": "LiveKit", "build-phase": { "build-phase": "frameworks" } }
+      ],
+      "build-settings": {
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "app.securecom.build.ProtectedSDK",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_VERSION": "6.0"
+      }
+    }
+  ],
+  "build-settings": {
+    "CLANG_ENABLE_MODULES": "YES",
+    "IPHONEOS_DEPLOYMENT_TARGET": "27.0",
+    "SDKROOT": "iphoneos",
+    "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
+    "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone"
+  },
+  "last-upgrade": "27.2",
+  "last-swift-update": "27.2"
+}
