@@ -17,6 +17,9 @@ private enum Stop: Error {
 #if SC_SDK_PROBES
 @_silgen_name("sc_fixture_release_ticket") private func releaseTicket() -> UInt64
 @_silgen_name("sc_fixture_permissions") private func permissions(_ ticket: UInt64) -> UInt32
+@_silgen_name("sc_fixture_begin_restart_transport") private func beginRestartTransport() -> UnsafeMutableRawPointer?
+@_silgen_name("sc_fixture_end_restart_transport") private func endRestartTransport(_ handle: UnsafeMutableRawPointer) -> Int32
+@_silgen_name("sc_fixture_restart_renderer") private func scheduleRenderer() -> Int32
 #endif
 
 #if !SC_PACKAGE
@@ -30,6 +33,8 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var times: [UInt64] = []
         var recording = false
         #if SC_SDK_PROBES
+        enum Scheduling { case ordinary, requested, ready, failed }
+        var scheduling = Scheduling.ordinary
         var ticket: UInt64 = 0
         // Permission at the start of the previous callback. Zero is unknown.
         var last: UInt32 = 0
@@ -43,6 +48,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     private let capturing: Bool
     private var open: UInt32 { capturing ? 0b011 : 0b101 }
     init(capturing: Bool) { self.capturing = capturing }
+    func requestRestartScheduling() { state.withLock { $0.scheduling = .requested } }
     func observeRelease(_ ticket: UInt64) { state.withLock { $0.ticket = ticket } }
     var firstExcursion: [UInt32]? {
         state.withLock { $0.firstExcursion }.map { [$0.0,$0.1,$0.2] }
@@ -58,6 +64,11 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
     func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
         let samples = UnsafeBufferPointer(start:audioBuffer.rawBuffer(forChannel:0),count:audioBuffer.frames)
         state.withLock { value in
+            #if SC_SDK_PROBES
+            if value.scheduling == .requested {
+                value.scheduling = scheduleRenderer() == 1 ? .ready : .failed
+            }
+            #endif
             value.count += 1
             if !value.measure {
                 #if SC_SDK_PROBES
@@ -131,6 +142,9 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var foreground, intent, presence: Bool?
         var blocks: Int?
         var race: String?
+        #if SC_SDK_PROBES
+        var restartClock: Bool?
+        #endif
     }
     struct Reply: Encodable {
         let phase: String
@@ -146,6 +160,7 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
         var retired: [StopSample]?
         #if SC_SDK_PROBES
         var checkpoint: String?
+        var restartClock: Bool?
         var permissions: [UInt32]?
         var permitted: [Sound]?
         #endif
@@ -440,12 +455,33 @@ private final class Probe: NSObject, AudioCustomProcessingDelegate, Sendable {
                     guard let sample = request.data, sample.count == 96000 else { throw Stop.input }
                     try checkSilence()
                     let blocks = request.blocks ?? 362
+                    #if SC_SDK_PROBES
+                    var transport: UnsafeMutableRawPointer?
+                    if request.restartClock == true {
+                        transport = beginRestartTransport()
+                        guard transport != nil else { throw Stop.missingEvidence }
+                        capture.requestRestartScheduling()
+                    }
+                    defer { if let transport { _ = endRestartTransport(transport) } }
+                    #endif
                     try await feed(sample,blocks:blocks,capture:capture,call:call)
-                    let readings = [("input",capture.finish()), ("samples",render.finish())]
+                    let input = capture.finish()
+                    let readings = [("input",input), ("samples",render.finish())]
+                    #if SC_SDK_PROBES
+                    if let active = transport {
+                        transport = nil
+                        guard endRestartTransport(active) == 1, input.scheduling == .ready else { throw Stop.missingEvidence }
+                    }
+                    #endif
                     for (side,reading) in readings {
                         let bytes = reading.samples.withUnsafeBytes { Data($0) }
-                        try emit(Reply(phase:side,early:reading.early,width:reading.width,
-                                       blocks:reading.count,frames:reading.samples.count,times:reading.times))
+                        var reply = Reply(phase:side,early:reading.early,width:reading.width,
+                                          blocks:reading.count,frames:reading.samples.count)
+                        reply.times = reading.times
+                        #if SC_SDK_PROBES
+                        reply.restartClock = request.restartClock
+                        #endif
+                        try emit(reply)
                         for i in stride(from:0,to:bytes.count,by:8192) {
                             ApprovalFixture.send(bytes.subdata(in:i..<min(i+8192,bytes.count)).base64EncodedString())
                         }

@@ -191,6 +191,7 @@ function checkSources() {
         'scripts/build-protected-rtc.sh','scripts/build-protected-crypto.sh','scripts/build-protected-sdk.sh',
         'scripts/build-protected-native.sh','scripts/build-protected-call.sh','scripts/build-protected-probes.sh',
         'ProtectedMediaHarness/Integrated/SDKProbes.swift','ProtectedMediaHarness/Integrated/Startup.mm',
+        'ProtectedMediaHarness/Integrated/RestartScheduling.hpp','ProtectedMediaHarness/Integrated/RestartSchedulingTests.cpp',
         'scripts/verify-protected-abi.py',
         'ProtectedMediaHarness/Integrated/PacketTests.cpp','ProtectedMediaHarness/Integrated/PacketRTC.cc',
         'ProtectedMediaHarness/Integrated/GateFixture.hpp','scripts/test-protected-packets.sh',

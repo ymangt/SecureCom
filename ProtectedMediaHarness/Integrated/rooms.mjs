@@ -29,6 +29,8 @@ const stopChecks=process.env.SC_STOP_CHECKS==='1';
 check(!stopChecks || receipts,'stop observer required');
 const abrupt=process.env.SC_ABRUPT==='1';
 const probes=process.env.SC_SDK_PROBES==='1';
+const restartClock=process.env.SC_RESTART_CLOCK==='1';
+check(!restartClock || (probes && !receipts && !packaged && requested.length===1 && requested[0]==='recover'),'restart scope');
 const sdkEvents=('quick-reconnect full-reconnect republish none-track gcm-track participant new-track new-owner '+
     'second-track wrong-source lost-track token-change token-grant-change token-kind-change token-room-change '+
     'token-identity-change token-join-change token-extra-attribute token-issuer-change token-source-change '+
@@ -83,7 +85,11 @@ if(receipts) {
         hash('ProtectedMediaHarness/Integrated/relay.py')==='247630c7d7f2cac5a31e87b2f7b7ba40829c7c858e8208ea53bfd488a120d072') &&
         hash('ProtectedMediaHarness/Mandatory/relay.py')==='bd43190c499dd2ef09389a01fd46b33af823d15865a01c42f22c456d856ebad1','receipts');
 }
-const server=spawn(receipts?testServer:serverPath,['--config','/dev/stdin'],receipts?
+// Only the restart fixture treats the loopback forwarder as an application.
+// taskpolicy executes the same pinned server with the same stdin and PID.
+const forwarder=receipts?testServer:serverPath;
+const server=spawn(restartClock?'/usr/sbin/taskpolicy':forwarder,
+    [...(restartClock?['-a',forwarder]:[]),'--config','/dev/stdin'],receipts?
     {stdio:['pipe','ignore','ignore','pipe','pipe'],env:{...process.env,SC_LOOPBACK_RECEIPTS:'1'}}:
     {stdio:['pipe','ignore','ignore']});
 if(receipts) {
@@ -187,6 +193,10 @@ function endpoint(slot,initiator,target) {
         if(cmd==='feed') for (const side of ['input','samples']) {
             check(result.phase===side && result.early===0 && result.frames<=480*1500 && result.width===480 &&
                 result.blocks===result.times?.length && result.frames===result.blocks*480,'manual rendering');
+            if(restartClock) {
+                check(result.restartClock===true && result.times.every((t,i)=>
+                    Number.isSafeInteger(t) && t>0 && (!i || t>result.times[i-1])),'restart clock');
+            }
             const pcm=Buffer.alloc(result.frames*4);
             for (let i=0;i<pcm.length;i+=8192) (await bytes(Math.min(8192,pcm.length-i))).copy(pcm,i);
             const blocks=Math.floor(result.frames/480);
@@ -515,13 +525,14 @@ async function trial(mode,initiator,first) {
         if(!await activate()) return;
         const markers=[];
         async function play(reverse) {
-            await both('feed',i=>({blocks:362,reverse,
+            await both('feed',i=>({blocks:362,reverse,restartClock:restartClock || undefined,
                 data:syntheticAudio(Boolean(i)!==reverse?'B':'A').toString('base64')}));
             // Keep both clients running to collect the full independent ledger
             // even on a failed marker sequence. The verdict is mandatory below.
             for(const [i,client] of output.entries()) {
                 const a=client.measurements.input,b=output[1-i].measurements.samples;
                 const first=b.first-a.first,last=b.last-a.last;
+                if(restartClock) console.log('markerSpanUs',client.generation,i+1,a.last-a.first,b.last-b.first);
                 console.log('markerLatencyUs',client.generation,i+1,first,last);
                 markers.push(a.ok && b.ok && first>=0 && last>=0 && first<=250000 && last<=250000);
             }
